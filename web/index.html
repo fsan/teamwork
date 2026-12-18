@@ -62,6 +62,7 @@
           </div>
           <div class="chat-actions">
             <button id="renderModeBtn" class="btn ghost render-mode-btn" title="Toggle plain text / rendered markdown">Aa Markdown</button>
+            <button id="filesBtn" class="btn ghost" title="Browse and download workspace files">📁 Files</button>
             <button id="networkBtn" class="btn ghost" title="Control internet access">🛡 Network</button>
             <button id="terminalBtn" class="btn ghost" title="Inspect Herdr terminal">⌨ Terminal</button>
             <button id="renameBtn" class="btn ghost icon-btn" title="Rename chat" aria-label="Rename chat">✎</button>
@@ -622,6 +623,25 @@
       </div>
     </div>
   </div>
+
+  <!-- Session workspace files drawer -->
+  <aside id="filesDrawer" class="file-drawer hidden" aria-label="Session workspace files" aria-hidden="true">
+    <header class="file-drawer-head">
+      <div class="file-drawer-title">
+        <h3>Workspace files</h3>
+        <div id="filesRoot" class="file-drawer-root muted"></div>
+      </div>
+      <div class="file-drawer-actions">
+        <button id="filesRefreshBtn" class="btn ghost small" title="Refresh files">↻</button>
+        <button id="filesArchiveBtn" class="btn ghost small" title="Download current folder as .zip">⬇ All</button>
+        <button id="filesCloseBtn" class="btn ghost icon-btn" title="Close files" aria-label="Close workspace files">×</button>
+      </div>
+    </header>
+    <nav id="filesBreadcrumb" class="file-breadcrumb" aria-label="Workspace path"></nav>
+    <div id="filesError" class="form-error hidden"></div>
+    <div id="filesList" class="file-list" role="list"></div>
+    <footer id="filesFoot" class="file-drawer-foot muted"></footer>
+  </aside>
 
   <div id="toasts" class="toasts"></div>
   <script src="/app.js"></script>

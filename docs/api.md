@@ -419,6 +419,14 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   Invalid base64/MIME returns `400`; oversized returns `413`.
 - `GET /api/chats/{id}/attachments/{group}/{index}` → streams the stored image with its
   `Content-Type` and `Cache-Control: private, max-age=3600`.
+- `GET /api/chats/{id}/files?path=` → lists files and folders in the session's workspace
+  directory (its `cwd`, constrained to `/workspace`). Paths are relative to that directory; entries
+  include `name`, `path`, `is_dir`, `size`, and `modified_ms`. Path traversal and symlink escapes
+  are rejected after canonicalization.
+- `GET /api/chats/{id}/files/download?path=...` → downloads a regular file as an attachment
+  (`Content-Disposition: attachment`, no-store). Size cap 200 MB (`413`).
+- `GET /api/chats/{id}/files/archive?path=...` → zips a folder (default: session workspace root)
+  and returns it as an attachment. Symlinks are skipped; capped at 2000 files / 200 MB (`413`).
 - `GET /api/chats/{id}/workspace-image?path=/workspace/file.png` → serves an image from inside the
   workspace root for markdown image rendering. The path is canonicalized and must remain under the
   workspace (`400` otherwise); missing/non-image files return `404`/`400`; size cap 25 MB (`413`).

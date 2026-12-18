@@ -567,6 +567,65 @@ pub fn spec() -> Value {
                     }
                 }
             },
+            "/api/chats/{id}/files": {
+                "get": {
+                    "tags": ["Messages & media"],
+                    "summary": "List files in a session's workspace directory",
+                    "parameters": [
+                        { "$ref": "#/components/parameters/ChatId" },
+                        {
+                            "name": "path",
+                            "in": "query",
+                            "schema": { "type": "string" },
+                            "description": "Folder path relative to the session working directory (default: root)"
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Directory listing with path-relative entries, sizes, and modified timestamps",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/chats/{id}/files/download": {
+                "get": {
+                    "tags": ["Messages & media"],
+                    "summary": "Download one file from the session workspace",
+                    "parameters": [
+                        { "$ref": "#/components/parameters/ChatId" },
+                        { "name": "path", "in": "query", "required": true, "schema": { "type": "string" }, "description": "File path relative to the session working directory" }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "File bytes as an attachment",
+                            "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/chats/{id}/files/archive": {
+                "get": {
+                    "tags": ["Messages & media"],
+                    "summary": "Download a folder from the session workspace as a zip archive",
+                    "parameters": [
+                        { "$ref": "#/components/parameters/ChatId" },
+                        { "name": "path", "in": "query", "schema": { "type": "string" }, "description": "Folder path relative to the session working directory (default: root)" }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Zip archive attachment",
+                            "content": { "application/zip": { "schema": { "type": "string", "format": "binary" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
             "/api/chats/{id}/workspace-image": {
                 "get": {
                     "tags": ["Messages & media"],
@@ -1192,6 +1251,9 @@ mod tests {
             "/api/teams/{id}/agents/{chat_id}",
             "/api/skills",
             "/api/chats/{id}/network",
+            "/api/chats/{id}/files",
+            "/api/chats/{id}/files/download",
+            "/api/chats/{id}/files/archive",
             "/api/workspaces/{id}/export",
         ] {
             assert!(paths.contains_key(path), "missing OpenAPI path {path}");

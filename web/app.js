@@ -145,6 +145,16 @@
     terminalModal: $('terminalModal'),
     terminalText: $('terminalText'),
     terminalError: $('terminalError'),
+    filesDrawer: $('filesDrawer'),
+    filesBtn: $('filesBtn'),
+    filesRoot: $('filesRoot'),
+    filesBreadcrumb: $('filesBreadcrumb'),
+    filesError: $('filesError'),
+    filesList: $('filesList'),
+    filesFoot: $('filesFoot'),
+    filesRefreshBtn: $('filesRefreshBtn'),
+    filesArchiveBtn: $('filesArchiveBtn'),
+    filesCloseBtn: $('filesCloseBtn'),
     renameModal: $('renameModal'),
     renameForm: $('renameForm'),
     renameInput: $('renameInput'),
@@ -258,6 +268,10 @@
   let contextMenuChatTarget = null;
   let usageWorkspaceId = null;
   let usageData = null;
+  let filesChatId = null;
+  let filesPath = '';
+  let filesData = null;
+  let filesLoadSeq = 0;
   const avatarMemCache = new Map();
   let avatarDiskCache = null;
 
@@ -1762,10 +1776,16 @@
       els.emptyState.classList.remove('hidden');
       els.chatView.classList.add('hidden');
       stopTerminalPolling();
+      closeFilesDrawer();
       return;
     }
     els.emptyState.classList.add('hidden');
     els.chatView.classList.remove('hidden');
+    if (!els.filesDrawer.classList.contains('hidden') && filesChatId !== chat.id) {
+      filesChatId = chat.id;
+      filesPath = '';
+      loadChatFiles('');
+    }
 
     els.chatTitle.textContent = chat.title;
     els.chatAvatar.innerHTML = agentAvatarSvg(chat, { master: chat.team_role === 'master' });
@@ -2435,6 +2455,156 @@
     const el = els.messageInput;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }
+
+  // ---------- Session workspace files ----------
+  function formatFileSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function fileIconFor(name) {
+    const ext = String(name || '').toLowerCase().split('.').pop();
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'svg'].includes(ext)) return '🖼';
+    if (['md', 'txt', 'rst', 'log'].includes(ext)) return '📄';
+    if (['json', 'yaml', 'yml', 'toml', 'xml', 'csv'].includes(ext)) return '🧾';
+    if (['js', 'ts', 'jsx', 'tsx', 'rs', 'py', 'go', 'java', 'c', 'cpp', 'h', 'css', 'html', 'sh', 'tsx'].includes(ext)) return '💻';
+    if (['zip', 'tar', 'gz', 'tgz', '7z'].includes(ext)) return '📦';
+    return '📎';
+  }
+
+  function filesUrl(chatId, suffix, path) {
+    const params = new URLSearchParams();
+    if (path) params.set('path', path);
+    const qs = params.toString();
+    return `/api/chats/${encodeURIComponent(chatId)}/files${suffix}${qs ? `?${qs}` : ''}`;
+  }
+
+  function closeFilesDrawer() {
+    if (!els.filesDrawer) return;
+    els.filesDrawer.classList.add('hidden');
+    els.filesDrawer.setAttribute('aria-hidden', 'true');
+    filesChatId = null;
+    filesPath = '';
+    filesData = null;
+    filesLoadSeq += 1;
+  }
+
+  function toggleFilesDrawer() {
+    if (!els.filesDrawer || !els.filesBtn) return;
+    if (!els.filesDrawer.classList.contains('hidden')) {
+      closeFilesDrawer();
+      return;
+    }
+    const chat = selectedChat();
+    if (!chat) return;
+    filesChatId = chat.id;
+    filesPath = '';
+    filesData = null;
+    els.filesError.classList.add('hidden');
+    els.filesRoot.textContent = chat.cwd || '';
+    els.filesRoot.title = chat.cwd || '';
+    els.filesBreadcrumb.innerHTML = '';
+    els.filesFoot.textContent = '';
+    els.filesList.innerHTML = '<div class="file-empty">Loading files…</div>';
+    els.filesDrawer.classList.remove('hidden');
+    els.filesDrawer.setAttribute('aria-hidden', 'false');
+    loadChatFiles('');
+  }
+
+  async function loadChatFiles(path = '', opts = {}) {
+    const chatId = filesChatId || selectedChat()?.id;
+    if (!chatId) {
+      closeFilesDrawer();
+      return;
+    }
+    filesChatId = chatId;
+    filesPath = path || '';
+    const seq = ++filesLoadSeq;
+    els.filesError.classList.add('hidden');
+    if (!opts.quiet) els.filesList.innerHTML = '<div class="file-empty">Loading files…</div>';
+    try {
+      const data = await api(filesUrl(chatId, '', filesPath));
+      if (seq !== filesLoadSeq) return;
+      filesData = data;
+      renderFilesDrawer();
+    } catch (err) {
+      if (seq !== filesLoadSeq) return;
+      filesData = null;
+      els.filesError.textContent = err.message || 'Could not load files';
+      els.filesError.classList.remove('hidden');
+      els.filesList.innerHTML = '';
+      els.filesFoot.textContent = '';
+    }
+  }
+
+  function triggerFilesArchive(path) {
+    const chatId = filesChatId || selectedChat()?.id;
+    if (!chatId) return;
+    const a = document.createElement('a');
+    a.href = filesUrl(chatId, '/archive', path || '');
+    const folder = path ? String(path).split('/').filter(Boolean).pop() : '';
+    a.download = `${folder || 'workspace-files'}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function renderFilesDrawer() {
+    const data = filesData;
+    if (!data) return;
+    const chatId = filesChatId || selectedChat()?.id;
+    els.filesRoot.textContent = data.root || '';
+    els.filesRoot.title = data.root || '';
+
+    const segments = String(data.path || '').split('/').filter(Boolean);
+    const crumbs = [`<button type="button" data-files-dir="" title="Session workspace root">🏠 Root</button>`];
+    let acc = '';
+    segments.forEach((seg, idx) => {
+      acc = acc ? `${acc}/${seg}` : seg;
+      crumbs.push('<span class="crumb-sep">/</span>');
+      if (idx === segments.length - 1) crumbs.push(`<span class="crumb-current">${escapeHtml(seg)}</span>`);
+      else crumbs.push(`<button type="button" data-files-dir="${escapeHtml(acc)}">${escapeHtml(seg)}</button>`);
+    });
+    els.filesBreadcrumb.innerHTML = crumbs.join('');
+
+    const rows = [];
+    if (data.parent !== null && data.parent !== undefined) {
+      rows.push(`<div class="file-row is-dir file-row-parent" role="listitem" tabindex="0" data-files-dir="${escapeHtml(data.parent)}" title="Parent folder">
+        <span class="file-row-icon">⬆</span>
+        <span class="file-row-name">..</span>
+      </div>`);
+    }
+    for (const entry of data.entries || []) {
+      const name = entry.name || '';
+      const path = entry.path || '';
+      if (entry.is_dir) {
+        const modified = entry.modified_ms ? formatTime(entry.modified_ms) : '';
+        rows.push(`<div class="file-row is-dir" role="listitem" tabindex="0" data-files-dir="${escapeHtml(path)}" title="${escapeHtml(path)}">
+          <span class="file-row-icon">📁</span>
+          <span class="file-row-name">${escapeHtml(name)}</span>
+          <span class="file-row-meta">${escapeHtml(modified)}</span>
+          <button type="button" class="btn ghost small file-row-download" data-files-zip="${escapeHtml(path)}" title="Download folder as .zip">⬇</button>
+        </div>`);
+      } else {
+        const modified = entry.modified_ms ? formatTime(entry.modified_ms) : '';
+        const meta = [formatFileSize(entry.size), modified].filter(Boolean).join(' · ');
+        rows.push(`<div class="file-row" role="listitem" title="${escapeHtml(path)}">
+          <span class="file-row-icon">${fileIconFor(name)}</span>
+          <span class="file-row-name">${escapeHtml(name)}</span>
+          <span class="file-row-meta">${escapeHtml(meta)}</span>
+          <a class="btn ghost small file-row-download" href="${filesUrl(chatId, '/download', path)}" download="${escapeHtml(name)}" title="Download ${escapeHtml(name)}">⬇</a>
+        </div>`);
+      }
+    }
+    els.filesList.innerHTML = rows.length ? rows.join('') : '<div class="file-empty">This folder is empty.</div>';
+    const count = (data.entries || []).length;
+    const parts = [`${count} item${count === 1 ? '' : 's'}`];
+    if (data.truncated) parts.push('list truncated — use ⬇ All or open a subfolder');
+    els.filesFoot.textContent = parts.join(' · ');
   }
 
   // ---------- Workspace context menu ----------
@@ -4122,6 +4292,39 @@
       const chat = selectedChat();
       if (chat) toggleChatRenderMode(chat.id);
     });
+    const filesBtn = $('filesBtn');
+    if (filesBtn) filesBtn.addEventListener('click', toggleFilesDrawer);
+    if (els.filesCloseBtn) els.filesCloseBtn.addEventListener('click', closeFilesDrawer);
+    if (els.filesRefreshBtn) els.filesRefreshBtn.addEventListener('click', () => loadChatFiles(filesPath, { quiet: true }));
+    if (els.filesArchiveBtn) els.filesArchiveBtn.addEventListener('click', () => triggerFilesArchive(filesPath));
+    if (els.filesBreadcrumb) {
+      els.filesBreadcrumb.addEventListener('click', (event) => {
+        const btn = event.target.closest('[data-files-dir]');
+        if (btn) loadChatFiles(btn.getAttribute('data-files-dir') || '');
+      });
+    }
+    if (els.filesList) {
+      els.filesList.addEventListener('click', (event) => {
+        const zipBtn = event.target.closest('[data-files-zip]');
+        if (zipBtn) {
+          event.preventDefault();
+          event.stopPropagation();
+          triggerFilesArchive(zipBtn.getAttribute('data-files-zip') || '');
+          return;
+        }
+        if (event.target.closest('a')) return;
+        const dirRow = event.target.closest('[data-files-dir]');
+        if (dirRow) loadChatFiles(dirRow.getAttribute('data-files-dir') || '');
+      });
+      els.filesList.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        if (event.target.closest('a,button')) return;
+        const dirRow = event.target.closest('[data-files-dir]');
+        if (!dirRow) return;
+        event.preventDefault();
+        loadChatFiles(dirRow.getAttribute('data-files-dir') || '');
+      });
+    }
     $('networkBtn').addEventListener('click', openNetworkModal);
     $('terminalBtn').addEventListener('click', openTerminalModal);
     $('renameBtn').addEventListener('click', openRenameModal);
@@ -4150,6 +4353,10 @@
     });
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
+        if (els.filesDrawer && !els.filesDrawer.classList.contains('hidden')) {
+          closeFilesDrawer();
+          return;
+        }
         if (!els.workspaceMenu.classList.contains('hidden')) {
           closeWorkspaceMenu();
           return;

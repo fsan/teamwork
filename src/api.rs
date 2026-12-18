@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -83,6 +83,9 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/chats/{id}/keys", post(send_keys_chat))
         .route("/api/chats/{id}/terminal", get(get_terminal))
         .route("/api/chats/{id}/attachments/{group}/{index}", get(get_attachment))
+        .route("/api/chats/{id}/files", get(list_chat_files))
+        .route("/api/chats/{id}/files/download", get(download_chat_file))
+        .route("/api/chats/{id}/files/archive", get(download_chat_files_archive))
         .route("/api/chats/{id}/workspace-image", get(get_workspace_image))
         .route("/api/chats/{id}/network", get(get_network))
         .route("/api/chats/{id}/network", put(update_network))
@@ -4052,6 +4055,407 @@ async fn get_workspace_image(
         .or(ext_mime)
         .ok_or_else(|| ApiError::bad_request("unsupported image file type"))?;
     Ok(image_response(bytes, mime))
+}
+
+const MAX_WORKSPACE_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_WORKSPACE_ARCHIVE_FILES: usize = 2000;
+const MAX_WORKSPACE_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_WORKSPACE_LIST_ENTRIES: usize = 2000;
+
+#[derive(Debug, Deserialize, Default)]
+struct WorkspaceFileQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// Resolve the session workspace root (always the app workspace) and the
+/// session's working directory, constrained to stay inside the workspace.
+fn resolve_chat_workspace(
+    cfg: &Config,
+    chat: &ChatView,
+) -> Result<(PathBuf, PathBuf), ApiError> {
+    let root_raw = workspace_root(cfg);
+    let root = std::fs::canonicalize(&root_raw).unwrap_or(root_raw);
+    let mut base = root.clone();
+    if let Some(cwd) = chat
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = if cwd.starts_with('/') {
+            PathBuf::from(cwd)
+        } else {
+            root.join(cwd)
+        };
+        if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+            if canonical.starts_with(&root) && canonical.is_dir() {
+                base = canonical;
+            }
+        }
+    }
+    Ok((root, base))
+}
+
+fn sanitize_relative_workspace_path(raw: &str) -> Result<PathBuf, ApiError> {
+    if raw.contains('\0') {
+        return Err(ApiError::bad_request("invalid path"));
+    }
+    let mut clean = PathBuf::new();
+    for part in raw.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(ApiError::bad_request("path is outside the session workspace"));
+        }
+        clean.push(part);
+    }
+    Ok(clean)
+}
+
+fn resolve_session_workspace_path(
+    base: &Path,
+    requested: &str,
+) -> Result<(PathBuf, PathBuf), ApiError> {
+    let rel = sanitize_relative_workspace_path(requested)?;
+    let candidate = if rel.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(&rel)
+    };
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|_| ApiError::not_found("file or directory not found"))?;
+    if !canonical.starts_with(base) {
+        return Err(ApiError::bad_request("path is outside the session workspace"));
+    }
+    let rel_canonical = canonical
+        .strip_prefix(base)
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    Ok((canonical, rel_canonical))
+}
+
+fn relative_path_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn header_value(raw: &str) -> Option<header::HeaderValue> {
+    header::HeaderValue::from_str(raw).ok()
+}
+
+fn content_disposition_attachment(filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if fallback.trim_matches('_').is_empty() {
+        "download".to_string()
+    } else {
+        fallback
+    };
+    let mut encoded = String::new();
+    for byte in filename.as_bytes() {
+        let c = *byte as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '~') {
+            encoded.push(c);
+        } else {
+            encoded.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback, encoded
+    )
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+}
+
+async fn list_chat_files(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let chat = get_chat(&shared, &id)?;
+    let (_root, base) = resolve_chat_workspace(&shared.cfg, &chat)?;
+    let requested = q.path.unwrap_or_default();
+    let (dir, rel_dir) = resolve_session_workspace_path(&base, &requested)?;
+    let dir_meta = std::fs::metadata(&dir)
+        .map_err(|_| ApiError::not_found("directory not found"))?;
+    if !dir_meta.is_dir() {
+        return Err(ApiError::bad_request("path is not a directory"));
+    }
+
+    let mut entries: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    let read_dir = std::fs::read_dir(&dir)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "files_read_failed", format!("failed to read directory: {e}")))?;
+    for item in read_dir {
+        if entries.len() >= MAX_WORKSPACE_LIST_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = item else { continue };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canonical) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical.starts_with(&base) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canonical) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
+        let rel = if rel_dir.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            rel_dir.join(&name)
+        };
+        entries.push(json!({
+            "name": name,
+            "path": relative_path_string(&rel),
+            "is_dir": is_dir,
+            "size": if is_dir { 0 } else { meta.len() },
+            "modified_ms": modified_ms(&meta),
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let a_dir = a.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
+        let b_dir = b.get("is_dir").and_then(Value::as_bool).unwrap_or(false);
+        b_dir
+            .cmp(&a_dir)
+            .then_with(|| {
+                let an = a.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                let bn = b.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                an.cmp(&bn)
+            })
+    });
+
+    let rel_dir_string = relative_path_string(&rel_dir);
+    let parent = if rel_dir.as_os_str().is_empty() {
+        None
+    } else {
+        let mut parent_rel = rel_dir.clone();
+        parent_rel.pop();
+        Some(relative_path_string(&parent_rel))
+    };
+    Ok(Json(json!({
+        "chat_id": chat.id,
+        "cwd": chat.cwd,
+        "root": base.to_string_lossy(),
+        "path": rel_dir_string,
+        "parent": parent,
+        "entries": entries,
+        "truncated": truncated,
+    })))
+}
+
+async fn download_chat_file(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> Result<Response, ApiError> {
+    let chat = get_chat(&shared, &id)?;
+    let (_root, base) = resolve_chat_workspace(&shared.cfg, &chat)?;
+    let requested = q.path.unwrap_or_default();
+    if requested.trim().is_empty() {
+        return Err(ApiError::bad_request("query parameter 'path' is required"));
+    }
+    let (file, _rel) = resolve_session_workspace_path(&base, &requested)?;
+    let meta = std::fs::metadata(&file)
+        .map_err(|_| ApiError::not_found("file not found"))?;
+    if !meta.is_file() {
+        return Err(ApiError::bad_request("path is not a regular file"));
+    }
+    if meta.len() > MAX_WORKSPACE_DOWNLOAD_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "file is larger than 200 MB",
+        ));
+    }
+    let bytes = tokio::fs::read(&file)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "file_read_failed", format!("failed to read file: {e}")))?;
+    let filename = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".to_string());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    if let Some(value) = header_value(&content_disposition_attachment(&filename)) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok((headers, bytes).into_response())
+}
+
+struct ArchiveFile {
+    abs: PathBuf,
+    rel: String,
+}
+
+fn collect_archive_files(
+    dir: &Path,
+    prefix: &str,
+    files: &mut Vec<ArchiveFile>,
+    total_bytes: &mut u64,
+) -> Result<(), ApiError> {
+    let read_dir = std::fs::read_dir(dir).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "files_read_failed",
+            format!("failed to read directory: {e}"),
+        )
+    })?;
+    for item in read_dir {
+        let Ok(entry) = item else { continue };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if file_type.is_dir() {
+            collect_archive_files(&path, &rel, files, total_bytes)?;
+        } else if file_type.is_file() {
+            if files.len() >= MAX_WORKSPACE_ARCHIVE_FILES {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    format!("folder contains more than {MAX_WORKSPACE_ARCHIVE_FILES} files"),
+                ));
+            }
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            if *total_bytes > MAX_WORKSPACE_ARCHIVE_BYTES {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    "folder is larger than 200 MB",
+                ));
+            }
+            files.push(ArchiveFile { abs: path, rel });
+        }
+    }
+    Ok(())
+}
+
+fn build_workspace_archive(files: &[ArchiveFile]) -> Result<Vec<u8>, String> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for file in files {
+            writer
+                .start_file(file.rel.as_str(), options)
+                .map_err(|e| format!("failed to build archive: {e}"))?;
+            let mut reader = std::fs::File::open(&file.abs)
+                .map_err(|e| format!("failed to open {}: {e}", file.rel))?;
+            std::io::copy(&mut reader, &mut writer)
+                .map_err(|e| format!("failed to archive {}: {e}", file.rel))?;
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("failed to finish archive: {e}"))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+async fn download_chat_files_archive(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> Result<Response, ApiError> {
+    let chat = get_chat(&shared, &id)?;
+    let (_root, base) = resolve_chat_workspace(&shared.cfg, &chat)?;
+    let requested = q.path.unwrap_or_default();
+    let (dir, rel_dir) = resolve_session_workspace_path(&base, &requested)?;
+    let meta = std::fs::metadata(&dir)
+        .map_err(|_| ApiError::not_found("directory not found"))?;
+    if !meta.is_dir() {
+        return Err(ApiError::bad_request("path is not a directory"));
+    }
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    collect_archive_files(&dir, "", &mut files, &mut total_bytes)?;
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let zip_bytes = tokio::task::spawn_blocking(move || build_workspace_archive(&files))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "archive_failed", format!("failed to build archive: {e}")))?
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "archive_failed", e))?;
+
+    let folder_name = if rel_dir.as_os_str().is_empty() {
+        format!("{}-files", safe_filename_part(&chat.title))
+    } else {
+        dir.file_name()
+            .map(|n| safe_filename_part(&n.to_string_lossy()))
+            .unwrap_or_else(|| "files".to_string())
+    };
+    let filename = format!("{folder_name}.zip");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/zip"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    if let Some(value) = header_value(&content_disposition_attachment(&filename)) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok((headers, zip_bytes).into_response())
 }
 
 async fn pause_chat(

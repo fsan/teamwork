@@ -418,6 +418,9 @@ All endpoints return JSON (except static assets and SSE). Errors use
 | POST | `/api/chats/{id}/cancel` | Cancel + clear (`Esc`, `Ctrl+C`). |
 | POST | `/api/chats/{id}/keys` | Send keys (`{"keys": ["enter"]}`). |
 | GET | `/api/chats/{id}/terminal?lines=N` | Read pane terminal output. |
+| GET | `/api/chats/{id}/files?path=` | List files/folders in the session workspace directory (relative to its `cwd`). |
+| GET | `/api/chats/{id}/files/download?path=` | Download one file from the session workspace. |
+| GET | `/api/chats/{id}/files/archive?path=` | Download a session workspace folder as a `.zip` archive. |
 | GET | `/api/chats/{id}/network` | Network policy, proxy info, and chat access log. |
 | PUT | `/api/chats/{id}/network` | Update policy (`{"mode":"allowlist","allow":["github.com"]}`). |
 | GET | `/api/network/log` | Recent proxy decisions (optional `?chat_id=...&limit=N`). |

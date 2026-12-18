@@ -1606,7 +1606,9 @@ async fn update_settings(
                 if !trimmed.starts_with('/') {
                     return Err(ApiError::bad_request("default working directory must be an absolute path inside the container"));
                 }
-                store.settings.default_cwd = Some(trimmed.chars().take(400).collect());
+                let app_root = workspace_root(&cfg).to_string_lossy().to_string();
+                let cwd = resolve_cwd_in_root(trimmed, &cfg.default_cwd, &app_root, false)?;
+                store.settings.default_cwd = Some(cwd.chars().take(400).collect());
             }
         }
         if let Some(policy) = input.network_policy {
@@ -2200,39 +2202,44 @@ async fn create_chat(
         .map(str::trim)
         .filter(|id| !id.is_empty() && *id != "__new__")
         .and_then(|id| view.workspaces.iter().find(|w| w.id == id).cloned());
-    let chat_cwd = if let Some(ws) = &existing_ws {
-        let cwd = if !cwd_req.is_empty() {
-            cwd_req
+    let app_root = workspace_root(&cfg).to_string_lossy().to_string();
+    let existing_root = existing_ws.as_ref().map(|ws| {
+        let stored_root = {
+            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.workspace_roots.get(&ws.id).cloned()
+        };
+        stored_root.unwrap_or_else(|| {
+            sandbox::canonical_root(
+                &cfg,
+                ws.cwd.as_deref().unwrap_or(&defaults.cwd),
+            )
+        })
+    });
+    let sandbox_root = if let Some(root) = &existing_root {
+        resolve_cwd_in_root(root, root, &app_root, false)?
+    } else {
+        app_root.clone()
+    };
+    let raw_cwd = if let Some(ws) = &existing_ws {
+        if !cwd_req.is_empty() {
+            cwd_req.clone()
         } else {
             ws.cwd
                 .clone()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| defaults.cwd.clone())
-        };
-        ensure_absolute_cwd(&cwd, &defaults.cwd)
+        }
+    } else if !cwd_req.is_empty() {
+        cwd_req.clone()
     } else {
-        let cwd = if !cwd_req.is_empty() {
-            cwd_req
-        } else {
-            defaults.cwd.clone()
-        };
-        ensure_absolute_cwd(&cwd, &defaults.cwd)
+        defaults.cwd.clone()
     };
-    let sandbox_root = if let Some(ws) = &existing_ws {
-        let stored_root = {
-            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.workspace_roots.get(&ws.id).cloned()
-        };
-        let root = stored_root.unwrap_or_else(|| {
-            sandbox::canonical_root(
-                &cfg,
-                ws.cwd.as_deref().unwrap_or(&defaults.cwd),
-            )
-        });
-        validate_cwd_in_sandbox(&cfg, &root, &chat_cwd)?;
-        root
+    let raw_cwd = ensure_absolute_cwd(&raw_cwd, &defaults.cwd);
+    let chat_cwd = validate_cwd_in_sandbox(&sandbox_root, &raw_cwd)?;
+    let sandbox_root = if existing_ws.is_some() {
+        sandbox_root
     } else {
-        sandbox::canonical_root(&cfg, &chat_cwd)
+        chat_cwd.clone()
     };
     let agent_sandbox = sandbox::prepare_agent(&cfg, &agent_name, &sandbox_root)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "sandbox_setup_error", e))?;
@@ -3409,8 +3416,26 @@ async fn create_team(
         .map(str::trim)
         .filter(|id| !id.is_empty() && *id != "__new__")
         .and_then(|id| view.workspaces.iter().find(|w| w.id == id).cloned());
-    let cwd = if !cwd_req.is_empty() {
-        ensure_absolute_cwd(&cwd_req, &defaults.cwd)
+    let app_root = workspace_root(&cfg).to_string_lossy().to_string();
+    let existing_root = existing_ws.as_ref().map(|ws| {
+        let stored_root = {
+            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.workspace_roots.get(&ws.id).cloned()
+        };
+        stored_root.unwrap_or_else(|| {
+            sandbox::canonical_root(
+                &cfg,
+                ws.cwd.as_deref().unwrap_or(&defaults.cwd),
+            )
+        })
+    });
+    let sandbox_root = if let Some(root) = &existing_root {
+        resolve_cwd_in_root(root, root, &app_root, false)?
+    } else {
+        app_root.clone()
+    };
+    let raw_cwd = if !cwd_req.is_empty() {
+        cwd_req.clone()
     } else if let Some(ws) = &existing_ws {
         ws.cwd
             .clone()
@@ -3419,6 +3444,13 @@ async fn create_team(
     } else {
         defaults.cwd.clone()
     };
+    let raw_cwd = ensure_absolute_cwd(&raw_cwd, &defaults.cwd);
+    let cwd = validate_cwd_in_sandbox(&sandbox_root, &raw_cwd)?;
+    let sandbox_root = if existing_ws.is_some() {
+        sandbox_root
+    } else {
+        cwd.clone()
+    };
     let workspace_label = req
         .workspace_label
         .clone()
@@ -3426,19 +3458,6 @@ async fn create_team(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| team_name.clone());
 
-    let sandbox_root = if let Some(ws) = &existing_ws {
-        let stored_root = {
-            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.workspace_roots.get(&ws.id).cloned()
-        };
-        let root = stored_root.unwrap_or_else(|| {
-            sandbox::canonical_root(&cfg, ws.cwd.as_deref().unwrap_or(&defaults.cwd))
-        });
-        validate_cwd_in_sandbox(&cfg, &root, &cwd)?;
-        root
-    } else {
-        sandbox::canonical_root(&cfg, &cwd)
-    };
     let mut sandboxes: Vec<AgentSandbox> = Vec::new();
     for idx in 0..planned.len() {
         let sb = sandbox::prepare_agent(&cfg, &planned[idx].agent_name, &sandbox_root)
@@ -3952,12 +3971,19 @@ async fn update_team(
             if t.is_empty() {
                 Some(None)
             } else {
-                if !t.starts_with('/') {
-                    return Err(ApiError::bad_request(
-                        "working directory must be an absolute path inside the container",
-                    ));
-                }
-                Some(Some(t.chars().take(400).collect()))
+                let app_root = workspace_root(&cfg).to_string_lossy().to_string();
+                let stored_root = {
+                    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+                    store.workspace_roots.get(&team.workspace_id).cloned()
+                };
+                let workspace_root_path = stored_root.unwrap_or_else(|| {
+                    sandbox::canonical_root(&cfg, team.cwd.as_deref().unwrap_or(&cfg.default_cwd))
+                });
+                let workspace_root_path =
+                    resolve_cwd_in_root(&workspace_root_path, &workspace_root_path, &app_root, false)
+                        .unwrap_or_else(|_| app_root.clone());
+                let cwd = validate_cwd_in_sandbox(&workspace_root_path, t)?;
+                Some(Some(cwd.chars().take(400).collect()))
             }
         }
         None => None,
@@ -4502,10 +4528,12 @@ async fn add_team_agent_internal(
         })
         .unwrap_or_else(|| defaults.cwd.clone());
     let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
+    let app_root = workspace_root(&cfg).to_string_lossy().to_string();
     let sandbox_root = stored_root.unwrap_or_else(|| {
         sandbox::canonical_root(&cfg, team.cwd.as_deref().unwrap_or(&cwd))
     });
-    validate_cwd_in_sandbox(&cfg, &sandbox_root, &cwd)?;
+    let sandbox_root = resolve_cwd_in_root(&sandbox_root, &sandbox_root, &app_root, false)?;
+    let cwd = validate_cwd_in_sandbox(&sandbox_root, &cwd)?;
     let agent_sandbox = sandbox::prepare_agent(&cfg, &planned.agent_name, &sandbox_root)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "sandbox_setup_error", e))?;
     let env = build_team_agent_env(
@@ -5428,12 +5456,19 @@ async fn update_chat(
             if t.is_empty() {
                 Some(None)
             } else {
-                if !t.starts_with('/') {
-                    return Err(ApiError::bad_request(
-                        "working directory must be an absolute path inside the container",
-                    ));
-                }
-                Some(Some(t.chars().take(400).collect()))
+                let app_root = workspace_root(&cfg).to_string_lossy().to_string();
+                let stored_root = {
+                    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+                    store.workspace_roots.get(&chat.workspace_id).cloned()
+                };
+                let workspace_root_path = stored_root.unwrap_or_else(|| {
+                    sandbox::canonical_root(&cfg, chat.cwd.as_deref().unwrap_or(&cfg.default_cwd))
+                });
+                let workspace_root_path =
+                    resolve_cwd_in_root(&workspace_root_path, &workspace_root_path, &app_root, false)
+                        .unwrap_or_else(|_| app_root.clone());
+                let cwd = validate_cwd_in_sandbox(&workspace_root_path, t)?;
+                Some(Some(cwd.chars().take(400).collect()))
             }
         }
         None => None,
@@ -6112,11 +6147,20 @@ fn resolve_chat_workspace(
         } else {
             root.join(cwd)
         };
-        if let Ok(canonical) = std::fs::canonicalize(&candidate) {
-            if canonical.starts_with(&root) && canonical.is_dir() {
-                base = canonical;
-            }
+        let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
+            ApiError::not_found(format!("session working directory '{cwd}' was not found"))
+        })?;
+        if !canonical.starts_with(&root) {
+            return Err(ApiError::bad_request(format!(
+                "session working directory '{cwd}' is outside the workspace root"
+            )));
         }
+        if !canonical.is_dir() {
+            return Err(ApiError::bad_request(format!(
+                "session working directory '{cwd}' is not a directory"
+            )));
+        }
+        base = canonical;
     }
     Ok((root, base))
 }
@@ -6930,21 +6974,142 @@ fn extract_string(value: &Value, path: &[&str]) -> Option<String> {
 }
 
 fn ensure_absolute_cwd(cwd: &str, default_cwd: &str) -> String {
-    if cwd.starts_with('/') {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        default_cwd.to_string()
+    } else if cwd.starts_with('/') {
         cwd.to_string()
     } else {
-        default_cwd.to_string()
+        let base = default_cwd.trim_end_matches('/');
+        format!("{base}/{cwd}")
     }
 }
 
-fn validate_cwd_in_sandbox(cfg: &Config, root: &str, cwd: &str) -> Result<(), ApiError> {
-    let default_root = sandbox::canonical_root(cfg, &cfg.default_cwd);
-    if root != default_root && !sandbox::path_within(root, cwd) {
+/// Normalize `raw` into a directory inside `root`, creating it when requested.
+/// Rejects paths outside the workspace root (including `..` and symlink escapes)
+/// and guarantees the returned path is an existing canonical directory.
+fn resolve_cwd_in_root(
+    raw: &str,
+    fallback: &str,
+    root: &str,
+    create: bool,
+) -> Result<String, ApiError> {
+    use std::path::Component;
+
+    let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
+    let raw = raw.trim();
+    let candidate = if raw.is_empty() {
+        PathBuf::from(fallback)
+    } else if raw.starts_with('/') {
+        PathBuf::from(raw)
+    } else {
+        root_path.join(raw)
+    };
+
+    let mut normalized = PathBuf::new();
+    for component in candidate.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(ApiError::bad_request(format!(
+                        "working directory '{raw}' is outside the workspace root '{}'",
+                        root_path.display()
+                    )));
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+
+    if !normalized.starts_with(&root_path) {
         return Err(ApiError::bad_request(format!(
-            "working directory '{cwd}' is outside this workspace's sandbox root '{root}'"
+            "working directory '{}' must be inside the workspace root '{}'",
+            if raw.is_empty() { fallback } else { raw },
+            root_path.display()
         )));
     }
-    Ok(())
+
+    // Reject symlinked ancestors that resolve outside the workspace root before
+    // creating anything underneath them.
+    let mut ancestor = normalized.as_path();
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(parent) if parent != ancestor => ancestor = parent,
+            _ => break,
+        }
+    }
+    if ancestor.exists() {
+        let ancestor_canonical = std::fs::canonicalize(ancestor).map_err(|e| {
+            ApiError::bad_request(format!(
+                "cannot resolve working directory ancestor '{}': {e}",
+                ancestor.display()
+            ))
+        })?;
+        if !ancestor_canonical.starts_with(&root_path) {
+            return Err(ApiError::bad_request(format!(
+                "working directory '{}' resolves outside the workspace root '{}'",
+                normalized.display(),
+                root_path.display()
+            )));
+        }
+    }
+
+    if normalized.exists() {
+        let canonical = std::fs::canonicalize(&normalized).map_err(|e| {
+            ApiError::bad_request(format!(
+                "cannot resolve working directory '{}': {e}",
+                normalized.display()
+            ))
+        })?;
+        if !canonical.starts_with(&root_path) {
+            return Err(ApiError::bad_request(format!(
+                "working directory '{}' resolves outside the workspace root '{}'",
+                canonical.display(),
+                root_path.display()
+            )));
+        }
+        if !canonical.is_dir() {
+            return Err(ApiError::bad_request(format!(
+                "working directory '{}' is not a directory",
+                canonical.display()
+            )));
+        }
+        return Ok(canonical.to_string_lossy().to_string());
+    }
+
+    if !create {
+        return Err(ApiError::bad_request(format!(
+            "working directory '{}' does not exist",
+            normalized.display()
+        )));
+    }
+    std::fs::create_dir_all(&normalized).map_err(|e| {
+        ApiError::bad_request(format!(
+            "cannot create working directory '{}': {e}",
+            normalized.display()
+        ))
+    })?;
+    let canonical = std::fs::canonicalize(&normalized).map_err(|e| {
+        ApiError::bad_request(format!(
+            "cannot resolve working directory '{}': {e}",
+            normalized.display()
+        ))
+    })?;
+    if !canonical.starts_with(&root_path) {
+        return Err(ApiError::bad_request(format!(
+            "working directory '{}' resolves outside the workspace root '{}'",
+            canonical.display(),
+            root_path.display()
+        )));
+    }
+    Ok(canonical.to_string_lossy().to_string())
+}
+
+fn validate_cwd_in_sandbox(root: &str, cwd: &str) -> Result<String, ApiError> {
+    resolve_cwd_in_root(cwd, cwd, root, true)
 }
 
 fn make_unique_agent_name(raw: &str, used: &HashSet<String>) -> String {
@@ -7213,6 +7378,44 @@ mod tests {
         let _ = std::fs::remove_file(a);
         let _ = std::fs::remove_file(b);
         let _ = std::fs::remove_file(c);
+    }
+
+    #[test]
+    fn workspace_cwd_resolution_stays_inside_root_and_creates_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "stormo-cwd-test-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let root = base.join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let fallback = root_str.clone();
+
+        let created = match resolve_cwd_in_root("new-project", &fallback, &root_str, true) {
+            Ok(path) => path,
+            Err(err) => panic!("expected workspace cwd to resolve: {}", err.message),
+        };
+        assert_eq!(
+            PathBuf::from(&created),
+            std::fs::canonicalize(root.join("new-project")).unwrap()
+        );
+        assert!(root.join("new-project").is_dir());
+
+        assert!(resolve_cwd_in_root("/workspace_new", &fallback, &root_str, true).is_err());
+        assert!(resolve_cwd_in_root("../escape", &fallback, &root_str, true).is_err());
+        assert!(!base.join("escape").exists());
+
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("link-out")).unwrap();
+            assert!(resolve_cwd_in_root("link-out/sub", &fallback, &root_str, true).is_err());
+            assert!(!outside.join("sub").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -806,6 +806,7 @@ pub fn build_view_observed(
     // Keep a stable sandbox root per workspace (its working directory at
     // creation) so later `cd`s or foreground cwd changes cannot widen it.
     {
+        let app_root = crate::sandbox::canonical_root(cfg, &cfg.default_cwd);
         let live_workspace_ids: HashSet<String> = snapshot
             .workspaces
             .iter()
@@ -819,18 +820,28 @@ pub fn build_view_observed(
             store_changed = true;
         }
         for w in &snapshot.workspaces {
-            if store.workspace_roots.contains_key(&w.workspace_id) {
-                continue;
+            let existing = store.workspace_roots.get(&w.workspace_id).cloned();
+            let candidate = existing.unwrap_or_else(|| {
+                let cwd = snapshot
+                    .panes
+                    .iter()
+                    .find(|p| p.workspace_id == w.workspace_id)
+                    .and_then(|p| p.cwd.clone().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_else(|| cfg.default_cwd.clone());
+                crate::sandbox::canonical_root(cfg, &cwd)
+            });
+            // A workspace root must stay inside the mounted workspace tree.
+            // Discard stale/out-of-tree roots (for example `/workspace_new`)
+            // so they cannot break sandboxing or file listing.
+            let root = if crate::sandbox::path_within(&app_root, &candidate) {
+                candidate
+            } else {
+                app_root.clone()
+            };
+            if store.workspace_roots.get(&w.workspace_id) != Some(&root) {
+                store.workspace_roots.insert(w.workspace_id.clone(), root);
+                store_changed = true;
             }
-            let cwd = snapshot
-                .panes
-                .iter()
-                .find(|p| p.workspace_id == w.workspace_id)
-                .and_then(|p| p.cwd.clone().filter(|s| !s.trim().is_empty()))
-                .unwrap_or_else(|| cfg.default_cwd.clone());
-            let root = crate::sandbox::canonical_root(cfg, &cwd);
-            store.workspace_roots.insert(w.workspace_id.clone(), root);
-            store_changed = true;
         }
     }
     let mut chats: Vec<(usize, usize, usize, ChatView)> = Vec::new();
@@ -903,12 +914,23 @@ pub fn build_view_observed(
                 .as_deref()
                 .unwrap_or("Pi agent"),
         );
-        let cwd = agent
-            .foreground_cwd
+        let workspace_root = store.workspace_roots.get(&agent.workspace_id).cloned();
+        let raw_cwd = meta
+            .cwd
             .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| agent.foreground_cwd.clone())
             .or_else(|| agent.cwd.clone())
             .or_else(|| pane.and_then(|p| p.foreground_cwd.clone()))
             .or_else(|| pane.and_then(|p| p.cwd.clone()));
+        let cwd = raw_cwd
+            .filter(|candidate| {
+                workspace_root
+                    .as_deref()
+                    .map(|root| crate::sandbox::path_within(root, candidate))
+                    .unwrap_or(true)
+            })
+            .or(workspace_root);
 
         let reported_path = agent
             .agent_session
@@ -1122,11 +1144,17 @@ pub fn build_view_observed(
                 .iter()
                 .filter(|c| c.workspace_id == w.workspace_id)
                 .count();
-            let cwd = snapshot
-                .panes
-                .iter()
-                .find(|p| p.workspace_id == w.workspace_id)
-                .and_then(|p| p.foreground_cwd.clone().or_else(|| p.cwd.clone()));
+            let cwd = store
+                .workspace_roots
+                .get(&w.workspace_id)
+                .cloned()
+                .or_else(|| {
+                    snapshot
+                        .panes
+                        .iter()
+                        .find(|p| p.workspace_id == w.workspace_id)
+                        .and_then(|p| p.foreground_cwd.clone().or_else(|| p.cwd.clone()))
+                });
             WorkspaceView {
                 id: w.workspace_id.clone(),
                 label: w.label.clone(),

@@ -4455,6 +4455,22 @@
     return options.join('');
   }
 
+  function pathInsideRoot(root, value) {
+    if (!root || !value) return false;
+    const cleanRoot = String(root).replace(/\/+$/, '') || '/';
+    const cleanValue = String(value).replace(/\/+$/, '') || '/';
+    if (cleanRoot === '/') return cleanValue.startsWith('/');
+    return cleanValue === cleanRoot || cleanValue.startsWith(`${cleanRoot}/`);
+  }
+
+  function applyTemplateCwd(workspaceSelect, cwdInput, templateCwd) {
+    if (typeof templateCwd !== 'string') return;
+    const wsId = workspaceSelect ? workspaceSelect.value : '__new__';
+    const ws = wsId && wsId !== '__new__' ? workspaceById(wsId) : null;
+    const root = ws ? ws.cwd : '';
+    if (!root || pathInsideRoot(root, templateCwd)) cwdInput.value = templateCwd;
+  }
+
   function prepareChatModalBase() {
     els.newChatError.classList.add('hidden');
     els.newChatForm.reset();
@@ -5706,7 +5722,7 @@
   function applyChatTemplateToForm(tpl) {
     const d = tpl.data || {};
     if (typeof d.title === 'string') els.ncTitle.value = d.title;
-    if (typeof d.cwd === 'string') els.ncCwd.value = d.cwd;
+    applyTemplateCwd(els.ncWorkspace, els.ncCwd, d.cwd);
     if (typeof d.provider === 'string') fillProviderSelect(els.ncProvider, d.provider);
     if (typeof d.model === 'string') els.ncModel.value = d.model;
     if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nc', d.model_options);
@@ -5764,7 +5780,7 @@
     const d = tpl.data || {};
     if (typeof d.name === 'string') els.ntName.value = d.name;
     els.ntWizardTask.value = typeof d.prompt === 'string' ? d.prompt : '';
-    if (typeof d.cwd === 'string') els.ntCwd.value = d.cwd;
+    applyTemplateCwd(els.ntWorkspace, els.ntCwd, d.cwd);
     if (typeof d.provider === 'string') fillProviderSelect(els.ntProvider, d.provider);
     if (typeof d.model === 'string') els.ntModel.value = d.model;
     if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nt', d.model_options);

@@ -77,8 +77,8 @@
   available to future sessions) or `/data/session-skills/<upload_id>/<folder>` (`save=false`, current
   creation only; id `<upload_id>/<folder>`). The `session-skills` named volume is mounted read-only
   into `herdr`, so the launched Pi agent can read the uploaded `SKILL.md` at the same path. The
-  upload modal shows session-only choices with a **session only** badge, and a **Save to library for
-  future sessions** checkbox (default on). `GET /api/skills/template` serves a starter zip.
+  upload modal shows session-only choices with a **session only** badge, and an unchecked **Save to
+  library for future sessions** checkbox (tick it to persist into `/data/skills`). `GET /api/skills/template` serves a starter zip.
 - API semantics: omitted `skills` → all library skills; `[]` → none; `[ids]` → exactly those (library
   or session-upload ids); unknown ids → 400. Selected ids are persisted in `ChatMeta.skills` and
   shown on chat/team headers (displayed by basename for session uploads).

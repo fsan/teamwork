@@ -88,8 +88,8 @@ docker compose exec herdr sh -lc 'curl -sS -m 5 https://example.com'
   session-only uploads use the `session-skills` volume at `/data/session-skills`. `settings.json`
   includes `/data/skills` and each agent is started with `--no-skills --skill <selected path>`.
   Startup pane output lists the loaded skills under `[Skills]`; add `./skills/<name>/SKILL.md` or
-  upload a `.zip`/`.tar`/`.tar.gz` from the creation modal (check **Save to library for future
-  sessions** to persist it in `./skills`, uncheck for a session-only skill).
+  upload a `.zip`/`.tar`/`.tar.gz` from the creation modal (tick **Save to library for future
+  sessions** to persist it in `./skills`; leave it unchecked for a session-only skill).
 
 ## Workspace menu debugging
 

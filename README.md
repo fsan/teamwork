@@ -152,8 +152,8 @@ modal; those overrides are stored in the app state and take precedence over `.en
 - **Conversation** — messages, thinking blocks, tool calls, tool results, token usage, model, and
   cancelled-run markers are read structurally from Pi's JSONL session file (not scraped from the
   terminal). Images in user/assistant/tool messages (base64 blocks or attachment/workspace links)
-  render inline with click-to-open. Markdown image references such as `![plot](/workspace/plot.png)`
-  are fetched through the app's workspace-image endpoint. The terminal is only shown for live
+  render inline with click-to-open. Markdown image references such as `![plot](/workspace/plot.png)`, relative paths, and
+  inline `<img>` tags are rendered (resolved relative to the markdown file in the file preview). The terminal is only shown for live
   progress while working/starting or when an agent is blocked.
 - **Composer & images** — Enter sends, Shift+Enter adds a newline. The 📎 button attaches up to 8
   images per message (PNG/JPEG/GIF/WebP/BMP/AVIF, max 10 MB each) with thumbnail previews and remove

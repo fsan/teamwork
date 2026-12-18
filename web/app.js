@@ -304,20 +304,174 @@
       .replace(/'/g, '&#39;');
   }
 
-  function resolveImageSrc(rawSrc, chatId) {
+  function decodeHtmlEntities(value) {
+    return String(value ?? '')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#0*39;|&#x0*27;|&apos;/gi, "'")
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&amp;/gi, '&');
+  }
+
+  function splitLocalUrl(raw) {
+    const value = String(raw || '').trim();
+    const hashIdx = value.indexOf('#');
+    const withoutHash = hashIdx >= 0 ? value.slice(0, hashIdx) : value;
+    const fragment = hashIdx >= 0 ? value.slice(hashIdx) : '';
+    const queryIdx = withoutHash.indexOf('?');
+    return {
+      path: queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash,
+      suffix: fragment,
+    };
+  }
+
+  function decodeUrlPath(path) {
+    try {
+      return decodeURIComponent(path);
+    } catch {
+      return path;
+    }
+  }
+
+  function normalizeWorkspacePath(path) {
+    const parts = [];
+    for (const part of String(path || '').split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (!parts.length) return '';
+        parts.pop();
+        continue;
+      }
+      parts.push(part);
+    }
+    return parts.join('/');
+  }
+
+  function makeRenderContext(chatId, options = {}) {
+    const filePath = String(options.filePath || '');
+    const dirParts = filePath.split('/').filter(Boolean);
+    dirParts.pop();
+    return {
+      chatId: chatId || '',
+      filePath,
+      baseDir: dirParts.join('/'),
+      refs: options.refs || new Map(),
+    };
+  }
+
+  function resolveImageSrc(rawSrc, ctx) {
     const src = String(rawSrc || '').trim();
     if (!src) return '';
     if (/^(https?:\/\/|data:image\/|\/api\/)/i.test(src)) return src;
+    const chatId = ctx?.chatId || '';
     if (!chatId) return '';
     if (src.startsWith('/workspace/')) {
       return `/api/chats/${encodeURIComponent(chatId)}/workspace-image?path=${encodeURIComponent(src)}`;
     }
+    if (ctx?.filePath) {
+      const local = splitLocalUrl(src);
+      const rawPath = decodeUrlPath(local.path);
+      if (!rawPath) return '';
+      const rel = rawPath.startsWith('/')
+        ? normalizeWorkspacePath(rawPath.slice(1))
+        : normalizeWorkspacePath(ctx.baseDir ? `${ctx.baseDir}/${rawPath}` : rawPath);
+      if (!rel) return '';
+      return `/api/chats/${encodeURIComponent(chatId)}/files/content?path=${encodeURIComponent(rel)}`;
+    }
     if (!src.startsWith('/') && /\.(png|jpe?g|gif|webp|bmp|avif)(?:[?#].*)?$/i.test(src)) {
-      const rel = src.replace(/^\.\//, '').replace(/^workspace\//, '');
-      const full = `/workspace/${rel}`;
+      const local = splitLocalUrl(src);
+      const rel = decodeUrlPath(local.path).replace(/^\.\//, '').replace(/^workspace\//, '');
+      const full = `/workspace/${normalizeWorkspacePath(rel)}`;
       return `/api/chats/${encodeURIComponent(chatId)}/workspace-image?path=${encodeURIComponent(full)}`;
     }
     return '';
+  }
+
+  function resolveLinkUrl(raw, ctx) {
+    const url = String(raw || '').trim().replace(/^<|>$/g, '');
+    if (!url) return '';
+    if (/^\s*(?:javascript|vbscript|data):/i.test(url)) return '';
+    if (/^(?:https?:|mailto:|tel:|#)/i.test(url)) return url;
+    if (/^\/api\//i.test(url)) return url;
+    if (ctx?.filePath && ctx.chatId) {
+      if (url.startsWith('//')) return '';
+      const local = splitLocalUrl(url);
+      const rawPath = decodeUrlPath(local.path);
+      if (!rawPath) return '';
+      let rel;
+      if (rawPath.startsWith('/workspace/')) {
+        rel = normalizeWorkspacePath(rawPath.slice('/workspace/'.length));
+      } else if (rawPath.startsWith('/')) {
+        rel = normalizeWorkspacePath(rawPath.slice(1));
+      } else {
+        rel = normalizeWorkspacePath(ctx.baseDir ? `${ctx.baseDir}/${rawPath}` : rawPath);
+      }
+      if (!rel) return '';
+      return `/api/chats/${encodeURIComponent(ctx.chatId)}/files/content?path=${encodeURIComponent(rel)}${local.suffix || ''}`;
+    }
+    if (url.startsWith('/') && !url.startsWith('//')) return url;
+    if (url.startsWith('./') || url.startsWith('../')) return url;
+    return '';
+  }
+
+  function normalizeRefKey(label) {
+    return String(label || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  function extractReferenceDefinitions(lines) {
+    const refs = new Map();
+    const remaining = [];
+    let fenceChar = '';
+    let fenceLen = 0;
+    for (const line of lines) {
+      if (fenceChar) {
+        remaining.push(line);
+        const close = line.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
+        if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+          fenceChar = '';
+          fenceLen = 0;
+        }
+        continue;
+      }
+      const fence = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+      if (fence) {
+        fenceChar = fence[1][0];
+        fenceLen = fence[1].length;
+        remaining.push(line);
+        continue;
+      }
+      const match = line.match(/^\s{0,3}\[([^\]]+)\]:\s*(?:<([^>\n]+)>|(\S+))(?:\s+(?:"([^"]*)"|'([^']*)'|\(([^)]*)\)))?\s*$/);
+      if (match) {
+        const key = normalizeRefKey(match[1]);
+        if (key && !refs.has(key)) {
+          refs.set(key, {
+            url: decodeHtmlEntities(match[2] || match[3] || ''),
+            title: decodeHtmlEntities(match[4] ?? match[5] ?? match[6] ?? ''),
+          });
+          remaining.push('');
+          continue;
+        }
+      }
+      remaining.push(line);
+    }
+    return { refs, lines: remaining };
+  }
+
+  function parseHtmlAttributes(raw) {
+    const attrs = {};
+    const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+    let match;
+    while ((match = re.exec(raw))) {
+      const name = match[1].toLowerCase();
+      const value = match[2] !== undefined ? match[2] : match[3] !== undefined ? match[3] : match[4];
+      attrs[name] = decodeHtmlEntities(value);
+    }
+    return attrs;
+  }
+
+  function sanitizeDimension(value) {
+    const trimmed = String(value || '').trim();
+    return /^\d{1,4}(?:\.\d+)?(?:px|%)?$/.test(trimmed) ? trimmed : '';
   }
 
   function renderImagesHtml(images) {
@@ -334,34 +488,88 @@
     return chunks.length ? `<div class="msg-images">${chunks.join('')}</div>` : '';
   }
 
-  function renderInline(raw, chatId) {
+  function renderInline(raw, ctx) {
     const tokens = [];
     const protect = (html) => {
       const index = tokens.length;
       tokens.push(html);
       return `\u0000T${index}\u0000`;
     };
+    const chatId = ctx?.chatId || '';
+    const refs = ctx?.refs || new Map();
+    const lookupRef = (label) => {
+      const key = normalizeRefKey(label);
+      return key && refs.has(key) ? refs.get(key) : null;
+    };
+    const renderRefImage = (alt, label) => {
+      const def = lookupRef(label);
+      if (!def) return '';
+      const resolved = resolveImageSrc(def.url, ctx);
+      if (!resolved) return '';
+      return renderMarkdownImage(resolved, alt || '', def.title);
+    };
     let text = String(raw ?? '');
     // Backslash escapes.
     text = text.replace(/\\([\\`*_{}\[\]()#+\-.!|~>])/g, (_, ch) => protect(escapeHtml(ch)));
     // Inline code spans.
     text = text.replace(/`([^`\n]+)`/g, (_, code) => protect(`<code>${escapeHtml(code)}</code>`));
-    // Images before links so ![alt](url) isn't parsed as a link.
+    // Raw HTML images (GitHub-style markdown allows simple inline HTML).
+    text = text.replace(/<img\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi, (match) => {
+      const attrs = parseHtmlAttributes(match.replace(/^<img\b/i, '').replace(/\/?>\s*$/, ''));
+      if (!attrs.src) return match;
+      const resolved = resolveImageSrc(attrs.src, ctx);
+      if (!resolved) return match;
+      return protect(renderMarkdownImage(resolved, attrs.alt || '', attrs.title || '', {
+        width: attrs.width,
+        height: attrs.height,
+      }));
+    });
+    text = text.replace(/<br\s*\/?>/gi, () => protect('<br>'));
+    // Reference-style images.
+    text = text.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (match, alt, label) => {
+      const html = renderRefImage(alt, label || alt);
+      return html ? protect(html) : match;
+    });
+    text = text.replace(/!\[([^\]]*)\](?![\[(])/g, (match, alt) => {
+      const html = renderRefImage(alt, alt);
+      return html ? protect(html) : match;
+    });
+    // Inline images before links so ![alt](url) isn't parsed as a link.
     text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/g, (match, alt, src, title) => {
-      const resolved = resolveImageSrc(src, chatId);
+      const resolved = resolveImageSrc(src, ctx);
       if (!resolved) return match;
       return protect(renderMarkdownImage(resolved, alt, title));
     });
+    // Reference-style links.
+    text = text.replace(/(!?)\[([^\]]+)\]\[([^\]]*)\]/g, (match, bang, label, ref) => {
+      if (bang) return match;
+      const def = lookupRef(ref || label);
+      if (!def) return match;
+      const safe = resolveLinkUrl(def.url, ctx);
+      if (!safe) return match;
+      const titleAttr = def.title ? ` title="${escapeHtml(def.title)}"` : '';
+      return protect(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${formatInlineFragment(label)}</a>`);
+    });
     // Inline links.
     text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/g, (match, label, href, title) => {
-      const safe = sanitizeLinkUrl(href);
+      const safe = resolveLinkUrl(href, ctx);
       if (!safe) return match;
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
       return protect(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${formatInlineFragment(label)}</a>`);
     });
+    // Shortcut reference links.
+    text = text.replace(/(!?)\[([^\]]+)\](?![\[(])/g, (match, bang, label) => {
+      if (bang) return match;
+      const def = lookupRef(label);
+      if (!def) return match;
+      const safe = resolveLinkUrl(def.url, ctx);
+      if (!safe) return match;
+      const titleAttr = def.title ? ` title="${escapeHtml(def.title)}"` : '';
+      return protect(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${formatInlineFragment(label)}</a>`);
+    });
     // Angle-bracket autolinks.
     text = text.replace(/<((?:https?:\/\/|mailto:)[^>\s]+)>/gi, (match, url) => {
-      const safe = sanitizeLinkUrl(url);
+      const safe = resolveLinkUrl(url, ctx);
       if (!safe) return match;
       return protect(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`);
     });
@@ -378,19 +586,13 @@
     return text;
   }
 
-  function sanitizeLinkUrl(raw) {
-    const url = String(raw || '').trim().replace(/^<|>$/g, '');
-    if (!url) return '';
-    if (/^\s*(?:javascript|vbscript|data):/i.test(url)) return '';
-    if (/^(?:https?:|mailto:|tel:|#)/i.test(url)) return url;
-    if (url.startsWith('/') && !url.startsWith('//')) return url;
-    if (url.startsWith('./') || url.startsWith('../')) return url;
-    return '';
-  }
-
-  function renderMarkdownImage(src, alt, title) {
+  function renderMarkdownImage(src, alt, title, extra = {}) {
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-    return `<a class="msg-image-link" href="${escapeHtml(src)}" target="_blank" rel="noopener"><img class="md-image" src="${escapeHtml(src)}" alt="${escapeHtml(alt || '')}"${titleAttr} loading="lazy"></a>`;
+    const width = sanitizeDimension(extra.width);
+    const height = sanitizeDimension(extra.height);
+    const widthAttr = width ? ` width="${escapeHtml(width)}"` : '';
+    const heightAttr = height ? ` height="${escapeHtml(height)}"` : '';
+    return `<a class="msg-image-link" href="${escapeHtml(src)}" target="_blank" rel="noopener"><img class="md-image" src="${escapeHtml(src)}" alt="${escapeHtml(alt || '')}"${titleAttr}${widthAttr}${heightAttr} loading="lazy"></a>`;
   }
 
   function applyInlineFormatting(text) {
@@ -475,7 +677,7 @@
     return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
   }
 
-  function consumeList(lines, start, chatId) {
+  function consumeList(lines, start, ctx) {
     const first = matchListItem(lines[start]);
     const baseIndent = first.indent;
     const ordered = first.ordered;
@@ -496,7 +698,7 @@
         const nextItem = matchListItem(nextLine);
         if (nextItem) {
           if (nextItem.indent > baseIndent) {
-            const child = consumeList(lines, i, chatId);
+            const child = consumeList(lines, i, ctx);
             nested += child.html;
             i = child.next;
             continue;
@@ -517,7 +719,7 @@
         prefix = `<input type="checkbox" class="md-task-checkbox" disabled${checked}> `;
         text = task[2];
       }
-      const rendered = renderInline(text, chatId).replace(/\n/g, '<br>');
+      const rendered = renderInline(text, ctx).replace(/\n/g, '<br>');
       html += `<li>${prefix}${rendered}${nested}</li>`;
     }
     html += ordered ? '</ol>' : '</ul>';
@@ -536,7 +738,7 @@
     return false;
   }
 
-  function parseMarkdownBlocks(lines, chatId) {
+  function parseMarkdownBlocks(lines, ctx) {
     const out = [];
     let i = 0;
     while (i < lines.length) {
@@ -564,7 +766,7 @@
       const heading = line.match(/^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/);
       if (heading) {
         const level = heading[1].length;
-        out.push(`<h${level}>${renderInline(heading[2], chatId)}</h${level}>`);
+        out.push(`<h${level}>${renderInline(heading[2], ctx)}</h${level}>`);
         i += 1;
         continue;
       }
@@ -587,7 +789,7 @@
           rows.push(splitTableRow(lines[i]));
           i += 1;
         }
-        const cellHtml = (tag, content, index) => `<${tag} style="text-align:${aligns[index] || 'left'}">${renderInline(content, chatId)}</${tag}>`;
+        const cellHtml = (tag, content, index) => `<${tag} style="text-align:${aligns[index] || 'left'}">${renderInline(content, ctx)}</${tag}>`;
         const headHtml = `<tr>${header.map((cell, index) => cellHtml('th', cell, index)).join('')}</tr>`;
         const bodyHtml = rows.map((row) => `<tr>${header.map((_, index) => cellHtml('td', row[index] ?? '', index)).join('')}</tr>`).join('');
         out.push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead>${bodyHtml ? `<tbody>${bodyHtml}</tbody>` : ''}</table></div>`);
@@ -599,11 +801,11 @@
           quote.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
           i += 1;
         }
-        out.push(`<blockquote>${parseMarkdownBlocks(quote, chatId)}</blockquote>`);
+        out.push(`<blockquote>${parseMarkdownBlocks(quote, ctx)}</blockquote>`);
         continue;
       }
       if (matchListItem(line)) {
-        const list = consumeList(lines, i, chatId);
+        const list = consumeList(lines, i, ctx);
         out.push(list.html);
         i = list.next;
         continue;
@@ -614,15 +816,17 @@
         paragraph.push(lines[i]);
         i += 1;
       }
-      out.push(`<p>${paragraph.map((p) => renderInline(p, chatId)).join('<br>')}</p>`);
+      out.push(`<p>${paragraph.map((p) => renderInline(p, ctx)).join('<br>')}</p>`);
     }
     return out.join('');
   }
 
-  function renderMarkdown(raw, chatId) {
+  function renderMarkdown(raw, chatId, options = {}) {
     const text = String(raw ?? '').replace(/\r\n?/g, '\n');
     if (!text.trim()) return '';
-    return parseMarkdownBlocks(text.split('\n'), chatId);
+    const { refs, lines } = extractReferenceDefinitions(text.split('\n'));
+    const ctx = makeRenderContext(chatId, { ...options, refs });
+    return parseMarkdownBlocks(lines, ctx);
   }
 
   function renderModeFor(chatId) {
@@ -2672,7 +2876,7 @@
       const text = await res.text();
       if (seq !== filePreviewSeq) return;
       els.filePreviewBody.innerHTML = text.trim()
-        ? renderMarkdown(text, chatId)
+        ? renderMarkdown(text, chatId, { filePath: path })
         : '<div class="file-empty">This file is empty.</div>';
     } catch (err) {
       if (seq !== filePreviewSeq) return;

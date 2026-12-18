@@ -60,18 +60,30 @@ fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<SkillInfo>) {
     }
 }
 
-fn read_skill(root: &Path, dir: &Path, file: &Path) -> Option<SkillInfo> {
+/// Parse a SKILL.md file and return (name, description). Description is required
+/// for Pi to load a skill; name falls back to the containing directory name.
+pub fn parse_skill_file(file: &Path) -> Option<(String, String)> {
     let text = std::fs::read_to_string(file).ok()?;
     let meta = parse_frontmatter(&text)?;
+    let parent = file.parent();
     let name = meta
         .get("name")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| dir.file_name().map(|s| s.to_string_lossy().to_string()))?;
+        .or_else(|| {
+            parent
+                .and_then(|d| d.file_name())
+                .map(|s| s.to_string_lossy().to_string())
+        })?;
     let description = meta
         .get("description")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())?;
+    Some((name, description))
+}
+
+fn read_skill(root: &Path, dir: &Path, file: &Path) -> Option<SkillInfo> {
+    let (name, description) = parse_skill_file(file)?;
     let rel = dir
         .strip_prefix(root)
         .ok()

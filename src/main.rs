@@ -2,8 +2,10 @@ mod api;
 mod config;
 mod herdr;
 mod pi_session;
+mod skill_upload;
 mod skills;
 mod state;
+mod usage;
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;

@@ -10,6 +10,8 @@ src/
   pi_session.rs incremental Pi JSONL session parser (messages, thinking, tools, usage)
   state.rs      persisted chat metadata, policy file writer, snapshot → AppView projection
   skills.rs     SKILL.md discovery/frontmatter parser and skill metadata
+skill_upload.rs  skill archive extraction (zip/tar/tar.gz), template zip, session/library install
+  usage.rs      Pi JSONL token-usage extraction + ISO8601 timestamp helpers
   config.rs     environment configuration and allowlist normalization
 web/
   index.html    single-page chat UI (Telegram/WhatsApp-Web layout)
@@ -43,6 +45,12 @@ Then rebuild the app image: `docker compose build app && docker compose up -d ap
 make serve
 curl -s localhost:3000/api/health
 curl -s localhost:3000/api/skills
+# Template + upload smoke test:
+curl -sS -o /tmp/skill-template.zip localhost:3000/api/skills/template
+# session-only upload (not listed by GET /api/skills):
+curl -sS -X POST -F 'file=@/tmp/my-skill.zip' 'localhost:3000/api/skills/upload?save=false'
+# saved to ./skills for future sessions:
+curl -sS -X POST -F 'file=@/tmp/my-skill.zip' 'localhost:3000/api/skills/upload?save=true'
 curl -s -X POST localhost:3000/api/chats -H 'content-type: application/json' \
   -d '{"title":"Test","skills":["code-review"],"network":{"mode":"allowlist","allow":[]}}'
 # use the returned chat_id:
@@ -76,10 +84,25 @@ docker compose exec herdr sh -lc 'curl -sS -m 5 https://example.com'
 - Pi is preconfigured with the Herdr extension and provider `models.json` under
   `/data/pi-agent`, persisted in the `pi-agent` volume. `PI_OFFLINE=1` stops automatic pi.dev
   catalogue/version network calls; the `fd` binary is preinstalled for Pi's find tool.
-- Skills are bind-mounted from `./skills` to `/data/skills`; `settings.json` includes that path and
-  each agent is started with `--no-skills --skill <selected path>`. Startup pane output lists the
-  loaded skills under `[Skills]`; add `./skills/<name>/SKILL.md` to make a new skill selectable in
-  the UI.
+- Skills are bind-mounted from `./skills` to `/data/skills` (writable by `app`, read-only in `herdr`);
+  session-only uploads use the `session-skills` volume at `/data/session-skills`. `settings.json`
+  includes `/data/skills` and each agent is started with `--no-skills --skill <selected path>`.
+  Startup pane output lists the loaded skills under `[Skills]`; add `./skills/<name>/SKILL.md` or
+  upload a `.zip`/`.tar`/`.tar.gz` from the creation modal (check **Save to library for future
+  sessions** to persist it in `./skills`, uncheck for a session-only skill).
+
+## Workspace menu debugging
+
+```bash
+# token totals / series for a workspace
+curl -s localhost:3000/api/workspaces/w1/usage | jq '{totals, agents: [.agents[] | {title, tokens, requests}]}'
+# readable / structured conversation downloads
+curl -s 'localhost:3000/api/workspaces/w1/export?format=md' | head -40
+curl -s 'localhost:3000/api/workspaces/w1/export?format=json' | jq '.agents | length'
+# archive toggle and workspace deletion
+curl -s -X POST localhost:3000/api/workspaces/w1/archive -H 'content-type: application/json' -d '{"archived":true}'
+curl -s -X DELETE localhost:3000/api/workspaces/<id>
+```
 
 ## Common issues
 

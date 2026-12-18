@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -17,10 +17,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::config::{normalize_policy_mode, Config};
 use crate::herdr::HerdrError;
 use crate::pi_session::SessionSummary;
+use crate::skill_upload::{build_template_zip, store_uploaded_skills};
 use crate::skills::{scan_skills, SkillInfo};
 use crate::state::{
-    unix_ms, write_policy_file, ChatMeta, ChatView, NetworkPolicy, TeamMeta,
+    unix_ms, write_policy_file, ChatMeta, ChatView, NetworkPolicy, TeamMeta, WorkspaceView,
 };
+use crate::usage::{iso8601_from_ms, parse_usage_events};
 use crate::Shared;
 
 pub fn router(shared: std::sync::Arc<Shared>) -> Router {
@@ -34,7 +36,13 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/events", get(events))
         .route("/api/models", get(get_models))
         .route("/api/skills", get(get_skills))
+        .route("/api/skills/template", get(skill_template))
+        .route("/api/skills/upload", post(upload_skill))
         .route("/api/workspaces", get(get_workspaces))
+        .route("/api/workspaces/{id}/usage", get(workspace_usage))
+        .route("/api/workspaces/{id}/export", get(export_workspace))
+        .route("/api/workspaces/{id}/archive", post(archive_workspace))
+        .route("/api/workspaces/{id}", delete(delete_workspace))
         .route("/api/chats", post(create_chat))
         .route("/api/teams", post(create_team))
         .route("/api/team/roster", get(team_roster))
@@ -50,6 +58,7 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/chats/{id}/network", get(get_network))
         .route("/api/chats/{id}/network", put(update_network))
         .route("/api/network/log", get(network_log))
+        .layer(DefaultBodyLimit::max(25 * 1024 * 1024))
         .with_state(shared)
 }
 
@@ -254,12 +263,656 @@ async fn get_workspaces(State(shared): State<std::sync::Arc<Shared>>) -> Json<Va
     Json(json!({"workspaces": view.workspaces}))
 }
 
+fn find_workspace(view: &crate::state::AppView, id: &str) -> Result<WorkspaceView, ApiError> {
+    view.workspaces
+        .iter()
+        .find(|w| w.id == id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("workspace {id} not found")))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UsageQuery {
+    #[serde(default)]
+    from_ms: Option<u64>,
+    #[serde(default)]
+    to_ms: Option<u64>,
+    #[serde(default)]
+    bucket_ms: Option<u64>,
+}
+
+fn choose_usage_bucket_ms(span_ms: u64) -> u64 {
+    let hour = 3_600_000u64;
+    let day = 86_400_000u64;
+    if span_ms <= 6 * hour {
+        5 * 60_000
+    } else if span_ms <= 2 * day {
+        hour
+    } else if span_ms <= 60 * day {
+        day
+    } else if span_ms <= 365 * day {
+        7 * day
+    } else {
+        30 * day
+    }
+}
+
+async fn workspace_usage(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<UsageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let ws = find_workspace(&view, &id)?;
+    let chats: Vec<ChatView> = view
+        .chats
+        .iter()
+        .filter(|c| c.workspace_id == id)
+        .cloned()
+        .collect();
+
+    let mut totals = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64); // tokens, input, output, cache_read, cache_write, requests
+    let mut agents: Vec<Value> = Vec::new();
+    let mut all_events: Vec<(String, String, String, crate::usage::UsageEvent)> = Vec::new();
+    let mut min_ts: Option<u64> = None;
+    let mut max_ts: Option<u64> = None;
+
+    for chat in &chats {
+        let mut events = chat
+            .session_path
+            .as_deref()
+            .map(|p| parse_usage_events(std::path::Path::new(p)))
+            .unwrap_or_default();
+        events.retain(|e| {
+            q.from_ms.map(|f| e.ts >= f).unwrap_or(true)
+                && q.to_ms.map(|t| e.ts <= t).unwrap_or(true)
+        });
+        let mut a_tokens = 0u64;
+        let mut a_input = 0u64;
+        let mut a_output = 0u64;
+        let mut a_cache_read = 0u64;
+        let mut a_cache_write = 0u64;
+        let mut a_first: Option<u64> = None;
+        let mut a_last: Option<u64> = None;
+        for ev in &events {
+            a_tokens += ev.tokens;
+            a_input += ev.input;
+            a_output += ev.output;
+            a_cache_read += ev.cache_read;
+            a_cache_write += ev.cache_write;
+            a_first = Some(a_first.map(|v| v.min(ev.ts)).unwrap_or(ev.ts));
+            a_last = Some(a_last.map(|v| v.max(ev.ts)).unwrap_or(ev.ts));
+            min_ts = Some(min_ts.map(|v| v.min(ev.ts)).unwrap_or(ev.ts));
+            max_ts = Some(max_ts.map(|v| v.max(ev.ts)).unwrap_or(ev.ts));
+            all_events.push((
+                chat.id.clone(),
+                chat.title.clone(),
+                chat.agent_name.clone().unwrap_or_else(|| chat.id.clone()),
+                ev.clone(),
+            ));
+        }
+        let a_requests = events.len() as u64;
+        totals.0 += a_tokens;
+        totals.1 += a_input;
+        totals.2 += a_output;
+        totals.3 += a_cache_read;
+        totals.4 += a_cache_write;
+        totals.5 += a_requests;
+        agents.push(json!({
+            "chat_id": chat.id,
+            "title": chat.title,
+            "agent_name": chat.agent_name,
+            "model": chat.model,
+            "status": chat.status,
+            "has_session": chat.has_session,
+            "session_path": chat.session_path,
+            "tokens": a_tokens,
+            "input": a_input,
+            "output": a_output,
+            "cache_read": a_cache_read,
+            "cache_write": a_cache_write,
+            "requests": a_requests,
+            "first_ts": a_first,
+            "last_ts": a_last,
+        }));
+    }
+    agents.sort_by(|a, b| {
+        let at = a.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+        let bt = b.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+        bt.cmp(&at).then_with(|| {
+            a.get("title").and_then(Value::as_str).unwrap_or("")
+                .cmp(b.get("title").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+
+    let now = unix_ms();
+    let start = q.from_ms.unwrap_or(min_ts.unwrap_or(0));
+    let end = q
+        .to_ms
+        .unwrap_or_else(|| if q.from_ms.is_some() { now.max(max_ts.unwrap_or(0)) } else { max_ts.unwrap_or(now) });
+    let mut bucket_ms = q
+        .bucket_ms
+        .filter(|b| *b >= 1000)
+        .unwrap_or_else(|| choose_usage_bucket_ms(end.saturating_sub(start)));
+    if bucket_ms < 1000 {
+        bucket_ms = 1000;
+    }
+    while end.saturating_sub(start) / bucket_ms > 400 {
+        bucket_ms = bucket_ms.saturating_mul(2);
+    }
+
+    let mut series: Vec<Value> = Vec::new();
+    if !all_events.is_empty() {
+        let range_start = q.from_ms.unwrap_or(min_ts.unwrap_or(start));
+        let range_end = q.to_ms.unwrap_or(if q.from_ms.is_some() { end } else { max_ts.unwrap_or(end) });
+        let first_bucket = (range_start / bucket_ms) * bucket_ms;
+        let last_bucket = (range_end / bucket_ms) * bucket_ms;
+        use std::collections::BTreeMap;
+        let mut buckets: BTreeMap<u64, [u64; 6]> = BTreeMap::new();
+        let mut t = first_bucket;
+        loop {
+            buckets.insert(t, [0; 6]);
+            if t >= last_bucket || buckets.len() > 600 {
+                break;
+            }
+            match t.checked_add(bucket_ms) {
+                Some(next) if next > t => t = next,
+                _ => break,
+            }
+        }
+        for (_, _, _, ev) in &all_events {
+            let b = (ev.ts / bucket_ms) * bucket_ms;
+            let entry = buckets.entry(b).or_insert([0; 6]);
+            entry[0] += ev.tokens;
+            entry[1] += ev.input;
+            entry[2] += ev.output;
+            entry[3] += ev.cache_read;
+            entry[4] += ev.cache_write;
+            entry[5] += 1;
+        }
+        for (t, vals) in buckets {
+            series.push(json!({
+                "start": t,
+                "end": t + bucket_ms,
+                "iso": iso8601_from_ms(t),
+                "tokens": vals[0],
+                "input": vals[1],
+                "output": vals[2],
+                "cache_read": vals[3],
+                "cache_write": vals[4],
+                "requests": vals[5],
+            }));
+        }
+    }
+
+    all_events.sort_by_key(|(_, _, _, ev)| ev.ts);
+    let events_json: Vec<Value> = all_events
+        .iter()
+        .map(|(chat_id, title, agent, ev)| {
+            json!({
+                "ts": ev.ts,
+                "iso": iso8601_from_ms(ev.ts),
+                "chat_id": chat_id,
+                "title": title,
+                "agent_name": agent,
+                "tokens": ev.tokens,
+                "input": ev.input,
+                "output": ev.output,
+                "cache_read": ev.cache_read,
+                "cache_write": ev.cache_write,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "workspace": ws,
+        "generated_at": now,
+        "from_ms": q.from_ms,
+        "to_ms": q.to_ms,
+        "bucket_ms": bucket_ms,
+        "totals": {
+            "tokens": totals.0,
+            "input": totals.1,
+            "output": totals.2,
+            "cache_read": totals.3,
+            "cache_write": totals.4,
+            "requests": totals.5,
+            "agents": chats.len(),
+            "used_agents": agents.iter().filter(|a| a.get("requests").and_then(Value::as_u64).unwrap_or(0) > 0).count(),
+            "first_ts": min_ts,
+            "last_ts": max_ts,
+        },
+        "agents": agents,
+        "series": series,
+        "events": events_json,
+    })))
+}
+
+fn safe_filename_part(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "workspace".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn md_message_heading(role: &str, ts_ms: Option<u64>, ts_iso: Option<&str>, extra: &str) -> String {
+    let when = ts_ms
+        .map(iso8601_from_ms)
+        .or_else(|| ts_iso.map(ToOwned::to_owned))
+        .unwrap_or_default();
+    let label = match role {
+        "user" => "👤 User",
+        "assistant" => "🤖 Assistant",
+        "tool" => "🔧 Tool",
+        "system" => "⚙ System",
+        _ => "Message",
+    };
+    let suffix = if when.is_empty() && extra.is_empty() {
+        String::new()
+    } else if when.is_empty() {
+        format!(" — {extra}")
+    } else if extra.is_empty() {
+        format!(" — {when}")
+    } else {
+        format!(" — {when} · {extra}")
+    };
+    format!("### {label}{suffix}\n\n")
+}
+
+fn render_markdown_transcript(chat: &ChatView, messages: &[crate::pi_session::ChatMessage]) -> String {
+    let mut out = String::new();
+    let agent_name = chat.agent_name.clone().unwrap_or_else(|| chat.id.clone());
+    out.push_str(&format!("## {} (`{}`)\n\n", chat.title, agent_name));
+    out.push_str(&format!("- Chat ID: `{}`\n", chat.id));
+    out.push_str(&format!("- Status: {}\n", chat.status_label));
+    if let Some(model) = &chat.model {
+        out.push_str(&format!("- Model: `{model}`\n"));
+    }
+    if let Some(cwd) = &chat.cwd {
+        out.push_str(&format!("- Working directory: `{cwd}`\n"));
+    }
+    if !chat.skills.is_empty() {
+        out.push_str(&format!("- Skills: {}\n", chat.skills.join(", ")));
+    }
+    out.push_str(&format!(
+        "- Network: {} (allow: {})\n",
+        chat.network.mode,
+        if chat.network.allow.is_empty() {
+            "—".to_string()
+        } else {
+            chat.network.allow.join(", ")
+        }
+    ));
+    if let Some(session) = &chat.session_path {
+        out.push_str(&format!("- Session file: `{session}`\n"));
+    }
+    out.push_str("\n");
+    if messages.is_empty() {
+        out.push_str("_No messages recorded._\n\n");
+        return out;
+    }
+    for msg in messages {
+        if msg.role == "user" {
+            out.push_str(&md_message_heading(
+                "user",
+                msg.timestamp_ms,
+                msg.timestamp.as_deref(),
+                "",
+            ));
+            if !msg.text.trim().is_empty() {
+                out.push_str(msg.text.trim());
+                out.push_str("\n\n");
+            }
+        } else if msg.role == "assistant" {
+            let mut extra_parts = Vec::new();
+            if let Some(model) = &msg.model {
+                extra_parts.push(model.clone());
+            }
+            if let Some(usage) = &msg.usage {
+                extra_parts.push(usage.clone());
+            }
+            out.push_str(&md_message_heading(
+                "assistant",
+                msg.timestamp_ms,
+                msg.timestamp.as_deref(),
+                &extra_parts.join(" · "),
+            ));
+            if let Some(thinking) = msg.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
+                out.push_str("<details>\n<summary>Thinking</summary>\n\n");
+                out.push_str(thinking.trim());
+                out.push_str("\n\n</details>\n\n");
+            }
+            for tc in &msg.tool_calls {
+                out.push_str(&format!(
+                    "**Tool call `{}`**\n\n```json\n{}\n```\n\n",
+                    tc.name, tc.arguments
+                ));
+            }
+            if !msg.text.trim().is_empty() {
+                out.push_str(msg.text.trim());
+                out.push_str("\n\n");
+            }
+            if let Some(err) = msg.error_message.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("> **Error:** {}\n\n", err.trim()));
+            } else if msg.stop_reason.as_deref() == Some("aborted") {
+                out.push_str("> _Run cancelled / interrupted._\n\n");
+            }
+        } else if msg.role == "tool" {
+            let name = msg.tool_name.clone().unwrap_or_else(|| "tool".into());
+            out.push_str(&md_message_heading(
+                "tool",
+                msg.timestamp_ms,
+                msg.timestamp.as_deref(),
+                if msg.is_error { "error" } else { "" },
+            ));
+            out.push_str(&format!(
+                "**{}**\n\n```text\n{}\n```\n\n",
+                name,
+                msg.text.trim_end()
+            ));
+        } else if msg.role == "system" {
+            out.push_str(&md_message_heading(
+                "system",
+                msg.timestamp_ms,
+                msg.timestamp.as_deref(),
+                "",
+            ));
+            out.push_str(msg.text.trim());
+            out.push_str("\n\n");
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ExportQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn export_workspace(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let ws = find_workspace(&view, &id)?;
+    let chats: Vec<ChatView> = view
+        .chats
+        .iter()
+        .filter(|c| c.workspace_id == id)
+        .cloned()
+        .collect();
+    let format = q.format.unwrap_or_else(|| "md".into()).to_ascii_lowercase();
+    let base_name = format!(
+        "{}-{}",
+        safe_filename_part(&ws.label),
+        safe_filename_part(&ws.id)
+    );
+    if format == "json" {
+        let agents: Vec<Value> = chats
+            .iter()
+            .map(|chat| {
+                let (summary, messages) = chat
+                    .session_path
+                    .as_deref()
+                    .map(|p| shared.cache.messages(std::path::Path::new(p)))
+                    .unwrap_or_default();
+                json!({
+                    "chat_id": chat.id,
+                    "pane_id": chat.pane_id,
+                    "title": chat.title,
+                    "agent_name": chat.agent_name,
+                    "agent_kind": chat.agent_kind,
+                    "status": chat.status,
+                    "status_label": chat.status_label,
+                    "model": chat.model,
+                    "cwd": chat.cwd,
+                    "skills": chat.skills,
+                    "network": chat.network,
+                    "session_path": chat.session_path,
+                    "session_id": chat.session_id,
+                    "created_at": chat.created_at,
+                    "summary": summary,
+                    "messages": messages,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "workspace": ws,
+            "exported_at": unix_ms(),
+            "exported_at_iso": iso8601_from_ms(unix_ms()),
+            "agent_count": chats.len(),
+            "agents": agents,
+        });
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+        let headers = [
+            (
+                header::CONTENT_TYPE,
+                "application/json; charset=utf-8".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{base_name}-conversations.json\""),
+            ),
+        ];
+        return Ok((headers, body).into_response());
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("# Workspace: {}\n\n", ws.label));
+    out.push_str(&format!("- Workspace ID: `{}`\n", ws.id));
+    out.push_str(&format!("- Exported: {}\n", iso8601_from_ms(unix_ms())));
+    if let Some(cwd) = &ws.cwd {
+        out.push_str(&format!("- Working directory: `{cwd}`\n"));
+    }
+    out.push_str(&format!("- Agents: {}\n\n", chats.len()));
+    out.push_str("---\n\n");
+    if chats.is_empty() {
+        out.push_str("_No agents in this workspace._\n");
+    }
+    for chat in &chats {
+        let (_summary, messages) = chat
+            .session_path
+            .as_deref()
+            .map(|p| shared.cache.messages(std::path::Path::new(p)))
+            .unwrap_or_default();
+        out.push_str(&render_markdown_transcript(chat, &messages));
+        out.push_str("---\n\n");
+    }
+    let headers = [
+        (
+            header::CONTENT_TYPE,
+            "text/markdown; charset=utf-8".to_string(),
+        ),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{base_name}-conversations.md\""),
+        ),
+    ];
+    Ok((headers, out).into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ArchiveWorkspaceRequest {
+    #[serde(default)]
+    archived: Option<bool>,
+}
+
+async fn archive_workspace(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Json(req): Json<ArchiveWorkspaceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    {
+        let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+        find_workspace(&view, &id)?;
+    }
+    let archived = req.archived.unwrap_or(true);
+    {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        if archived {
+            if !store.archived_workspaces.iter().any(|w| w == &id) {
+                store.archived_workspaces.push(id.clone());
+            }
+        } else {
+            store.archived_workspaces.retain(|w| w != &id);
+        }
+        store.save(&shared.cfg.data_dir.join("state.json"));
+    }
+    Ok(Json(json!({"ok": true, "workspace_id": id, "archived": archived})))
+}
+
+async fn delete_workspace(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    find_workspace(&view, &id)?;
+    let chats: Vec<ChatView> = view
+        .chats
+        .iter()
+        .filter(|c| c.workspace_id == id)
+        .cloned()
+        .collect();
+    let close_result = match shared.herdr.close_workspace(&id).await {
+        Ok(v) => v,
+        Err(err) => {
+            if err.code == "workspace_not_found" || err.code == "not_found" {
+                Value::Null
+            } else {
+                return Err(ApiError::from(err));
+            }
+        }
+    };
+    {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut touched_teams: HashSet<String> = HashSet::new();
+        for chat in &chats {
+            if let Some(meta) = store.chats.remove(&chat.id) {
+                if let Some(team_id) = meta.team_id {
+                    touched_teams.insert(team_id);
+                }
+            }
+        }
+        for team_id in touched_teams {
+            let still_used = store
+                .chats
+                .values()
+                .any(|m| m.team_id.as_deref() == Some(team_id.as_str()));
+            if !still_used {
+                store.teams.remove(&team_id);
+            }
+        }
+        store.archived_workspaces.retain(|w| w != &id);
+        store.save(&shared.cfg.data_dir.join("state.json"));
+        write_policy_file(&shared.cfg, &store);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "workspace_id": id,
+        "closed_chats": chats.len(),
+        "result": close_result,
+    })))
+}
+
 async fn get_skills(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
     let skills = scan_skills(&shared.cfg.skills_dir);
     Json(json!({
         "skills": skills,
         "skills_dir": shared.cfg.skills_dir.to_string_lossy(),
     }))
+}
+
+async fn skill_template() -> Result<Response, ApiError> {
+    let bytes = build_template_zip()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "template_error", e))?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/zip".to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"skill-template.zip\"".to_string(),
+        ),
+    ];
+    Ok((headers, bytes).into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UploadSkillQuery {
+    #[serde(default)]
+    save: Option<bool>,
+}
+
+async fn upload_skill(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Query(q): Query<UploadSkillQuery>,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let mut filename: Option<String> = None;
+    let mut data: Option<Vec<u8>> = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("invalid multipart upload: {e}")))?
+    {
+        let name = field.name().map(str::to_string);
+        let is_file = name.as_deref() == Some("file")
+            || (data.is_none() && field.file_name().is_some());
+        if !is_file {
+            continue;
+        }
+        let fname = field
+            .file_name()
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "skill-upload.zip".to_string());
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("failed to read uploaded archive: {e}")))?;
+        if bytes.len() > 20 * 1024 * 1024 {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "skill archive is larger than 20 MB",
+            ));
+        }
+        filename = Some(fname);
+        data = Some(bytes.to_vec());
+        break;
+    }
+    let bytes = data.ok_or_else(|| {
+        ApiError::bad_request("multipart field 'file' is required (a .zip, .tar, or .tar.gz archive)")
+    })?;
+    let filename = filename.unwrap_or_else(|| "skill-upload.zip".to_string());
+    let save = q.save.unwrap_or(false);
+    let uploaded = store_uploaded_skills(
+        &shared.cfg.skills_dir,
+        &shared.cfg.session_skills_dir,
+        &bytes,
+        &filename,
+        save,
+    )
+    .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({
+        "ok": true,
+        "saved": save,
+        "filename": filename,
+        "skills": uploaded,
+    })))
 }
 
 /// Resolve the requested skill selection against the shared skill library.
@@ -270,7 +923,12 @@ fn resolve_skill_selection(
     cfg: &Config,
     selection: Option<Vec<String>>,
 ) -> Result<Vec<SkillInfo>, ApiError> {
-    let available = scan_skills(&cfg.skills_dir);
+    let mut available = scan_skills(&cfg.skills_dir);
+    for skill in scan_skills(&cfg.session_skills_dir) {
+        if !available.iter().any(|s| s.id == skill.id) {
+            available.push(skill);
+        }
+    }
     match selection {
         None => Ok(available),
         Some(selected) => {

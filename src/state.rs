@@ -86,6 +86,8 @@ pub struct Store {
     pub chats: HashMap<String, ChatMeta>,
     #[serde(default)]
     pub teams: HashMap<String, TeamMeta>,
+    #[serde(default)]
+    pub archived_workspaces: Vec<String>,
 }
 
 impl Store {
@@ -140,6 +142,7 @@ pub struct WorkspaceView {
     pub chat_count: usize,
     pub cwd: Option<String>,
     pub agent_status: String,
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -464,6 +467,20 @@ pub fn build_view(
     });
     let chats: Vec<ChatView> = chats.into_iter().map(|(_, _, _, c)| c).collect();
 
+    let live_workspace_ids: std::collections::HashSet<String> = snapshot
+        .workspaces
+        .iter()
+        .map(|w| w.workspace_id.clone())
+        .collect();
+    let archived_before = store.archived_workspaces.len();
+    store
+        .archived_workspaces
+        .retain(|id| live_workspace_ids.contains(id));
+    if store.archived_workspaces.len() != archived_before {
+        store_changed = true;
+    }
+    let archived_set: std::collections::HashSet<String> =
+        store.archived_workspaces.iter().cloned().collect();
     let mut workspaces: Vec<WorkspaceView> = snapshot
         .workspaces
         .iter()
@@ -486,6 +503,7 @@ pub fn build_view(
                 chat_count,
                 cwd,
                 agent_status: w.agent_status.clone(),
+                archived: archived_set.contains(&w.workspace_id),
             }
         })
         .collect();

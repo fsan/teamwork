@@ -45,6 +45,9 @@
     ntAllowWrap: $('ntAllowWrap'),
     ntAllow: $('ntAllow'),
     ntSkills: $('ntSkills'),
+    ntSkillUpload: $('ntSkillUpload'),
+    ntSkillSave: $('ntSkillSave'),
+    ntSkillUploadStatus: $('ntSkillUploadStatus'),
     ntAddAgent: $('ntAddAgent'),
     ntAddCount: $('ntAddCount'),
     ntMemberCount: $('ntMemberCount'),
@@ -64,6 +67,9 @@
     ncAllowWrap: $('ncAllowWrap'),
     ncAllow: $('ncAllow'),
     ncSkills: $('ncSkills'),
+    ncSkillUpload: $('ncSkillUpload'),
+    ncSkillSave: $('ncSkillSave'),
+    ncSkillUploadStatus: $('ncSkillUploadStatus'),
     ncAgentName: $('ncAgentName'),
     ncSystemPrompt: $('ncSystemPrompt'),
     ncSubmit: $('ncSubmit'),
@@ -82,6 +88,20 @@
     renameModal: $('renameModal'),
     renameForm: $('renameForm'),
     renameInput: $('renameInput'),
+    workspaceMenu: $('workspaceMenu'),
+    usageModal: $('usageModal'),
+    usageTitle: $('usageTitle'),
+    usageRange: $('usageRange'),
+    usageRefreshBtn: $('usageRefreshBtn'),
+    usageExportCsv: $('usageExportCsv'),
+    usageExportJson: $('usageExportJson'),
+    usageError: $('usageError'),
+    usageTotals: $('usageTotals'),
+    usagePlot: $('usagePlot'),
+    usagePlotMeta: $('usagePlotMeta'),
+    usageLegend: $('usageLegend'),
+    usageAgentsBody: $('usageAgentsBody'),
+    usageSeriesBody: $('usageSeriesBody'),
     toasts: $('toasts'),
   };
 
@@ -115,9 +135,14 @@
   }
   let teamAgentRowSeq = 0;
   let availableSkills = [];
+  let sessionSkills = [];
   let skillsLoaded = false;
   const MAX_TEAM_MEMBERS = 16;
   const DEFAULT_MEMBER_PROMPT = 'You are a team member. Work on the tasks assigned by the master, report concrete results and blockers using team_message, and ask when unsure.';
+  let archivedExpanded = localStorage.getItem('herdr-chat-archived-open') === '1';
+  let contextMenuWorkspaceId = null;
+  let usageWorkspaceId = null;
+  let usageData = null;
 
   // ---------- Utilities ----------
   function escapeHtml(value) {
@@ -169,7 +194,8 @@
 
   async function api(path, options = {}) {
     const opts = { ...options, headers: { ...(options.headers || {}) } };
-    if (opts.body && typeof opts.body !== 'string') {
+    const isFormData = typeof FormData !== 'undefined' && opts.body instanceof FormData;
+    if (opts.body && typeof opts.body !== 'string' && !isFormData) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(opts.body);
     }
@@ -358,9 +384,27 @@
   }
 
   // ---------- Skills picker ----------
+  function skillLabel(id) {
+    const value = String(id || '');
+    const idx = value.lastIndexOf('/');
+    return idx >= 0 ? value.slice(idx + 1) : value;
+  }
+
+  function pickerSkills() {
+    const seen = new Set();
+    const merged = [];
+    for (const skill of [...availableSkills, ...sessionSkills]) {
+      if (!skill || !skill.id || seen.has(skill.id)) continue;
+      seen.add(skill.id);
+      merged.push(skill);
+    }
+    return merged;
+  }
+
   function renderSkillsPicker(el, opts = {}) {
     const allSelected = opts.allSelected !== false;
-    if (!availableSkills.length) {
+    const skills = pickerSkills();
+    if (!skills.length) {
       el.innerHTML = `<span class="skill-empty">No skills found. Add a folder containing SKILL.md to ./skills on the host${skillsLoaded ? '' : ' (loading…)'}.</span>`;
       return;
     }
@@ -368,28 +412,81 @@
     const previous = new Set(
       [...el.querySelectorAll('input[type="checkbox"]:checked')].map((cb) => cb.value),
     );
+    const explicitSelection = Array.isArray(opts.selectedIds) ? new Set(opts.selectedIds) : null;
     const usePrevious = opts.preserveSelection && hadInputs;
     el.innerHTML = `
       <div class="skills-picker-head">
-        <span class="muted">${availableSkills.length} available</span>
+        <span class="muted">${skills.length} available</span>
         <span class="skills-picker-actions">
           <button type="button" class="btn ghost small" data-skills-all>All</button>
           <button type="button" class="btn ghost small" data-skills-none>None</button>
         </span>
       </div>
       <div class="skills-list">
-        ${availableSkills.map((skill) => {
-          const checked = usePrevious ? previous.has(skill.id) : allSelected;
+        ${skills.map((skill) => {
+          const checked = explicitSelection
+            ? explicitSelection.has(skill.id)
+            : (usePrevious ? previous.has(skill.id) : allSelected);
           const desc = skill.description || '';
+          const sessionOnly = skill.saved === false;
           return `<label class="skill-option" title="${escapeHtml(desc)}">
             <input type="checkbox" value="${escapeHtml(skill.id)}" ${checked ? 'checked' : ''}>
             <span class="skill-option-text">
-              <strong>${escapeHtml(skill.name || skill.id)} <span class="muted">· ${escapeHtml(skill.id)}</span></strong>
+              <strong>${escapeHtml(skill.name || skill.id)} <span class="muted">· ${escapeHtml(skill.id)}</span>${sessionOnly ? '<span class="skill-option-tag">session only</span>' : ''}</strong>
               <small>${escapeHtml(desc)}</small>
             </span>
           </label>`;
         }).join('')}
       </div>`;
+  }
+
+  async function uploadSkillArchive(prefix) {
+    const isChat = prefix === 'nc';
+    const fileInput = isChat ? els.ncSkillUpload : els.ntSkillUpload;
+    const saveInput = isChat ? els.ncSkillSave : els.ntSkillSave;
+    const statusEl = isChat ? els.ncSkillUploadStatus : els.ntSkillUploadStatus;
+    const picker = isChat ? els.ncSkills : els.ntSkills;
+    const file = fileInput?.files && fileInput.files[0];
+    if (!file) {
+      toast('Choose a .zip, .tar, or .tar.gz skill archive first', 'error');
+      return;
+    }
+    const save = Boolean(saveInput?.checked);
+    const currentSelected = selectedSkillIds(picker);
+    const form = new FormData();
+    form.append('file', file, file.name);
+    if (statusEl) statusEl.textContent = save ? 'Uploading and saving to library…' : 'Uploading for this session only…';
+    try {
+      const result = await api(`/api/skills/upload?save=${save ? 'true' : 'false'}`, {
+        method: 'POST',
+        body: form,
+      });
+      const uploaded = result.skills || [];
+      if (!uploaded.length) throw new Error('No skills were found in the uploaded archive');
+      if (save) {
+        await fetchSkills(true);
+        for (const skill of uploaded) {
+          skill.saved = true;
+          if (!availableSkills.some((s) => s.id === skill.id)) availableSkills.push(skill);
+        }
+      } else {
+        for (const skill of uploaded) {
+          skill.saved = false;
+          if (!sessionSkills.some((s) => s.id === skill.id)) sessionSkills.push(skill);
+        }
+      }
+      const newIds = uploaded.map((s) => s.id);
+      renderSkillsPicker(picker, { selectedIds: [...new Set([...currentSelected, ...newIds])] });
+      const names = uploaded.map((s) => s.name || skillLabel(s.id)).join(', ');
+      const message = `${uploaded.length} skill${uploaded.length === 1 ? '' : 's'} ${save ? 'saved to library' : 'loaded for this session'}: ${names}`;
+      if (statusEl) statusEl.textContent = message;
+      toast(message, 'success');
+    } catch (err) {
+      if (statusEl) statusEl.textContent = '';
+      toast(err.message || 'Skill upload failed', 'error');
+    } finally {
+      fileInput.value = '';
+    }
   }
 
   function selectedSkillIds(el) {
@@ -407,6 +504,10 @@
   }
 
   // ---------- Sidebar ----------
+  function workspaceById(id) {
+    return (state.workspaces || []).find((w) => w.id === id) || null;
+  }
+
   function groupChats() {
     const q = searchQuery.trim().toLowerCase();
     const filtered = state.chats.filter((chat) => {
@@ -421,28 +522,78 @@
         chat.model,
         chat.tab_label,
         ...(chat.skills || []),
+        ...(chat.skills || []).map(skillLabel),
       ]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q));
     });
     const groups = [];
     const byWs = new Map();
+    const wsById = new Map((state.workspaces || []).map((w) => [w.id, w]));
     for (const chat of filtered) {
       let group = byWs.get(chat.workspace_id);
       if (!group) {
+        const ws = wsById.get(chat.workspace_id);
         group = {
           id: chat.workspace_id,
-          label: chat.workspace_label || 'Workspace',
+          label: chat.workspace_label || ws?.label || 'Workspace',
           chats: [],
-          order: chat.workspace_number ?? 9999,
+          order: chat.workspace_number ?? ws?.number ?? 9999,
+          archived: Boolean(ws?.archived),
         };
         byWs.set(chat.workspace_id, group);
         groups.push(group);
+      } else if (!group.archived) {
+        const ws = wsById.get(chat.workspace_id);
+        if (ws?.archived) group.archived = true;
       }
       group.chats.push(chat);
     }
     groups.sort((a, b) => a.order - b.order);
     return groups;
+  }
+
+  function workspaceGroupHtml(group) {
+    const collapsed = collapsedWorkspaces.has(group.id);
+    const archived = Boolean(group.archived);
+    const chunks = [];
+    chunks.push(`<div class="workspace-group ${collapsed ? 'collapsed' : ''} ${archived ? 'archived' : ''}" data-ws="${escapeHtml(group.id)}">`);
+    chunks.push(`<div class="workspace-head" data-ws-toggle="${escapeHtml(group.id)}" title="Right-click for workspace actions">
+      <span class="chev">▾</span>
+      <span class="ws-label">${archived ? '📦 ' : ''}${escapeHtml(group.label)}</span>
+      <span class="ws-count">${group.chats.length}</span>
+      <button type="button" class="ws-menu-btn" data-ws-menu="${escapeHtml(group.id)}" title="Workspace actions" aria-label="Workspace actions">⋯</button>
+    </div>`);
+    chunks.push('<div class="workspace-chats">');
+    for (const chat of group.chats) {
+      const active = chat.id === selectedId ? 'active' : '';
+      const lastMs = chat.last_activity_ms || chat.created_at;
+      const preview = chat.preview || (chat.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet');
+      let badge = '';
+      if (chat.status === 'blocked') badge = '<span class="badge blocked">!</span>';
+      else if (chat.status === 'done') badge = '<span class="badge done">✓</span>';
+      else if (chat.status === 'working' || chat.status === 'starting') badge = '<span class="spinner small"></span>';
+      else if (chat.status === 'idle') badge = '<span class="badge">π</span>';
+      chunks.push(`<div class="chat-row ${active}" data-chat-id="${escapeHtml(chat.id)}" role="listitem" tabindex="0">
+        <div class="avatar">${escapeHtml(initials(chat.title))}
+          <span class="status-dot ${escapeHtml(chat.status || 'unknown')}"></span>
+        </div>
+        <div class="chat-row-main">
+          <div class="chat-row-top">
+            <span class="chat-row-title">${escapeHtml(chat.title)}</span>
+            <span class="chat-row-time">${escapeHtml(relativeTime(lastMs))}</span>
+          </div>
+          <div class="chat-row-bottom">
+            <span class="chat-row-preview ${chat.status === 'done' ? 'unread' : ''}">${escapeHtml(preview)}</span>
+            ${badge}
+            ${chat.team_id ? `<span class="team-tag" title="${chat.team_role === 'master' ? 'Team master' : 'Team member'} · ${escapeHtml(chat.team_name || 'Team')}">${chat.team_role === 'master' ? '👑' : '👥'}</span>` : ''}
+            <span class="net-tag" title="${escapeHtml(networkLabel(chat.network))}">${networkIcon(chat.network)}</span>
+          </div>
+        </div>
+      </div>`);
+    }
+    chunks.push('</div></div>');
+    return chunks.join('');
   }
 
   function renderSidebar() {
@@ -451,44 +602,23 @@
       els.chatList.innerHTML = `<div class="list-empty">${state.chats.length ? 'No chats match your search.' : 'No agent chats yet. Start one with ＋.'}</div>`;
       return;
     }
+    const activeGroups = groups.filter((g) => !g.archived);
+    const archivedGroups = groups.filter((g) => g.archived);
     const chunks = [];
-    for (const group of groups) {
-      const collapsed = collapsedWorkspaces.has(group.id);
-      chunks.push(`<div class="workspace-group ${collapsed ? 'collapsed' : ''}" data-ws="${escapeHtml(group.id)}">`);
-      chunks.push(`<div class="workspace-head" data-ws-toggle="${escapeHtml(group.id)}">
-        <span class="chev">▾</span>
-        <span>${escapeHtml(group.label)}</span>
-        <span class="ws-count">${group.chats.length}</span>
-      </div>`);
-      chunks.push('<div class="workspace-chats">');
-      for (const chat of group.chats) {
-        const active = chat.id === selectedId ? 'active' : '';
-        const lastMs = chat.last_activity_ms || chat.created_at;
-        const preview = chat.preview || (chat.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet');
-        let badge = '';
-        if (chat.status === 'blocked') badge = '<span class="badge blocked">!</span>';
-        else if (chat.status === 'done') badge = '<span class="badge done">✓</span>';
-        else if (chat.status === 'working' || chat.status === 'starting') badge = '<span class="spinner small"></span>';
-        else if (chat.status === 'idle') badge = '<span class="badge">π</span>';
-        chunks.push(`<div class="chat-row ${active}" data-chat-id="${escapeHtml(chat.id)}" role="listitem" tabindex="0">
-          <div class="avatar">${escapeHtml(initials(chat.title))}
-            <span class="status-dot ${escapeHtml(chat.status || 'unknown')}"></span>
-          </div>
-          <div class="chat-row-main">
-            <div class="chat-row-top">
-              <span class="chat-row-title">${escapeHtml(chat.title)}</span>
-              <span class="chat-row-time">${escapeHtml(relativeTime(lastMs))}</span>
-            </div>
-            <div class="chat-row-bottom">
-              <span class="chat-row-preview ${chat.status === 'done' ? 'unread' : ''}">${escapeHtml(preview)}</span>
-              ${badge}
-              ${chat.team_id ? `<span class="team-tag" title="${chat.team_role === 'master' ? 'Team master' : 'Team member'} · ${escapeHtml(chat.team_name || 'Team')}">${chat.team_role === 'master' ? '👑' : '👥'}</span>` : ''}
-              <span class="net-tag" title="${escapeHtml(networkLabel(chat.network))}">${networkIcon(chat.network)}</span>
-            </div>
-          </div>
-        </div>`);
+    for (const group of activeGroups) {
+      chunks.push(workspaceGroupHtml(group));
+    }
+    if (archivedGroups.length) {
+      chunks.push(`<button type="button" class="archived-toggle" data-archived-toggle aria-expanded="${archivedExpanded ? 'true' : 'false'}">
+        <span class="chev">${archivedExpanded ? '▾' : '▸'}</span>
+        <span>📦 Archived workspaces</span>
+        <span class="count">${archivedGroups.length}</span>
+      </button>`);
+      if (archivedExpanded) {
+        for (const group of archivedGroups) {
+          chunks.push(workspaceGroupHtml(group));
+        }
       }
-      chunks.push('</div></div>');
     }
     els.chatList.innerHTML = chunks.join('');
   }
@@ -548,7 +678,7 @@
       chat.workspace_label,
       chat.cwd,
       chat.model,
-      chat.skills?.length ? `🧩 ${chat.skills.join(', ')}` : null,
+      chat.skills?.length ? `🧩 ${chat.skills.map(skillLabel).join(', ')}` : null,
     ].filter(Boolean);
     els.chatMeta.textContent = metaParts.join(' · ');
     els.chatMeta.title = metaParts.join(' · ');
@@ -753,7 +883,7 @@
             <span class="avatar small">${escapeHtml(initials(m.title))}<span class="status-dot ${escapeHtml(m.status || 'unknown')}"></span></span>
             <span class="team-pane-name">${escapeHtml(m.title)}</span>
             <span class="role-badge ${isMaster ? 'master' : ''}">${isMaster ? 'MASTER' : 'member'}</span>
-            ${m.skills?.length ? `<span class="skill-badge" title="Skills: ${escapeHtml(m.skills.join(', '))}">🧩 ${escapeHtml(m.skills.join(', '))}</span>` : ''}
+            ${m.skills?.length ? `<span class="skill-badge" title="Skills: ${escapeHtml(m.skills.join(', '))}">🧩 ${escapeHtml(m.skills.map(skillLabel).join(', '))}</span>` : ''}
           </div>
           <div class="team-pane-meta">
             <span class="status-pill small ${escapeHtml(m.status || 'unknown')}">${escapeHtml(status)}</span>
@@ -983,6 +1113,363 @@
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }
 
+  // ---------- Workspace context menu ----------
+  function formatCompactNumber(value) {
+    const n = Number(value || 0);
+    if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k`;
+    return String(Math.round(n));
+  }
+
+  function formatNumber(value) {
+    return Number(value || 0).toLocaleString();
+  }
+
+  function safeDownloadName(raw) {
+    return String(raw || 'workspace').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'workspace';
+  }
+
+  function downloadText(filename, content, mime = 'text/plain') {
+    const blob = new Blob([content], { type: `${mime};charset=utf-8` });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function triggerWorkspaceDownload(workspaceId, format) {
+    const ws = workspaceById(workspaceId);
+    const a = document.createElement('a');
+    a.href = `/api/workspaces/${encodeURIComponent(workspaceId)}/export?format=${encodeURIComponent(format)}`;
+    a.download = `${safeDownloadName(ws?.label || workspaceId)}-${format === 'json' ? 'conversations.json' : 'conversations.md'}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function closeWorkspaceMenu() {
+    els.workspaceMenu.classList.add('hidden');
+    contextMenuWorkspaceId = null;
+  }
+
+  function openWorkspaceMenu(ws, x, y) {
+    if (!ws) return;
+    contextMenuWorkspaceId = ws.id;
+    els.workspaceMenu.innerHTML = `
+      <div class="context-menu-title">${escapeHtml(ws.label || ws.id)}</div>
+      <button type="button" class="context-menu-item" data-ws-action="usage">📊 <span>Token usage &amp; plot</span></button>
+      <button type="button" class="context-menu-item" data-ws-action="download-md">⬇ <span>Download conversations (.md)</span></button>
+      <button type="button" class="context-menu-item" data-ws-action="download-json">⬇ <span>Download conversations (.json)</span></button>
+      <div class="context-menu-sep"></div>
+      <button type="button" class="context-menu-item" data-ws-action="archive">${ws.archived ? '📂' : '📦'} <span>${ws.archived ? 'Unarchive workspace' : 'Archive workspace'}</span></button>
+      <div class="context-menu-sep"></div>
+      <button type="button" class="context-menu-item danger" data-ws-action="delete">🗑 <span>Delete workspace…</span></button>`;
+    els.workspaceMenu.classList.remove('hidden');
+    const rect = els.workspaceMenu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
+    els.workspaceMenu.style.left = `${left}px`;
+    els.workspaceMenu.style.top = `${top}px`;
+  }
+
+  async function refreshAfterWorkspaceMutation() {
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    await fetchState();
+  }
+
+  async function performWorkspaceAction(action) {
+    const wsId = contextMenuWorkspaceId;
+    if (!wsId) return;
+    const ws = workspaceById(wsId);
+    closeWorkspaceMenu();
+    if (action === 'usage') {
+      openUsageModal(wsId);
+      return;
+    }
+    if (action === 'download-md') {
+      triggerWorkspaceDownload(wsId, 'md');
+      toast('Downloading workspace conversations (.md)', 'success');
+      return;
+    }
+    if (action === 'download-json') {
+      triggerWorkspaceDownload(wsId, 'json');
+      toast('Downloading workspace conversations (.json)', 'success');
+      return;
+    }
+    if (action === 'archive') {
+      const nextArchived = !(ws?.archived);
+      try {
+        await api(`/api/workspaces/${encodeURIComponent(wsId)}/archive`, {
+          method: 'POST',
+          body: { archived: nextArchived },
+        });
+        if (nextArchived) {
+          archivedExpanded = true;
+          localStorage.setItem('herdr-chat-archived-open', '1');
+        }
+        toast(nextArchived ? 'Workspace archived' : 'Workspace unarchived', 'success');
+        await refreshAfterWorkspaceMutation();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+      return;
+    }
+    if (action === 'delete') {
+      const chats = state.chats.filter((c) => c.workspace_id === wsId);
+      const label = ws?.label || wsId;
+      const ok = confirm(`Delete workspace "${label}" and close its ${chats.length} agent pane${chats.length === 1 ? '' : 's'}?\n\nConversations and agent sessions will be removed from Herdr. Download conversations first if you need a copy.`);
+      if (!ok) return;
+      const selected = selectedChat();
+      const selectedInWorkspace = Boolean(selected && selected.workspace_id === wsId);
+      try {
+        await api(`/api/workspaces/${encodeURIComponent(wsId)}`, { method: 'DELETE' });
+        if (selectedInWorkspace) {
+          selectedId = null;
+          currentMessagesRevision = null;
+          selectedMessages = [];
+          localStorage.removeItem('herdr-chat-selected');
+        }
+        toast(`Workspace "${label}" deleted`, 'success');
+        await refreshAfterWorkspaceMutation();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+  }
+
+  // ---------- Workspace usage modal ----------
+  function formatBucketDuration(ms) {
+    const m = Number(ms || 0);
+    if (m < 3_600_000) return `${Math.max(1, Math.round(m / 60_000))}m`;
+    if (m < 86_400_000) return `${Math.round(m / 3_600_000)}h`;
+    if (m < 7 * 86_400_000) return `${Math.round(m / 86_400_000)}d`;
+    if (m < 30 * 86_400_000) return `${Math.round(m / (7 * 86_400_000))}w`;
+    return `${Math.round(m / (30 * 86_400_000))}mo`;
+  }
+
+  function formatPlotTime(ms, bucketMs) {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    if (bucketMs < 86_400_000) {
+      return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+    if (bucketMs < 30 * 86_400_000) {
+      return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    }
+    return d.toLocaleDateString([], { year: 'numeric', month: 'short' });
+  }
+
+  const USAGE_SEGMENTS = [
+    { key: 'input', color: '#4ea1ff', label: 'Input' },
+    { key: 'cache_read', color: '#f0b429', label: 'Cache read' },
+    { key: 'cache_write', color: '#b185db', label: 'Cache write' },
+    { key: 'output', color: '#48c78e', label: 'Output' },
+  ];
+
+  function renderUsagePlotSvg(series, bucketMs) {
+    const W = 920;
+    const H = 260;
+    const ml = 54;
+    const mr = 14;
+    const mt = 16;
+    const mb = 36;
+    const plotW = W - ml - mr;
+    const plotH = H - mt - mb;
+    const rawMax = Math.max(1, ...series.map((s) => Number(s.tokens) || 0));
+    const maxValue = rawMax * 1.12;
+    const n = series.length;
+    const step = plotW / n;
+    const barW = Math.max(2, Math.min(34, step * 0.72));
+    const parts = [];
+    for (let i = 0; i <= 4; i += 1) {
+      const val = (maxValue * i) / 4;
+      const y = mt + plotH - (plotH * i) / 4;
+      parts.push(`<line x1="${ml}" y1="${y.toFixed(1)}" x2="${W - mr}" y2="${y.toFixed(1)}" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>`);
+      parts.push(`<text x="${ml - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#7f95ab" font-size="10">${escapeHtml(formatCompactNumber(Math.round(val)))}</text>`);
+    }
+    series.forEach((s, i) => {
+      const x = ml + i * step + (step - barW) / 2;
+      const tokens = Number(s.tokens) || 0;
+      const totalH = Math.max(0, (tokens / maxValue) * plotH);
+      const baseY = mt + plotH;
+      const segValues = USAGE_SEGMENTS.map((seg) => Number(s[seg.key]) || 0);
+      const segSum = segValues.reduce((a, b) => a + b, 0);
+      const tooltip = `${formatPlotTime(s.start, bucketMs)} — ${formatNumber(tokens)} tokens\n` +
+        USAGE_SEGMENTS.map((seg) => `${seg.label}: ${formatNumber(s[seg.key] || 0)}`).join('\n') +
+        `\nRequests: ${formatNumber(s.requests || 0)}`;
+      const rects = [];
+      if (segSum > 0 && totalH > 0) {
+        let yCursor = baseY;
+        USAGE_SEGMENTS.forEach((seg, idx) => {
+          const h = (totalH * segValues[idx]) / segSum;
+          if (h <= 0.05) return;
+          yCursor -= h;
+          rects.push(`<rect x="${x.toFixed(2)}" y="${yCursor.toFixed(2)}" width="${barW.toFixed(2)}" height="${h.toFixed(2)}" fill="${seg.color}" rx="${Math.min(2, barW / 4).toFixed(2)}"/>`);
+        });
+      } else if (totalH > 0) {
+        rects.push(`<rect x="${x.toFixed(2)}" y="${(baseY - totalH).toFixed(2)}" width="${barW.toFixed(2)}" height="${totalH.toFixed(2)}" fill="#4ea1ff" rx="2"/>`);
+      }
+      parts.push(`<g><title>${escapeHtml(tooltip)}</title>${rects.join('') || `<rect x="${x.toFixed(2)}" y="${baseY - 1}" width="${barW.toFixed(2)}" height="1" fill="rgba(255,255,255,0.08)"/>`}</g>`);
+    });
+    const labelStride = Math.max(1, Math.ceil(n / 6));
+    for (let i = 0; i < n; i += labelStride) {
+      const x = ml + i * step + step / 2;
+      parts.push(`<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="#7f95ab" font-size="10">${escapeHtml(formatPlotTime(series[i].start, bucketMs))}</text>`);
+    }
+    if (n > 0 && (n - 1) % labelStride !== 0) {
+      const i = n - 1;
+      const x = ml + i * step + step / 2;
+      parts.push(`<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="end" fill="#7f95ab" font-size="10">${escapeHtml(formatPlotTime(series[i].start, bucketMs))}</text>`);
+    }
+    return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Token usage over time">${parts.join('')}</svg>`;
+  }
+
+  function renderUsage() {
+    const data = usageData;
+    if (!data) return;
+    const totals = data.totals || {};
+    const series = data.series || [];
+    const agents = data.agents || [];
+    const bucketMs = data.bucket_ms || 0;
+    els.usageTotals.innerHTML = [
+      ['Total tokens', formatNumber(totals.tokens), 'all agents in range'],
+      ['Input', formatNumber(totals.input), 'prompt tokens'],
+      ['Output', formatNumber(totals.output), 'completion tokens'],
+      ['Cache read', formatNumber(totals.cache_read), 'cache hits'],
+      ['Cache write', formatNumber(totals.cache_write), 'cache writes'],
+      ['Requests', formatNumber(totals.requests), 'assistant turns'],
+      ['Agents', `${formatNumber(totals.used_agents)} / ${formatNumber(totals.agents)}`, 'with usage in range'],
+    ].map(([label, value, sub]) => `<div class="usage-stat"><span class="label">${escapeHtml(label)}</span><span class="value" title="${escapeHtml(value)}">${escapeHtml(value)}</span><span class="sub">${escapeHtml(sub)}</span></div>`).join('');
+    const hasSeries = series.length > 0 && series.some((s) => (Number(s.tokens) || 0) > 0);
+    if (hasSeries) {
+      els.usagePlotMeta.textContent = `${formatBucketDuration(bucketMs)} buckets · ${formatPlotTime(series[0].start, bucketMs)} → ${formatPlotTime(series[series.length - 1].start, bucketMs)}`;
+      els.usagePlot.innerHTML = renderUsagePlotSvg(series, bucketMs);
+      els.usageLegend.innerHTML = USAGE_SEGMENTS.map((seg) => `<span class="item"><span class="swatch" style="background:${seg.color}"></span>${escapeHtml(seg.label)}</span>`).join('');
+    } else {
+      els.usagePlotMeta.textContent = 'No usage in this range';
+      els.usagePlot.innerHTML = '<div class="usage-empty">No token usage recorded in this range.</div>';
+      els.usageLegend.innerHTML = '';
+    }
+    if (!agents.length) {
+      els.usageAgentsBody.innerHTML = '<tr><td colspan="8" class="muted">No agents in this workspace</td></tr>';
+    } else {
+      els.usageAgentsBody.innerHTML = agents.map((a) => `<tr>
+        <td class="agent-cell" title="${escapeHtml(a.title || a.agent_name || a.chat_id)}${a.model ? ` · ${escapeHtml(a.model)}` : ''}">${escapeHtml(a.title || a.chat_id)} <span class="muted">${escapeHtml(a.agent_name || '')}</span></td>
+        <td>${escapeHtml(a.status || '')}</td>
+        <td class="num">${formatNumber(a.requests)}</td>
+        <td class="num">${formatNumber(a.input)}</td>
+        <td class="num">${formatNumber(a.output)}</td>
+        <td class="num">${formatNumber(a.cache_read)}</td>
+        <td class="num">${formatNumber(a.cache_write)}</td>
+        <td class="num"><strong>${formatNumber(a.tokens)}</strong></td>
+      </tr>`).join('');
+    }
+    if (!series.length) {
+      els.usageSeriesBody.innerHTML = '<tr><td colspan="7" class="muted">No usage in this range</td></tr>';
+    } else {
+      els.usageSeriesBody.innerHTML = series.map((row) => `<tr>
+        <td title="${escapeHtml(row.iso || '')}">${escapeHtml(formatPlotTime(row.start, bucketMs))}</td>
+        <td class="num">${formatNumber(row.requests)}</td>
+        <td class="num">${formatNumber(row.input)}</td>
+        <td class="num">${formatNumber(row.output)}</td>
+        <td class="num">${formatNumber(row.cache_read)}</td>
+        <td class="num">${formatNumber(row.cache_write)}</td>
+        <td class="num"><strong>${formatNumber(row.tokens)}</strong></td>
+      </tr>`).join('');
+    }
+  }
+
+  async function loadUsage() {
+    if (!usageWorkspaceId) return;
+    els.usageError.classList.add('hidden');
+    const params = new URLSearchParams();
+    const range = els.usageRange.value || 'all';
+    if (range !== 'all') {
+      const span = range === '24h' ? 86_400_000 : range === '7d' ? 7 * 86_400_000 : 30 * 86_400_000;
+      params.set('from_ms', String(Date.now() - span));
+    }
+    const qs = params.toString();
+    try {
+      const data = await api(`/api/workspaces/${encodeURIComponent(usageWorkspaceId)}/usage${qs ? `?${qs}` : ''}`);
+      if (!usageWorkspaceId) return;
+      usageData = data;
+      renderUsage();
+    } catch (err) {
+      usageData = null;
+      els.usageError.textContent = err.message || 'Failed to load usage';
+      els.usageError.classList.remove('hidden');
+      els.usageTotals.innerHTML = '';
+      els.usagePlot.innerHTML = '<div class="usage-empty">Could not load usage.</div>';
+      els.usageLegend.innerHTML = '';
+      els.usageAgentsBody.innerHTML = '';
+      els.usageSeriesBody.innerHTML = '';
+    }
+  }
+
+  async function openUsageModal(workspaceId) {
+    const ws = workspaceById(workspaceId);
+    usageWorkspaceId = workspaceId;
+    usageData = null;
+    els.usageTitle.textContent = `Usage · ${ws?.label || workspaceId}`;
+    els.usageRange.value = 'all';
+    els.usageError.classList.add('hidden');
+    els.usageTotals.innerHTML = '';
+    els.usagePlotMeta.textContent = '';
+    els.usagePlot.innerHTML = '<div class="usage-empty">Loading usage…</div>';
+    els.usageLegend.innerHTML = '';
+    els.usageAgentsBody.innerHTML = '<tr><td colspan="8" class="muted">Loading…</td></tr>';
+    els.usageSeriesBody.innerHTML = '<tr><td colspan="7" class="muted">Loading…</td></tr>';
+    openModal(els.usageModal);
+    await loadUsage();
+  }
+
+  function exportUsageCsv() {
+    if (!usageData) {
+      toast('No usage data to export', 'error');
+      return;
+    }
+    const ws = workspaceById(usageWorkspaceId);
+    const series = usageData.series || [];
+    const header = 'bucket_start_iso,bucket_start_ms,requests,input,output,cache_read,cache_write,tokens';
+    const lines = series.map((row) => [
+      row.iso || '',
+      row.start,
+      row.requests || 0,
+      row.input || 0,
+      row.output || 0,
+      row.cache_read || 0,
+      row.cache_write || 0,
+      row.tokens || 0,
+    ].join(','));
+    const range = els.usageRange.value || 'all';
+    downloadText(
+      `usage-${safeDownloadName(ws?.label || usageWorkspaceId)}-${range}.csv`,
+      `${header}\n${lines.join('\n')}${lines.length ? '\n' : ''}`,
+      'text/csv',
+    );
+    toast('Usage CSV exported', 'success');
+  }
+
+  function exportUsageJson() {
+    if (!usageData) {
+      toast('No usage data to export', 'error');
+      return;
+    }
+    const ws = workspaceById(usageWorkspaceId);
+    const range = els.usageRange.value || 'all';
+    downloadText(
+      `usage-${safeDownloadName(ws?.label || usageWorkspaceId)}-${range}.json`,
+      JSON.stringify(usageData, null, 2),
+      'application/json',
+    );
+    toast('Usage JSON exported', 'success');
+  }
+
   // ---------- Modals ----------
   function openModal(el) {
     el.classList.remove('hidden');
@@ -991,7 +1478,9 @@
     el.classList.add('hidden');
   }
   function closeAllModals() {
-    [els.newTeamModal, els.newChatModal, els.networkModal, els.terminalModal, els.renameModal].forEach(closeModal);
+    [els.usageModal, els.newTeamModal, els.newChatModal, els.networkModal, els.terminalModal, els.renameModal].forEach(closeModal);
+    if (els.usageModal && !els.usageModal.classList.contains('hidden')) usageWorkspaceId = null;
+    closeWorkspaceMenu();
   }
 
   function populateModelInputs() {
@@ -1036,6 +1525,8 @@
     els.ncWorkspaceLabelWrap.classList.toggle('hidden', Boolean(firstExisting));
     els.ncWorkspaceLabel.value = '';
     populateModelInputs();
+    sessionSkills = [];
+    if (els.ncSkillUploadStatus) els.ncSkillUploadStatus.textContent = '';
     renderSkillsPicker(els.ncSkills, { allSelected: true });
     fetchSkills().then(() => {
       if (!els.newChatModal.classList.contains('hidden')) {
@@ -1218,6 +1709,8 @@
     els.ntAllowWrap.classList.remove('hidden');
     els.ntWorkspaceLabelWrap.classList.toggle('hidden', Boolean(firstExisting));
     els.ntWorkspaceLabel.value = '';
+    sessionSkills = [];
+    if (els.ntSkillUploadStatus) els.ntSkillUploadStatus.textContent = '';
     renderSkillsPicker(els.ntSkills, { allSelected: true });
     fetchSkills().then(() => {
       if (!els.newTeamModal.classList.contains('hidden')) {
@@ -1484,6 +1977,12 @@
   function bindEvents() {
     $('newChatBtn').addEventListener('click', openNewChatModal);
     $('emptyNewChatBtn').addEventListener('click', openNewChatModal);
+    els.ncSkillUpload.addEventListener('change', () => {
+      if (els.ncSkillUpload.files && els.ncSkillUpload.files.length) uploadSkillArchive('nc');
+    });
+    els.ntSkillUpload.addEventListener('change', () => {
+      if (els.ntSkillUpload.files && els.ntSkillUpload.files.length) uploadSkillArchive('nt');
+    });
     $('newTeamBtn').addEventListener('click', openNewTeamModal);
     $('emptyNewTeamBtn').addEventListener('click', openNewTeamModal);
     els.searchInput.addEventListener('input', () => {
@@ -1492,6 +1991,23 @@
     });
 
     els.chatList.addEventListener('click', (event) => {
+      const menuBtn = event.target.closest('[data-ws-menu]');
+      if (menuBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const wsId = menuBtn.getAttribute('data-ws-menu');
+        const ws = workspaceById(wsId);
+        const rect = menuBtn.getBoundingClientRect();
+        openWorkspaceMenu(ws, rect.left, rect.bottom + 4);
+        return;
+      }
+      const archivedToggle = event.target.closest('[data-archived-toggle]');
+      if (archivedToggle) {
+        archivedExpanded = !archivedExpanded;
+        localStorage.setItem('herdr-chat-archived-open', archivedExpanded ? '1' : '0');
+        renderSidebar();
+        return;
+      }
       const toggle = event.target.closest('[data-ws-toggle]');
       if (toggle) {
         const ws = toggle.getAttribute('data-ws-toggle');
@@ -1514,6 +2030,27 @@
         selectChat(row.getAttribute('data-chat-id'));
       }
     });
+    els.chatList.addEventListener('contextmenu', (event) => {
+      const groupEl = event.target.closest('.workspace-group');
+      if (!groupEl) return;
+      const wsId = groupEl.getAttribute('data-ws');
+      const ws = workspaceById(wsId);
+      if (!ws) return;
+      event.preventDefault();
+      openWorkspaceMenu(ws, event.clientX, event.clientY);
+    });
+    els.chatList.addEventListener('scroll', closeWorkspaceMenu, true);
+    window.addEventListener('resize', closeWorkspaceMenu);
+    els.workspaceMenu.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-ws-action]');
+      if (!item) return;
+      event.preventDefault();
+      performWorkspaceAction(item.getAttribute('data-ws-action'));
+    });
+    els.usageRange.addEventListener('change', loadUsage);
+    els.usageRefreshBtn.addEventListener('click', loadUsage);
+    els.usageExportCsv.addEventListener('click', exportUsageCsv);
+    els.usageExportJson.addEventListener('click', exportUsageJson);
 
     els.backBtn.addEventListener('click', () => {
       document.body.classList.add('sidebar-open');
@@ -1553,19 +2090,30 @@
 
     // Modal close handlers
     document.addEventListener('click', (event) => {
+      if (!event.target.closest('#workspaceMenu') && !event.target.closest('[data-ws-menu]')) {
+        closeWorkspaceMenu();
+      }
       const closer = event.target.closest('[data-close]');
       if (closer) {
         const target = $(closer.getAttribute('data-close'));
-        if (target) closeModal(target);
+        if (target) {
+          closeModal(target);
+          if (target === els.usageModal) usageWorkspaceId = null;
+        }
         return;
       }
       if (event.target.classList?.contains('modal-backdrop')) {
+        if (event.target === els.usageModal) usageWorkspaceId = null;
         closeModal(event.target);
       }
     });
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
-        if (!els.networkModal.classList.contains('hidden') || !els.terminalModal.classList.contains('hidden')
+        if (!els.workspaceMenu.classList.contains('hidden')) {
+          closeWorkspaceMenu();
+          return;
+        }
+        if (!els.usageModal.classList.contains('hidden') || !els.networkModal.classList.contains('hidden') || !els.terminalModal.classList.contains('hidden')
           || !els.newChatModal.classList.contains('hidden') || !els.newTeamModal.classList.contains('hidden')
           || !els.renameModal.classList.contains('hidden')) {
           closeAllModals();

@@ -127,6 +127,16 @@ compatibility flags as shown in `.env.example`.
   header and team pane header. To add a skill, create `./skills/<name>/SKILL.md` with `name` and
   `description` YAML frontmatter (see Pi's Agent Skills format); `GET /api/skills` refreshes
   automatically on page load and when a modal opens.
+- **Workspace context menu** — right-click a workspace group (or click its `⋯` button) for:
+  - **Token usage & plot** — totals (tokens, input/output, cache read/write, requests, used agents),
+    per-agent breakdown, a stacked SVG plot of usage over time with selectable time ranges
+    (all / 24h / 7d / 30d), and export as CSV (bucket table) or JSON (full usage payload).
+  - **Download conversations** — export every agent conversation in the workspace as a readable
+    Markdown transcript (`.md`) or structured JSON (`.json`).
+  - **Archive / Unarchive workspace** — archived workspaces move into a collapsible "Archived
+    workspaces" section in the sidebar (persisted in app state).
+  - **Delete workspace…** — closes the Herdr workspace and all its agent panes, then removes chat,
+    team, policy and archive metadata (with confirmation).
 - **Rename / Delete (close)** — renames the Herdr tab/chat or closes the tab/pane and removes metadata.
 
 ## Architecture
@@ -167,15 +177,23 @@ so coordination uses the same supported Herdr path as user chat messages.
 - The repository ships default skills in `skills/`: `herdr` (official Herdr control skill),
   `code-review`, `systematic-debugging`, and `plan-first`. Add your own `<name>/SKILL.md`
   directories there.
-- `./skills` is bind-mounted read-only at `/data/skills` in both `app` and `herdr`. `app` scans it
-  with `src/skills.rs` and exposes `GET /api/skills` (`{skills:[{id,name,description,path}], skills_dir}`).
+- `./skills` is bind-mounted at `/data/skills` (`app` read-write so uploads can be saved to the
+  library, `herdr` read-only). `app` scans it with `src/skills.rs` and exposes `GET /api/skills`
+  (`{skills:[{id,name,description,path}], skills_dir}`). The named volume `session-skills` is
+  mounted read-write at `/data/session-skills` in `app` and read-only in `herdr` for session-only
+  uploads. `GET /api/skills/template` downloads a starter `my-skill/` folder as a zip;
+  `POST /api/skills/upload?save=true|false` accepts a multipart `file` field containing a `.zip`,
+  `.tar`, or `.tar.gz` with one or more skill folders (or a root `SKILL.md`), validates paths and
+  frontmatter, and returns the installed skill descriptors (`saved` is true for library skills and
+  false for session-only ids such as `<upload-id>/<folder>`).
 - Herdr's entrypoint adds `"skills": ["/data/skills"]` to Pi's `settings.json`, so Pi discovers the
   library by default even outside the web UI.
 - When launching an agent, the app passes `--no-skills --skill /data/skills/<selected>` for each
   chosen skill. This guarantees the agent sees exactly the skills selected at creation (not ambient
   project skills). An omitted `skills` field in the API means all available skills; `[]` disables
   skills; unknown ids return `400`.
-- Selected skill ids are persisted per chat (`ChatMeta.skills`, exposed as `skills` on each chat in
+- Selected skill ids (library ids or session upload ids) are persisted per chat (`ChatMeta.skills`,
+  exposed as `skills` on each chat in
   `/api/state`), with per-agent overrides supported for teams.
 
 ### Internet access control
@@ -216,8 +234,9 @@ Named Docker volumes:
 - `app-data` — app chat metadata and per-chat network tokens (`/data/app/state.json`).
 - `herdr-run` — Herdr Unix socket (`/run/herdr`).
 - `./workspace` — bind-mounted to `/workspace` in the Herdr container so agents edit your files.
-- `./skills` — bind-mounted read-only to `/data/skills` in the app and Herdr containers; edit
-  `SKILL.md` files on the host to add/update skills.
+- `./skills` — bind-mounted to `/data/skills` in the app (read-write) and Herdr (read-only); edit
+  `SKILL.md` files on the host or upload archives from the UI to add/update skills. Session-only
+  uploads live in the `session-skills` Docker volume (`/data/session-skills`).
 
 ## API overview
 
@@ -230,8 +249,14 @@ All endpoints return JSON (except static assets and SSE). Errors use
 | GET | `/api/state` | Full `AppView` snapshot (workspaces + chats). |
 | GET | `/api/events` | SSE stream of `state` events. |
 | GET | `/api/models` | Configured provider/model suggestions. |
-| GET | `/api/skills` | Discovered Pi skills from `./skills` (id, name, description, path). |
-| GET | `/api/workspaces` | Workspace list from current snapshot. |
+| GET | `/api/skills` | Discovered Pi library skills from `./skills` (id, name, description, path). |
+| GET | `/api/skills/template` | Download a starter skill folder as `skill-template.zip`. |
+| POST | `/api/skills/upload?save=true\|false` | Upload a `.zip`/`.tar`/`.tar.gz` skill archive (multipart `file`); optionally save it to the library for future sessions. |
+| GET | `/api/workspaces` | Workspace list from current snapshot (includes `archived` flag). |
+| GET | `/api/workspaces/{id}/usage` | Token usage totals, per-agent breakdown, time series and events (`?from_ms=&to_ms=&bucket_ms=`). |
+| GET | `/api/workspaces/{id}/export?format=md\|json` | Download conversations for all agents in the workspace. |
+| POST | `/api/workspaces/{id}/archive` | Archive/unarchive workspace (`{"archived": true\|false}`). |
+| DELETE | `/api/workspaces/{id}` | Close the Herdr workspace and remove its chat/team metadata. |
 | POST | `/api/chats` | Create chat/agent (see `docs/api.md`). |
 | POST | `/api/teams` | Create a multi-agent team session (`agents[]`, `is_master`, prompts). |
 | GET | `/api/team/roster` | Team roster for an agent (requires `X-Team-Token`). |
@@ -255,7 +280,8 @@ Chat IDs are Herdr pane IDs (e.g. `w1:p1`).
 Key `app` environment variables (defaults in parentheses):
 
 - `BIND_ADDR` (`0.0.0.0:3000`), `HERDR_SOCKET` (`/run/herdr/herdr.sock`)
-- `PI_AGENT_DIR` (`/data/pi-agent`), `SKILLS_DIR` (`/data/skills`), `DATA_DIR` (`/data/app`),
+- `PI_AGENT_DIR` (`/data/pi-agent`), `SKILLS_DIR` (`/data/skills`), `SESSION_SKILLS_DIR`
+  (`/data/session-skills`), `DATA_DIR` (`/data/app`),
   `POLICY_FILE` (`/data/policy/policies.json`)
 - `DEFAULT_CWD` (`/workspace`), `PI_PROVIDER` (`ollama`), `PI_MODEL` (`""`)
 - `EGRESS_PROXY_HOST` (`egress-proxy`), `EGRESS_PROXY_PORT` (`8888`)
@@ -281,7 +307,7 @@ docker compose logs -f app herdr egress-proxy model-relay
 ```
 
 The backend sources are in `src/` (`main.rs`, `api.rs`, `herdr.rs`, `pi_session.rs`, `state.rs`,
-`skills.rs`, `config.rs`). The UI is in `web/`. Default skills are in `skills/`. Proxy and relay
+`skills.rs`, `skill_upload.rs`, `usage.rs`, `config.rs`). The UI is in `web/`. Default skills are in `skills/`. Proxy and relay
 containers are tiny Python scripts in `docker/`.
 
 ## Security notes

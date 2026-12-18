@@ -266,6 +266,22 @@ impl HerdrClient {
         self.request("tab.close", json!({ "tab_id": tab_id })).await
     }
 
+    pub async fn close_workspace(&self, workspace_id: &str) -> Result<Value, HerdrError> {
+        let result = self
+            .request("workspace.close", json!({ "workspace_id": workspace_id }))
+            .await;
+        match result {
+            Err(err) if err.code == "workspace_group_close_required" => {
+                self.request(
+                    "workspace.close",
+                    json!({ "workspace_id": workspace_id, "close_group": true }),
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
     pub async fn close_pane(&self, pane_id: &str) -> Result<Value, HerdrError> {
         self.request("pane.close", json!({ "pane_id": pane_id })).await
     }

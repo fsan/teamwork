@@ -738,6 +738,29 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
 .skill-option-text strong { font-size: 12.5px; font-weight: 600; }
 .skill-option-text small { color: var(--muted); font-size: 11px; line-height: 1.35; }
 .skill-empty { color: var(--dim); font-size: 12px; padding: 4px; }
+.skills-field { gap: 7px; }
+.skills-field-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.skills-field-head > span { font-size: 12px; font-weight: 600; color: var(--muted); }
+.skill-template-link { font-size: 11.5px; color: #8ec5ff; text-decoration: none; }
+.skill-template-link:hover { text-decoration: underline; }
+.skill-upload-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.skill-upload-btn { cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+.skill-save-check { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
+.skill-save-check input { accent-color: var(--accent); }
+.skill-upload-status { font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.skill-option-tag {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(240, 180, 41, 0.16);
+  color: #ffd28c;
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  vertical-align: middle;
+}
 .skill-badge {
   font-size: 10px;
   padding: 2px 6px;
@@ -748,6 +771,130 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+
+/* ---------- Workspace context menu & usage ---------- */
+.workspace-head .ws-menu-btn {
+  margin-left: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 6px;
+  flex: none;
+}
+.workspace-head .ws-menu-btn:hover { color: var(--text); background: var(--panel-2); }
+.workspace-head .ws-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-group.archived { opacity: 0.72; }
+.workspace-group.archived .workspace-head { color: var(--dim); }
+.archived-toggle {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%;
+  margin-top: 12px;
+  padding: 7px 8px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+}
+.archived-toggle:hover { color: var(--muted); border-color: rgba(255,255,255,0.18); }
+.archived-toggle .count { margin-left: auto; font-weight: 600; }
+.archived-toggle .chev { font-size: 10px; }
+
+.context-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 236px;
+  max-width: 300px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #121c28;
+  box-shadow: 0 18px 45px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.context-menu-title {
+  padding: 6px 9px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-menu-item {
+  display: flex; align-items: center; gap: 9px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.context-menu-item:hover { background: var(--panel-3); }
+.context-menu-item.danger { color: #ff9aa4; }
+.context-menu-item.danger:hover { background: rgba(239, 91, 107, 0.14); }
+.context-menu-sep { height: 1px; background: var(--line); margin: 4px 2px; }
+
+.usage-modal { width: min(960px, 100%); }
+.usage-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.usage-toolbar-spacer { flex: 1; }
+.usage-range-field { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
+.usage-range-field select {
+  height: 30px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text); padding: 0 8px;
+}
+.usage-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; }
+.usage-stat {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+  padding: 10px 11px;
+  display: flex; flex-direction: column; gap: 4px;
+  min-width: 0;
+}
+.usage-stat .label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--dim); font-weight: 700; }
+.usage-stat .value { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; overflow: hidden; text-overflow: ellipsis; }
+.usage-stat .sub { font-size: 10.5px; color: var(--muted); }
+.usage-plot-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.usage-plot-head h4 { margin: 0; font-size: 13px; color: var(--muted); }
+.usage-plot {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(12, 19, 28, 0.72);
+  padding: 6px 6px 2px;
+  min-height: 150px;
+}
+.usage-plot svg { display: block; width: 100%; height: auto; max-height: 300px; }
+.usage-empty { color: var(--dim); font-size: 12.5px; text-align: center; padding: 44px 12px; }
+.usage-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); }
+.usage-legend .item { display: inline-flex; align-items: center; gap: 5px; }
+.usage-legend .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.usage-table-wrap { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+.usage-buckets-wrap { max-height: 180px; }
+.usage-table th, .usage-table td { white-space: nowrap; }
+.usage-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+.usage-table td.agent-cell { max-width: 210px; overflow: hidden; text-overflow: ellipsis; }
+
+@media (max-width: 720px) {
+  .usage-modal .modal-body { padding: 12px; }
+  .usage-totals { grid-template-columns: repeat(2, 1fr); }
 }
 
 /* ---------- Toasts ---------- */

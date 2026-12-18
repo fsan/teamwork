@@ -41,10 +41,58 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   An initial event is sent immediately; subsequent events are sent when the polled view changes.
 - `GET /api/models` → `{default_provider, default_model, providers:[{provider, api, base_url,
   models:[{id, name}]}], network_backend}`.
-- `GET /api/skills` → `{skills:[{id, name, description, path}], skills_dir}`. Skills are discovered
-  recursively from `SKILLS_DIR` (`/data/skills`, bind-mounted from `./skills`); `path` is the skill
+- `GET /api/skills` → `{skills:[{id, name, description, path}], skills_dir}`. Library skills are
+  discovered recursively from `SKILLS_DIR` (`/data/skills`, bind-mounted from `./skills`); `path` is the skill
   directory inside the shared mount.
-- `GET /api/workspaces` → `{workspaces: WorkspaceView[]}`.
+- `GET /api/workspaces` → `{workspaces: WorkspaceView[]}`. Each workspace includes `archived: bool`.
+- `GET /api/workspaces/{id}/usage?from_ms=&to_ms=&bucket_ms=` → workspace token analytics:
+  `{workspace, generated_at, from_ms, to_ms, bucket_ms, totals:{tokens,input,output,cache_read,
+  cache_write,requests,agents,used_agents,first_ts,last_ts}, agents:[{chat_id,title,agent_name,
+  model,status,tokens,input,output,cache_read,cache_write,requests,first_ts,last_ts}],
+  series:[{start,end,iso,tokens,input,output,cache_read,cache_write,requests}], events:[...]}`.
+  Usage is parsed from Pi JSONL assistant messages; `bucket_ms` is chosen automatically from the
+  requested/observed time span (5m/1h/1d/7d/30d style) and capped to ~400 buckets.
+
+## Workspaces
+
+
+### Skill template and upload
+
+- `GET /api/skills/template` → downloads `skill-template.zip` containing `my-skill/SKILL.md` and
+  `my-skill/scripts/example.sh`.
+- `POST /api/skills/upload?save=true|false` with `multipart/form-data` field `file` containing a
+  `.zip`, `.tar`, or `.tar.gz` archive. Archives may contain one or more skill folders with
+  `SKILL.md`, or a root `SKILL.md` (folder name taken from frontmatter `name`). Unsafe paths,
+  symlinks, oversized archives, missing `description`, and unknown formats return `400`.
+  - `save=true` extracts each skill into `SKILLS_DIR/<folder>` (replacing an existing folder of the
+    same name), making it available to future sessions and `GET /api/skills`.
+  - `save=false` extracts each skill into `SESSION_SKILLS_DIR/<upload_id>/<folder>` for the current
+    creation only. It is **not** returned by `GET /api/skills`; its id is `<upload_id>/<folder>` and
+    is passed in `skills` to `POST /api/chats` or `POST /api/teams` (top-level or per-agent). The
+    folder stays readable to Herdr at the same path for the agent's lifetime.
+  - Response: `{ok:true, saved:bool, filename, skills:[{id, name, description, path, saved}]}`.
+
+### `GET /api/workspaces/{id}/export?format=md|json`
+
+Downloads all agent conversations in the workspace.
+
+- `format=md` (default) returns `text/markdown` with a section per agent (metadata + full user,
+  assistant, thinking, tool-call and tool-result transcript).
+- `format=json` returns `application/json` with workspace info and per-agent metadata, session
+  summary and structured messages.
+- Both set `Content-Disposition: attachment; filename="..."`.
+
+### `POST /api/workspaces/{id}/archive`
+
+Body `{"archived": true}` or `{"archived": false}`. Persists the archive flag in app state; the next
+state snapshot marks the workspace `archived: true`, and the sidebar moves it into the collapsible
+"Archived workspaces" section. Archived workspaces keep their running agents.
+
+### `DELETE /api/workspaces/{id}`
+
+Closes the Herdr workspace via `workspace.close` (retrying with `close_group: true` if Herdr reports
+`workspace_group_close_required`), then removes all chat metadata for its panes, orphaned team
+metadata, policy tokens and archive state. Running panes in that workspace are terminated by Herdr.
 
 ## Chats
 
@@ -71,8 +119,9 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   the existing workspace. `cwd` must be absolute or is resolved under `/workspace`.
 - `agent_name` is slugified (`[a-z0-9-]`), made unique against existing agents.
 - `provider`/`model` default to server config; `system_prompt` is appended to Pi's prompt.
-- `skills`: omit to load **all** discovered skills; `[]` disables skills (`--no-skills`); a non-empty
-  list of skill ids/names restricts the agent to exactly those skills. Unknown ids return `400`.
+- `skills`: omit to load **all** discovered library skills; `[]` disables skills (`--no-skills`); a
+  non-empty list of library ids/names or uploaded session skill ids (`<upload_id>/<folder>`)
+  restricts the agent to exactly those skills. Unknown ids return `400`.
 - `network` may be omitted; then `network_policy`/`network_allow` or server defaults are used.
 - Returns `{ok, chat_id, workspace_id, tab_id, agent_name, title, created_workspace, network,
   skills}`. `chat_id` is the Herdr pane id. Chat objects from `/api/state` also include `skills`

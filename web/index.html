@@ -166,10 +166,20 @@
             <textarea id="ntAllow" rows="2" placeholder="github.com, npmjs.org, pypi.org"></textarea>
           </label>
         </div>
-        <label class="field">
-          <span>Skills <span class="muted">(applies to all agents in this team)</span></span>
+        <div class="field skills-field">
+          <div class="skills-field-head">
+            <span>Skills <span class="muted">(applies to all agents in this team)</span></span>
+            <a class="skill-template-link" href="/api/skills/template" download="skill-template.zip">⬇ Download template folder (.zip)</a>
+          </div>
           <div id="ntSkills" class="skills-picker" data-skill-picker><span class="skill-empty">Loading skills…</span></div>
-        </label>
+          <div class="skill-upload-row">
+            <label class="btn ghost small skill-upload-btn">⬆ Upload .zip / .tar / .tar.gz
+              <input id="ntSkillUpload" type="file" accept=".zip,.tar,.tar.gz,.tgz,application/zip,application/gzip,application/x-tar" hidden>
+            </label>
+            <label class="skill-save-check"><input id="ntSkillSave" type="checkbox" checked> Save to library for future sessions</label>
+            <span id="ntSkillUploadStatus" class="muted skill-upload-status"></span>
+          </div>
+        </div>
         <div class="section-title-row team-agents-head">
           <h4>Agents <span class="muted" id="ntMemberCount">(2/16 · mark one as master / main agent)</span></h4>
           <div class="team-add-controls">
@@ -241,10 +251,20 @@
             <textarea id="ncAllow" rows="2" placeholder="github.com, npmjs.org, pypi.org"></textarea>
           </label>
         </div>
-        <label class="field">
-          <span>Skills <span class="muted">(loaded into this Pi agent)</span></span>
+        <div class="field skills-field">
+          <div class="skills-field-head">
+            <span>Skills <span class="muted">(loaded into this Pi agent)</span></span>
+            <a class="skill-template-link" href="/api/skills/template" download="skill-template.zip">⬇ Download template folder (.zip)</a>
+          </div>
           <div id="ncSkills" class="skills-picker" data-skill-picker><span class="skill-empty">Loading skills…</span></div>
-        </label>
+          <div class="skill-upload-row">
+            <label class="btn ghost small skill-upload-btn">⬆ Upload .zip / .tar / .tar.gz
+              <input id="ncSkillUpload" type="file" accept=".zip,.tar,.tar.gz,.tgz,application/zip,application/gzip,application/x-tar" hidden>
+            </label>
+            <label class="skill-save-check"><input id="ncSkillSave" type="checkbox" checked> Save to library for future sessions</label>
+            <span id="ncSkillUploadStatus" class="muted skill-upload-status"></span>
+          </div>
+        </div>
         <details class="advanced">
           <summary>Advanced options</summary>
           <div class="field-row">
@@ -359,6 +379,62 @@
           <button type="submit" class="btn primary">Save</button>
         </footer>
       </form>
+    </div>
+  </div>
+
+  <!-- Workspace context menu -->
+  <div id="workspaceMenu" class="context-menu hidden" role="menu" aria-label="Workspace actions"></div>
+
+  <!-- Workspace usage modal -->
+  <div id="usageModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="usageTitle">
+    <div class="modal wide usage-modal">
+      <header class="modal-head">
+        <h3 id="usageTitle">Workspace usage</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="usageModal">×</button>
+      </header>
+      <div class="modal-body">
+        <div class="usage-toolbar">
+          <label class="usage-range-field">
+            <span>Time range</span>
+            <select id="usageRange">
+              <option value="all">All time</option>
+              <option value="24h">Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+            </select>
+          </label>
+          <button type="button" id="usageRefreshBtn" class="btn ghost small">↻ Refresh</button>
+          <span class="usage-toolbar-spacer"></span>
+          <button type="button" id="usageExportCsv" class="btn ghost small">⬇ Export CSV</button>
+          <button type="button" id="usageExportJson" class="btn ghost small">⬇ Export JSON</button>
+        </div>
+        <div id="usageError" class="form-error hidden"></div>
+        <div id="usageTotals" class="usage-totals"></div>
+        <div class="usage-plot-head">
+          <h4>Token usage over time</h4>
+          <span id="usagePlotMeta" class="muted"></span>
+        </div>
+        <div id="usagePlot" class="usage-plot"></div>
+        <div id="usageLegend" class="usage-legend"></div>
+        <div class="section-title-row"><h4>Per agent</h4></div>
+        <div class="log-table-wrap usage-table-wrap">
+          <table class="log-table usage-table">
+            <thead>
+              <tr><th>Agent</th><th>Status</th><th class="num">Req</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Cache write</th><th class="num">Total tokens</th></tr>
+            </thead>
+            <tbody id="usageAgentsBody"><tr><td colspan="8" class="muted">No agents</td></tr></tbody>
+          </table>
+        </div>
+        <div class="section-title-row"><h4>Usage buckets</h4><span class="muted">Export CSV contains this table</span></div>
+        <div class="log-table-wrap usage-table-wrap usage-buckets-wrap">
+          <table class="log-table usage-table">
+            <thead>
+              <tr><th>Period start</th><th class="num">Req</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Cache write</th><th class="num">Total tokens</th></tr>
+            </thead>
+            <tbody id="usageSeriesBody"><tr><td colspan="7" class="muted">No usage in this range</td></tr></tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </div>
 

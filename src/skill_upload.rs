@@ -1,0 +1,382 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use flate2::read::GzDecoder;
+use serde::Serialize;
+
+use crate::skills::parse_skill_file;
+
+const MAX_ARCHIVE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 80 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 4000;
+
+pub const SKILL_TEMPLATE: &str = r#"---
+name: my-skill
+description: Replace this with what the skill does and when the model should use it. Be specific about trigger tasks so Pi knows when to load it.
+---
+
+# My skill
+
+Explain the workflow the agent should follow when this skill is relevant.
+
+## Instructions
+
+1. Describe the first concrete step.
+2. Add any constraints, checks, or conventions.
+3. Explain what the result should look like.
+
+## Bundled files
+
+Keep supporting scripts, references, or assets in this folder and refer to them with paths
+relative to this skill directory, for example `scripts/example.sh`.
+"#;
+
+pub const TEMPLATE_SCRIPT: &str = "#!/bin/sh\necho \"Replace this with your skill helper script\"\n";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadedSkill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub saved: bool,
+}
+
+pub fn build_template_zip() -> Result<Vec<u8>, String> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer
+            .start_file("my-skill/SKILL.md", options)
+            .map_err(|e| format!("failed to build template: {e}"))?;
+        writer
+            .write_all(SKILL_TEMPLATE.as_bytes())
+            .map_err(|e| format!("failed to build template: {e}"))?;
+        writer
+            .start_file("my-skill/scripts/example.sh", options)
+            .map_err(|e| format!("failed to build template: {e}"))?;
+        writer
+            .write_all(TEMPLATE_SCRIPT.as_bytes())
+            .map_err(|e| format!("failed to build template: {e}"))?;
+        writer
+            .finish()
+            .map_err(|e| format!("failed to build template: {e}"))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+pub fn store_uploaded_skills(
+    library_dir: &Path,
+    session_dir: &Path,
+    bytes: &[u8],
+    filename: &str,
+    save: bool,
+) -> Result<Vec<UploadedSkill>, String> {
+    if bytes.is_empty() {
+        return Err("uploaded archive is empty".into());
+    }
+    if bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err("skill archive is larger than 20 MB".into());
+    }
+    fs::create_dir_all(library_dir).map_err(|e| format!("cannot create skills library dir: {e}"))?;
+    fs::create_dir_all(session_dir).map_err(|e| format!("cannot create session skills dir: {e}"))?;
+    let staging = std::env::temp_dir().join(format!(
+        "herdr-skill-upload-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&staging).map_err(|e| format!("cannot create staging dir: {e}"))?;
+    let result = (|| -> Result<Vec<UploadedSkill>, String> {
+        extract_archive(bytes, filename, &staging)?;
+        let mut skill_dirs = Vec::new();
+        collect_skill_dirs(&staging, 0, &mut skill_dirs);
+        if skill_dirs.is_empty() {
+            return Err("no SKILL.md found in archive. Include a folder (for example my-skill/SKILL.md) or SKILL.md at the root.".into());
+        }
+        skill_dirs.sort();
+        let mut plans: Vec<(PathBuf, String, String, String)> = Vec::new();
+        let mut used_folders: HashSet<String> = HashSet::new();
+        for dir in skill_dirs {
+            let file = dir.join("SKILL.md");
+            let (name, description) = parse_skill_file(&file).ok_or_else(|| {
+                format!(
+                    "{} is missing valid frontmatter (required: name and description)",
+                    file.display()
+                )
+            })?;
+            let raw_folder = if dir == staging {
+                name.clone()
+            } else {
+                dir.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| name.clone())
+            };
+            let folder = sanitize_folder(&raw_folder);
+            if folder.is_empty() {
+                return Err("skill folder name is empty after sanitization".into());
+            }
+            if !used_folders.insert(folder.clone()) {
+                return Err(format!(
+                    "archive contains multiple skills with the same folder name '{folder}'"
+                ));
+            }
+            plans.push((dir, folder, name, description));
+        }
+
+        let upload_id = if save {
+            String::new()
+        } else {
+            uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+        };
+        let mut uploaded = Vec::new();
+        for (src, folder, name, description) in plans {
+            let (dest, id) = if save {
+                (library_dir.join(&folder), folder.clone())
+            } else {
+                (
+                    session_dir.join(&upload_id).join(&folder),
+                    format!("{upload_id}/{folder}"),
+                )
+            };
+            if dest.exists() {
+                if save {
+                    fs::remove_dir_all(&dest)
+                        .map_err(|e| format!("cannot replace existing skill '{folder}': {e}"))?;
+                } else {
+                    return Err(format!("session skill path already exists: {}", dest.display()));
+                }
+            }
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create skill destination: {e}"))?;
+            }
+            copy_dir_all(&src, &dest)?;
+            uploaded.push(UploadedSkill {
+                id,
+                name,
+                description,
+                path: dest.to_string_lossy().to_string(),
+                saved: save,
+            });
+        }
+        Ok(uploaded)
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+fn extract_archive(bytes: &[u8], filename: &str, dest: &Path) -> Result<(), String> {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".zip") || bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return extract_zip(bytes, dest);
+    }
+    if lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || (bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)
+    {
+        let decoder = GzDecoder::new(Cursor::new(bytes));
+        return extract_tar(decoder, dest);
+    }
+    if lower.ends_with(".tar") {
+        return extract_tar(Cursor::new(bytes), dest);
+    }
+    // Fall back to tar for extensionless tar archives.
+    extract_tar(Cursor::new(bytes), dest)
+}
+
+fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("invalid zip archive: {e}"))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err("archive contains too many entries".into());
+    }
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("cannot read zip entry: {e}"))?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err("archive contains an unsafe path (path traversal)".into());
+        };
+        validate_relative_path(&rel)?;
+        let out = dest.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| format!("cannot create directory: {e}"))?;
+            continue;
+        }
+        total = total.saturating_add(entry.size());
+        if total > MAX_EXTRACTED_BYTES {
+            return Err("archive expands to more than 80 MB".into());
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create directory: {e}"))?;
+        }
+        let mut file = File::create(&out).map_err(|e| format!("cannot write extracted file: {e}"))?;
+        io::copy(&mut entry, &mut file).map_err(|e| format!("cannot extract file: {e}"))?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out, fs::Permissions::from_mode(mode & 0o777));
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar<R: Read>(reader: R, dest: &Path) -> Result<(), String> {
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("invalid tar archive: {e}"))?;
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for entry in entries {
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err("archive contains too many entries".into());
+        }
+        let mut entry = entry.map_err(|e| format!("cannot read tar entry: {e}"))?;
+        let path = entry
+            .path()
+            .map_err(|e| format!("invalid tar entry path: {e}"))?
+            .to_path_buf();
+        validate_relative_path(&path)?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            continue;
+        }
+        let out = dest.join(&path);
+        if entry_type.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| format!("cannot create directory: {e}"))?;
+            continue;
+        }
+        if !entry_type.is_file() {
+            continue;
+        }
+        total = total.saturating_add(entry.size());
+        if total > MAX_EXTRACTED_BYTES {
+            return Err("archive expands to more than 80 MB".into());
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create directory: {e}"))?;
+        }
+        let mut file = File::create(&out).map_err(|e| format!("cannot write extracted file: {e}"))?;
+        io::copy(&mut entry, &mut file).map_err(|e| format!("cannot extract file: {e}"))?;
+        #[cfg(unix)]
+        if let Ok(mode) = entry.header().mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out, fs::Permissions::from_mode(mode & 0o777));
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_path(path: &Path) -> Result<(), String> {
+    if path.is_absolute() {
+        return Err("archive contains an absolute path".into());
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err("archive contains an unsafe path (path traversal)".into());
+    }
+    Ok(())
+}
+
+fn collect_skill_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 5 || out.len() >= 50 {
+        return;
+    }
+    if dir.join("SKILL.md").is_file() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut children: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "__MACOSX" || name == "node_modules" {
+                return None;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect();
+    children.sort();
+    for child in children {
+        collect_skill_dirs(&child, depth + 1, out);
+    }
+}
+
+fn sanitize_folder(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in raw.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    trimmed.chars().take(64).collect()
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("cannot create '{}': {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("cannot read '{}': {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read archive entry: {e}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("cannot stat extracted file: {e}"))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &target).map_err(|e| {
+                format!(
+                    "cannot copy '{}' to '{}': {e}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_folder_names() {
+        assert_eq!(sanitize_folder("My_Skill!"), "my-skill");
+        assert_eq!(sanitize_folder("  --Hello  World-- "), "hello-world");
+    }
+
+    #[test]
+    fn builds_template_zip() {
+        let bytes = build_template_zip().unwrap();
+        assert!(bytes.starts_with(b"PK"));
+    }
+}

@@ -289,11 +289,15 @@ so coordination uses the same supported Herdr path as user chat messages.
   Teams accept it at the top level (applies to all agents) and per agent as an override.
 - `false` (default): per-agent runtime copies are stripped of execute bits (`0644` files, `0755`
   directories), mounted read-only in Herdr, and the `docker/stormo-skill-tools.ts` Pi extension
-  adds a policy note plus blocks bash commands referencing `/data/agent-skills`, `/data/skills`, or
-  `/data/session-skills`. Direct execution of bundled tools fails with `Permission denied`;
-  deleting a chat/workspace removes its runtime directory.
+  adds a policy note plus blocks bash commands that execute, copy, or modify files in
+  `/data/agent-skills`, `/data/skills`, or `/data/session-skills`. Reading skill instructions and
+  normal project commands/tools remain allowed. Direct execution of bundled tools fails with
+  `Permission denied`; deleting a chat/workspace removes its runtime directory.
 - `true`: runtime copies keep executable bits (`0755` for executable files, `0644` for data), and
   Pi can run bundled binaries/scripts with bash.
+- The extension reads the live per-agent policy file written by the app on every turn/tool call, so
+  toggling `allow_skill_tools` (or changing skills) via **Edit settings** applies to an existing
+  agent after **Resume execution** without recreating the chat.
 - **Why not SELinux / limits:** SELinux is a host-level mandatory access control system and is not
   a good fit for per-chat dynamic policy in Docker Compose (Docker Desktop/macOS has no SELinux;
   agents run as root inside one shared `herdr` container and mounts/labels are not dynamic per

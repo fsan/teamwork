@@ -111,8 +111,8 @@ impl Drop for PreparedAgentSkills {
 
 
 /// Per-agent runtime directory shared with the Herdr container (mounted
-/// read-only there). Besides skill copies it holds the Stormo resume script and
-/// restore state used when Herdr restarts the server.
+/// read-only there). Besides skill copies it holds the Stormo resume script,
+/// restore state, and the live skill-tool policy read by the Pi extension.
 pub fn agent_runtime_dir(agent_skills_dir: &Path, agent_name: &str) -> PathBuf {
     let key = safe_component(agent_name);
     let key = if key.is_empty() { "agent".to_string() } else { key };
@@ -121,6 +121,30 @@ pub fn agent_runtime_dir(agent_skills_dir: &Path, agent_name: &str) -> PathBuf {
 
 pub fn agent_resume_script_path(agent_skills_dir: &Path, agent_name: &str) -> PathBuf {
     agent_runtime_dir(agent_skills_dir, agent_name).join("resume.sh")
+}
+
+/// Write the live skill-tool policy for an agent. The Pi extension reads this
+/// file on each turn/tool call, so editing `allow_skill_tools` or the selected
+/// skills applies to an already-running agent without restarting it.
+pub fn write_agent_skill_policy(
+    agent_skills_dir: &Path,
+    agent_name: &str,
+    allow_skill_tools: bool,
+    blocked_dirs: &[String],
+) -> Result<(), String> {
+    let dir = agent_runtime_dir(agent_skills_dir, agent_name);
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create runtime dir '{}': {e}", dir.display()))?;
+    let path = dir.join(".stormo-skill-policy.json");
+    let payload = serde_json::json!({
+        "allow_skill_tools": allow_skill_tools,
+        "blocked_dirs": blocked_dirs,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("cannot serialize skill policy: {e}"))?;
+    fs::write(&path, bytes)
+        .map_err(|e| format!("cannot write skill policy '{}': {e}", path.display()))?;
+    set_mode(&path, 0o644)
 }
 
 fn shell_quote(value: &str) -> String {

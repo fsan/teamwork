@@ -92,10 +92,12 @@
   `allow_skill_tools` is true, files with archive execute bits or ELF/`#!` signatures become `0755`;
   if false, all regular files stay `0644` (no execute/setuid/setgid/sticky bits). The runtime volume
   is mounted read-only into `herdr`, so agents cannot chmod these files. The app injects
-  `STORMO_SKILL_TOOLS_ALLOWED` and `STORMO_BLOCKED_SKILL_DIRS`; the
-  `docker/stormo-skill-tools.ts` Pi extension appends a policy note and blocks bash commands
-  referencing `/data/agent-skills`, `/data/skills`, or `/data/session-skills` when tools are
-  disabled. Runtime directories are removed on creation rollback and chat/workspace deletion.
+  `STORMO_SKILL_TOOLS_ALLOWED` and `STORMO_BLOCKED_SKILL_DIRS` and writes a live
+  `.stormo-skill-policy.json` file in the agent runtime directory; the
+  `docker/stormo-skill-tools.ts` Pi extension reads that policy on each turn/tool call, appends a
+  policy note, and blocks bash commands that execute, copy, or modify skill files while allowing
+  reads and normal project commands. Runtime directories are removed on creation rollback and
+  chat/workspace deletion.
 - API semantics: omitted `skills` or `[]` → no skills; `[ids]` → exactly those (library or
   session-upload ids); unknown ids → 400. The UI picker starts with nothing selected and offers
   fuzzy search plus collapsible folder groups (Skill library folders and Session uploads); library

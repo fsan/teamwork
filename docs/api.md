@@ -393,10 +393,14 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   `app`, so agents cannot reach original files with execute bits.
 - `allow_skill_tools=false`: regular files in the runtime copy are `0644` (no execute, setuid,
   setgid, or sticky bits); directories remain `0755` for traversal/reading `SKILL.md`. The
-  `stormo-skill-tools.ts` extension adds a system-policy note and blocks `bash` tool calls whose
-  command references `/data/agent-skills`, `/data/skills`, or `/data/session-skills`.
+  `stormo-skill-tools.ts` extension adds a system-policy note and blocks `bash` tool calls that
+  execute, copy, or modify files in `/data/agent-skills`, `/data/skills`, or `/data/session-skills`.
+  Reading skill instructions and normal project commands/tools remain allowed.
 - `allow_skill_tools=true`: executable files are `0755`; non-executable data stays `0644`; ELF
   binaries and `#!` scripts are made executable even if the uploaded archive lost Unix mode bits.
+- The app writes `.stormo-skill-policy.json` in the agent runtime directory and the extension reads
+  it live on each turn/tool call, so editing `allow_skill_tools` or skills applies to an existing
+  agent after resuming without restarting Pi.
 - Deleting a chat/workspace removes its `/data/agent-skills/<agent-name>/` runtime directory.
 - **SELinux / stronger isolation:** SELinux is not used here: it is a host-level MAC system,
   unavailable/unsupported in typical Docker Desktop setups, and labels cannot be chosen dynamically

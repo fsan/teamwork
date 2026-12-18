@@ -24,7 +24,7 @@ use crate::pi_session::{
 };
 use crate::skill_tools::{
     agent_resume_script_path, agent_runtime_dir, remove_agent_skills, set_restore_state,
-    write_resume_script, PreparedAgentSkills,
+    write_agent_skill_policy, write_resume_script, PreparedAgentSkills,
 };
 use crate::skill_upload::{build_template_zip, create_library_skill, store_uploaded_skills};
 use crate::skills::{scan_skills, search_skills, SkillInfo};
@@ -1703,6 +1703,13 @@ async fn create_chat(
         prepared_skills.blocked_dirs()
     };
     set_env("STORMO_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
+    write_agent_skill_policy(
+        &cfg.agent_skills_dir,
+        &agent_name,
+        allow_skill_tools,
+        &blocked_skill_dirs,
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
 
     let provider = req
         .provider
@@ -2748,6 +2755,21 @@ async fn create_team(
         })
         .collect();
 
+    for idx in 0..planned.len() {
+        let agent = &planned[idx];
+        let blocked = if agent.allow_skill_tools {
+            Vec::new()
+        } else {
+            prepared_agents[idx].blocked_dirs()
+        };
+        write_agent_skill_policy(
+            &cfg.agent_skills_dir,
+            &agent.agent_name,
+            agent.allow_skill_tools,
+            &blocked,
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
+    }
     let agent_args: Vec<Vec<String>> = planned
         .iter()
         .map(|agent| {
@@ -2938,6 +2960,11 @@ fn refresh_agent_skills_runtime(
         &resolved,
         allow_skill_tools,
     )?;
+    let blocked = if allow_skill_tools {
+        Vec::new()
+    } else {
+        prepared.blocked_dirs()
+    };
     prepared.disarm();
     let _ = std::fs::create_dir_all(&dir);
     if let Some(content) = saved_resume {
@@ -2946,6 +2973,12 @@ fn refresh_agent_skills_runtime(
     if let Some(content) = saved_state {
         let _ = std::fs::write(dir.join(".stormo-restore"), content);
     }
+    write_agent_skill_policy(
+        &cfg.agent_skills_dir,
+        agent_name,
+        allow_skill_tools,
+        &blocked,
+    )?;
     Ok(())
 }
 
@@ -3505,6 +3538,13 @@ async fn add_team_agent(
     } else {
         prepared.blocked_dirs()
     };
+    write_agent_skill_policy(
+        &cfg.agent_skills_dir,
+        &planned.agent_name,
+        planned.allow_skill_tools,
+        &blocked,
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
     let env = build_team_agent_env(
         &cfg,
         &planned,

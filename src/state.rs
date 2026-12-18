@@ -466,6 +466,7 @@ fn parse_snapshot(value: Value) -> SnapshotRaw {
 
 /// Build the UI view from a Herdr session snapshot and update app metadata for
 /// newly discovered agents. Returns (view, store_changed).
+#[allow(dead_code)]
 pub fn build_view(
     snapshot_value: Value,
     store: &mut Store,

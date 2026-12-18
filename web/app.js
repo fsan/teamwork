@@ -21,6 +21,8 @@
     chatMeta: $('chatMeta'),
     chatBanner: $('chatBanner'),
     messages: $('messages'),
+    messagesWrap: $('messagesWrap'),
+    goToBottomBtn: $('goToBottomBtn'),
     livePanel: $('livePanel'),
     liveTitle: $('liveTitle'),
     liveText: $('liveText'),
@@ -143,6 +145,8 @@
   let modelsInfo = { default_provider: '', default_model: '', providers: [] };
   let selectedId = localStorage.getItem('herdr-chat-selected') || null;
   let selectedMessages = [];
+  const SCROLL_BOTTOM_THRESHOLD = 24;
+  let messagesFollowing = true;
   let lastFetchedRevision = {};
   let currentMessagesRevision = null;
   let terminalTimer = null;
@@ -153,6 +157,7 @@
   let networkModalChatId = null;
   let terminalModalChatId = null;
   const teamMessages = new Map();
+  const teamPaneScrollState = new Map();
   const teamRevisions = new Map();
   const teamLoading = new Set();
   let teamLayoutByTeam = {};
@@ -1014,7 +1019,9 @@
       currentMessagesRevision = null;
       selectedMessages = [];
       blockedTerminalFetchedFor = null;
+      messagesFollowing = true;
       els.messages.innerHTML = '';
+      updateGoToBottomButton();
     }
     setConnectionBadge(Boolean(state.connected), state.connected ? null : (state.error ? 'Herdr offline' : 'Reconnecting…'));
     els.backendLabel.textContent = state.network_backend || 'egress-proxy';
@@ -1598,7 +1605,9 @@
       currentMessagesRevision = null;
       selectedMessages = [];
       blockedTerminalFetchedFor = null;
+      messagesFollowing = true;
       els.messages.innerHTML = '';
+      updateGoToBottomButton();
       stopTerminalPolling();
     }
     document.body.classList.remove('sidebar-open');
@@ -1665,6 +1674,7 @@
     els.chatMeta.title = metaParts.join(' · ');
     const inTeam = isTeamView(chat);
     els.teamView.classList.toggle('hidden', !inTeam);
+    els.messagesWrap.classList.toggle('hidden', inTeam);
     els.messages.classList.toggle('hidden', inTeam);
     if (inTeam) {
       renderTeamView(chat);
@@ -1800,10 +1810,36 @@
     return chunks.join('');
   }
 
+  function isScrolledToBottom(el) {
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_THRESHOLD;
+  }
+
+  function updateGoToBottomButton() {
+    if (!els.goToBottomBtn) return;
+    const el = els.messages;
+    const canScroll = el.scrollHeight - el.clientHeight > SCROLL_BOTTOM_THRESHOLD;
+    els.goToBottomBtn.classList.toggle('hidden', !canScroll || isScrolledToBottom(el));
+  }
+
+  function scrollMessagesToBottom() {
+    messagesFollowing = true;
+    els.messages.scrollTop = els.messages.scrollHeight;
+    updateGoToBottomButton();
+  }
+
   function renderMessages() {
     const chat = selectedChat();
     if (!chat) return;
-    els.messages.innerHTML = buildMessagesHtml(chat, selectedMessages, { compact: false });
+    const el = els.messages;
+    const prevScrollTop = el.scrollTop;
+    const stick = messagesFollowing;
+    el.innerHTML = buildMessagesHtml(chat, selectedMessages, { compact: false });
+    if (stick) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTop = Math.min(prevScrollTop, Math.max(0, el.scrollHeight - el.clientHeight));
+    }
+    updateGoToBottomButton();
   }
 
   // ---------- Team panes ----------
@@ -1876,6 +1912,48 @@
     saveTeamLayout(teamId, layout);
   }
 
+  function isPaneScrolledToBottom(el) {
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_THRESHOLD;
+  }
+
+  function captureTeamPaneScroll() {
+    els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
+      const id = paneEl.getAttribute('data-team-pane');
+      const body = paneEl.querySelector('.team-pane-body');
+      if (!id || !body) return;
+      const prev = teamPaneScrollState.get(id);
+      teamPaneScrollState.set(id, {
+        following: prev ? isPaneScrolledToBottom(body) : true,
+        scrollTop: body.scrollTop,
+      });
+    });
+  }
+
+  function updateTeamPaneBottomButton(paneEl, id) {
+    const body = paneEl.querySelector('.team-pane-body');
+    const btn = paneEl.querySelector('[data-team-bottom]');
+    if (!body || !btn) return;
+    const canScroll = body.scrollHeight - body.clientHeight > SCROLL_BOTTOM_THRESHOLD;
+    btn.classList.toggle('hidden', !canScroll || isPaneScrolledToBottom(body));
+  }
+
+  function applyTeamPaneScroll() {
+    els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
+      const id = paneEl.getAttribute('data-team-pane');
+      const body = paneEl.querySelector('.team-pane-body');
+      if (!id || !body) return;
+      const state = teamPaneScrollState.get(id);
+      if (!state || state.following) {
+        body.scrollTop = body.scrollHeight;
+        teamPaneScrollState.set(id, { following: true, scrollTop: body.scrollTop });
+      } else {
+        body.scrollTop = Math.min(state.scrollTop, Math.max(0, body.scrollHeight - body.clientHeight));
+        state.scrollTop = body.scrollTop;
+      }
+      updateTeamPaneBottomButton(paneEl, id);
+    });
+  }
+
   function renderTeamView(chat) {
     if (!isTeamView(chat)) {
       els.teamBar.innerHTML = '';
@@ -1913,6 +1991,7 @@
       els.teamPanes.innerHTML = '<div class="team-empty">All panes are hidden. Toggle a teammate above or click “Show all panes”.</div>';
       return;
     }
+    captureTeamPaneScroll();
     els.teamPanes.innerHTML = visible.map((m) => {
       const isActive = m.id === chat.id;
       const isMaster = m.team_role === 'master';
@@ -1939,13 +2018,14 @@
           </div>
         </header>
         <div class="team-pane-body">${body || `<div class="team-pane-empty">${m.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet.'}</div>`}</div>
+        <button type="button" class="go-to-bottom team-pane-bottom hidden" data-team-bottom="${escapeHtml(m.id)}" title="Scroll to latest messages">↓ Bottom</button>
         <footer class="team-pane-foot">${isActive ? 'Selected · composer below targets this agent' : 'Click to select this agent'}${isPaneMaximized ? ' · double-click to restore layout' : ''}</footer>
       </section>`;
     }).join('');
+    applyTeamPaneScroll();
     requestAnimationFrame(() => {
-      els.teamPanes.querySelectorAll('.team-pane-body').forEach((el) => {
-        el.scrollTop = el.scrollHeight;
-      });
+      if (!els.teamPanes.querySelector('[data-team-pane]')) return;
+      applyTeamPaneScroll();
     });
   }
 
@@ -1975,19 +2055,17 @@
   async function loadMessages(chatId, opts = {}) {
     const chat = state.chats.find((c) => c.id === chatId);
     if (!chat) return;
-    const nearBottom = els.messages.scrollHeight - els.messages.scrollTop - els.messages.clientHeight < 180;
     try {
       const data = await api(`/api/chats/${encodeURIComponent(chatId)}/messages`);
       if (selectedId !== chatId) return;
-      const prevRevision = currentMessagesRevision;
       if (data.chat_id !== selectedId) return;
       selectedMessages = data.messages || [];
       currentMessagesRevision = chat.message_revision;
       lastFetchedRevision[chatId] = chat.message_revision;
       renderMessages();
-      if (!opts.preserveScroll || nearBottom || prevRevision === null) {
+      if (messagesFollowing) {
         requestAnimationFrame(() => {
-          els.messages.scrollTop = els.messages.scrollHeight;
+          if (messagesFollowing && selectedId === chatId) scrollMessagesToBottom();
         });
       }
     } catch (err) {
@@ -2155,6 +2233,7 @@
       els.messageInput.value = '';
       clearPendingAttachments();
       autoGrowTextarea();
+      messagesFollowing = true;
       setTimeout(() => refreshSelectedMessages(chat.id), 250);
       setTimeout(() => refreshSelectedMessages(chat.id), 900);
     } catch (err) {
@@ -3533,6 +3612,15 @@
         sendMessage(quick.getAttribute('data-quick'));
       }
     });
+    els.messages.addEventListener('scroll', () => {
+      messagesFollowing = isScrolledToBottom(els.messages);
+      updateGoToBottomButton();
+    }, { passive: true });
+    if (els.goToBottomBtn) {
+      els.goToBottomBtn.addEventListener('click', () => {
+        scrollMessagesToBottom();
+      });
+    }
 
     els.keyBar.addEventListener('click', (event) => {
       const btn = event.target.closest('[data-key]');
@@ -3633,6 +3721,18 @@
     els.teamPanes.addEventListener('click', (event) => {
       const chat = selectedChat();
       if (!chat?.team_id) return;
+      const bottomBtn = event.target.closest('[data-team-bottom]');
+      if (bottomBtn) {
+        const id = bottomBtn.getAttribute('data-team-bottom');
+        const paneEl = bottomBtn.closest('[data-team-pane]');
+        const body = paneEl?.querySelector('.team-pane-body');
+        if (paneEl && body) {
+          body.scrollTop = body.scrollHeight;
+          teamPaneScrollState.set(id, { following: true, scrollTop: body.scrollTop });
+          updateTeamPaneBottomButton(paneEl, id);
+        }
+        return;
+      }
       const renderBtn = event.target.closest('[data-render-toggle]');
       if (renderBtn) {
         const id = renderBtn.getAttribute('data-render-toggle');
@@ -3678,6 +3778,20 @@
       const id = pane.getAttribute('data-team-pane');
       if (id && id !== selectedId) selectChat(id);
     });
+    els.teamPanes.addEventListener('scroll', (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const body = target.closest('.team-pane-body');
+      const paneEl = body?.closest('[data-team-pane]');
+      if (!body || !paneEl) return;
+      const id = paneEl.getAttribute('data-team-pane');
+      if (!id) return;
+      const state = teamPaneScrollState.get(id) || { following: true, scrollTop: 0 };
+      state.following = isPaneScrolledToBottom(body);
+      state.scrollTop = body.scrollTop;
+      teamPaneScrollState.set(id, state);
+      updateTeamPaneBottomButton(paneEl, id);
+    }, true);
     els.teamPanes.addEventListener('dblclick', (event) => {
       if (event.target.closest('button,a,input,textarea,summary,pre,img')) return;
       const chat = selectedChat();

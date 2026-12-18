@@ -76,7 +76,10 @@
           <div id="teamPanes" class="team-panes"></div>
         </section>
 
-        <section id="messages" class="messages" aria-live="polite"></section>
+        <div id="messagesWrap" class="messages-wrap">
+          <section id="messages" class="messages" aria-live="polite"></section>
+          <button id="goToBottomBtn" type="button" class="go-to-bottom hidden" title="Scroll to the latest messages">↓ Go to bottom</button>
+        </div>
 
         <section id="livePanel" class="live-panel hidden">
           <details open>

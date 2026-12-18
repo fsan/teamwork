@@ -220,8 +220,10 @@ so coordination uses the same supported Herdr path as user chat messages.
 ### Skills support
 
 - The repository ships default skills in `skills/`: `herdr` (official Herdr control skill),
-  `code-review`, `systematic-debugging`, and `plan-first`. Add your own `<name>/SKILL.md`
-  directories there.
+  `code-review`, `systematic-debugging`, `plan-first`, `web-access` (web fetching,
+  search, reader/archive fallbacks, and egress-allowlist troubleshooting), and
+  `sqlite-coordination` (shared SQLite task queue, inbox, artifacts, KV, and locks for multi-agent
+  coordination). Add your own `<name>/SKILL.md` directories there.
 - `./skills` is bind-mounted at `/data/skills` in `app` (read-write so uploads can be saved to the
   library). `app` scans it with `src/skills.rs` and exposes `GET /api/skills`
   (`{skills:[{id,name,description,path}], skills_dir}`). The named volume `session-skills` is

@@ -221,6 +221,7 @@
   let modelsInfo = { default_provider: '', default_model: '', providers: [] };
   let selectedId = localStorage.getItem('stormo-selected') || null;
   let selectedMessages = [];
+  const messageHistoryNav = { chatId: null, index: -1, draft: '' };
   const SCROLL_BOTTOM_THRESHOLD = 24;
   let messagesFollowing = true;
   let lastFetchedRevision = {};
@@ -2147,8 +2148,8 @@
     els.composerHint.textContent = isLimited
       ? 'Limit reached · sending new messages is disabled'
       : isWorking
-        ? 'Agent is working · messages are queued/steer · Enter to send'
-        : 'Enter to send · Shift+Enter for a new line';
+        ? 'Agent is working · messages are queued/steer · Enter to send · ↑/↓ history'
+        : 'Enter to send · Shift+Enter for a new line · ↑/↓ history';
     els.sendBtn.disabled = !state.connected || isLimited;
     els.sendBtn.title = isWorking ? 'Queue / steer message (Enter)' : 'Send (Enter)';
   }
@@ -2672,6 +2673,7 @@
         },
       });
       els.messageInput.value = '';
+      resetMessageHistoryNavigation();
       clearPendingAttachments();
       autoGrowTextarea();
       messagesFollowing = true;
@@ -2764,6 +2766,74 @@
     const el = els.messageInput;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }
+
+  function resetMessageHistoryNavigation() {
+    messageHistoryNav.chatId = null;
+    messageHistoryNav.index = -1;
+    messageHistoryNav.draft = '';
+  }
+
+  function messageHistoryForChat(chat) {
+    if (!chat) return [];
+    const source = isTeamView(chat) ? (teamMessages.get(chat.id) || []) : selectedMessages;
+    const history = [];
+    for (const msg of source) {
+      if (msg.role !== 'user') continue;
+      const text = typeof msg.text === 'string' ? msg.text : '';
+      if (text.trim()) history.push(text);
+    }
+    return history;
+  }
+
+  function setComposerValue(value) {
+    const el = els.messageInput;
+    el.value = value;
+    autoGrowTextarea();
+    const end = value.length;
+    el.setSelectionRange(end, end);
+  }
+
+  function navigateMessageHistory(event) {
+    const chat = selectedChat();
+    if (!chat) return;
+    const input = els.messageInput;
+    if (input.selectionStart !== input.selectionEnd) return;
+    const nav = messageHistoryNav;
+    if (nav.chatId !== chat.id) {
+      nav.chatId = chat.id;
+      nav.index = -1;
+      nav.draft = '';
+    }
+    const history = messageHistoryForChat(chat);
+    const value = input.value;
+    const multiline = value.includes('\n');
+    if (event.key === 'ArrowUp') {
+      if (nav.index < 0 && multiline && input.selectionStart !== 0) return;
+      if (!history.length) return;
+      event.preventDefault();
+      if (nav.index >= history.length) nav.index = history.length - 1;
+      if (nav.index < 0) {
+        nav.draft = value;
+        nav.index = history.length - 1;
+      } else if (nav.index > 0) {
+        nav.index -= 1;
+      }
+      setComposerValue(history[nav.index]);
+      return;
+    }
+    if (nav.index < 0) return;
+    if (multiline && input.selectionStart !== value.length) return;
+    event.preventDefault();
+    if (nav.index < history.length - 1) {
+      nav.index += 1;
+      setComposerValue(history[nav.index]);
+      return;
+    }
+    const draft = nav.draft;
+    nav.index = -1;
+    nav.draft = '';
+    setComposerValue(draft);
   }
 
   // ---------- Session workspace files ----------
@@ -4115,7 +4185,6 @@
         : (duplicate ? 'New team from configuration' : 'New agent team');
     }
     els.ntSubmit.textContent = editing ? 'Save settings' : 'Create team';
-    if (els.ntWizard) els.ntWizard.classList.toggle('hidden', teamModalMode !== 'create');
     const templateBar = els.newTeamForm.querySelector('.template-bar');
     if (templateBar) templateBar.classList.toggle('hidden', editing);
     const wsRow = els.ntWorkspace.closest('.field-row');
@@ -4188,6 +4257,7 @@
       skills: master.skills || [],
       allow_skill_tools: Boolean(master.allow_skill_tools),
       limits: master.limits || {},
+      prompt: '',
       agents: members.map((m) => ({
         chat_id: m.id,
         title: m.title,
@@ -4201,6 +4271,7 @@
   function fillTeamModalFromConfig(team) {
     const defaults = settingsDefaults();
     els.ntName.value = team.name || '';
+    els.ntWizardTask.value = team.prompt || '';
     els.ntCwd.value = team.cwd || defaults.cwd || '/workspace';
     fillProviderSelect(els.ntProvider, team.provider || defaults.provider || '');
     let model = team.model || '';
@@ -4290,6 +4361,10 @@
     els.ntAllowWrap.classList.toggle('hidden', els.ntNetworkPolicy.value !== 'allowlist');
   }
 
+  function teamSubmitDefaultLabel() {
+    return teamModalMode === 'edit' ? 'Save settings' : 'Create team';
+  }
+
   function resetTeamWizard() {
     els.ntWizardTask.value = '';
     els.ntWizardMaxAgents.value = '4';
@@ -4300,7 +4375,7 @@
     els.ntWizardClear.classList.add('hidden');
     els.ntWizardPlan.disabled = false;
     els.ntWizardPlan.textContent = '✨ Plan team';
-    els.ntSubmit.textContent = 'Create team';
+    els.ntSubmit.textContent = teamSubmitDefaultLabel();
     lastTeamProposalName = '';
   }
 
@@ -4309,7 +4384,7 @@
     els.ntWizardStatus.innerHTML = '';
     els.ntWizardClear.classList.add('hidden');
     els.ntWizardPlan.textContent = '✨ Plan team';
-    els.ntSubmit.textContent = 'Create team';
+    els.ntSubmit.textContent = teamSubmitDefaultLabel();
   }
 
   function teamPlanPermissionChips(network, skillIds, allowSkillTools) {
@@ -4387,7 +4462,7 @@
       <div class="muted">Review and adapt the name, agents, prompts, skills and permissions below. When you are happy, click <strong>Confirm &amp; create team</strong>.</div>`;
     els.ntWizardStatus.classList.remove('hidden');
     els.ntWizardClear.classList.remove('hidden');
-    els.ntSubmit.textContent = 'Confirm & create team';
+    els.ntSubmit.textContent = teamModalMode === 'edit' ? 'Save settings' : 'Confirm & create team';
   }
 
   async function planTeamWithWizard() {
@@ -4496,6 +4571,7 @@
       workspace_id: workspaceId === '__new__' ? null : workspaceId,
       workspace_label: els.ntWorkspaceLabel.value.trim() || null,
       cwd: els.ntCwd.value.trim(),
+      prompt: els.ntWizardTask.value.trim(),
       provider: els.ntProvider.value.trim(),
       model: els.ntModel.value.trim(),
       model_options: collectModelOptions(document, 'nt') || {},
@@ -4906,6 +4982,7 @@
     }));
     return {
       name: els.ntName.value.trim(),
+      prompt: els.ntWizardTask.value.trim() || null,
       cwd: els.ntCwd.value.trim() || null,
       provider: els.ntProvider.value.trim() || null,
       model: els.ntModel.value.trim() || null,
@@ -4924,6 +5001,7 @@
   function applyTeamTemplateToForm(tpl) {
     const d = tpl.data || {};
     if (typeof d.name === 'string') els.ntName.value = d.name;
+    els.ntWizardTask.value = typeof d.prompt === 'string' ? d.prompt : '';
     if (typeof d.cwd === 'string') els.ntCwd.value = d.cwd;
     if (typeof d.provider === 'string') fillProviderSelect(els.ntProvider, d.provider);
     if (typeof d.model === 'string') els.ntModel.value = d.model;
@@ -5562,12 +5640,20 @@
       pendingAttachments = pendingAttachments.filter((item) => item.id !== id);
       renderAttachPreview();
     });
-    els.messageInput.addEventListener('input', autoGrowTextarea);
+    els.messageInput.addEventListener('input', () => {
+      autoGrowTextarea();
+      messageHistoryNav.index = -1;
+      messageHistoryNav.draft = '';
+    });
     els.messageInput.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         sendMessage(els.messageInput.value);
+        return;
       }
+      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+      if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+      navigateMessageHistory(event);
     });
     els.pauseBtn.addEventListener('click', pauseChat);
     els.cancelBtn.addEventListener('click', cancelChat);

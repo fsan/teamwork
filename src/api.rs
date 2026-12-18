@@ -2772,6 +2772,8 @@ struct CreateTeamRequest {
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
@@ -3034,6 +3036,11 @@ async fn create_team(
             cleaned
         }
     };
+    let team_prompt = req
+        .prompt
+        .as_deref()
+        .map(|p| sanitize_team_text(p, 4000, true))
+        .filter(|p| !p.is_empty());
     let network = if let Some(net) = req.network.clone() {
         net.normalized()
     } else {
@@ -3324,6 +3331,7 @@ async fn create_team(
                 model: if default_model.trim().is_empty() { None } else { Some(default_model.trim().to_string()) },
                 model_options: team_model_options.clone(),
                 cwd: Some(cwd.clone()),
+                prompt: team_prompt.clone(),
                 network: network.clone(),
                 skills: team_skill_ids.clone(),
                 allow_skill_tools: req.allow_skill_tools.unwrap_or(false),
@@ -3406,6 +3414,7 @@ async fn create_team(
         "created_workspace": created_workspace,
         "master_agent": master_name,
         "agents": started,
+        "prompt": team_prompt,
         "network": network,
         "limits": limits,
     })))
@@ -3539,6 +3548,7 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
         "model": model,
         "model_options": model_options,
         "cwd": cwd,
+        "prompt": team.prompt,
         "network": network,
         "skills": skills,
         "allow_skill_tools": team.allow_skill_tools,
@@ -3651,6 +3661,14 @@ async fn update_team(
         }
         None => None,
     };
+    let prompt_update: Option<Option<String>> = req.prompt.as_ref().map(|raw| {
+        let cleaned = sanitize_team_text(raw, 4000, true);
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
     let team_skills_update: Option<Vec<String>> = match req.skills.clone() {
         Some(selection) => Some(
             resolve_skill_selection(&cfg, Some(selection))?
@@ -3734,6 +3752,9 @@ async fn update_team(
             }
             if let Some(cwd) = cwd_update.clone() {
                 meta.cwd = cwd;
+            }
+            if let Some(prompt) = prompt_update.clone() {
+                meta.prompt = prompt;
             }
             if let Some(net) = &new_network {
                 meta.network = net.clone();

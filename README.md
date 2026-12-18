@@ -139,7 +139,9 @@ planner; Settings overrides are stored in app state and take precedence.
   `model-relay`) to draft a team name, agent roster/roles/system prompts, and least-privilege
   permissions (internet policy + allowed hosts, skills, and skill-tool execution). The proposal
   fills the New team modal with a summary/permission chips, where you can adapt every field or
-  re-plan, then click **Confirm & create team**. The manual form creates one session with 2–16
+  re-plan, then click **Confirm & create team**. The wizard task description is saved with the
+  team settings, so it is prefilled when you later edit the team or start a new team from its
+  configuration. The manual form creates one session with 2–16
   agents in the same workspace. Give each agent a title, optional name, its own system prompt, and
   mark exactly one as **Master / main agent**.
   Use the **Add member(s)** control (with a count) to append several additional member rows at once;
@@ -148,6 +150,7 @@ planner; Settings overrides are stored in app state and take precedence.
   agent). Optional execution limits in the same modal apply to each agent (all off by default) and
   are inherited by agents added later. Team templates can be saved/loaded/deleted from the same
   modal, capturing agent rows, roles, prompts, skills, network, tool policy and limits.
+  Team templates also retain the wizard task description when present.
   Team chats open in a multi-pane grid with visibility toggles per agent; click a pane to make it
   the composer target, **double-click** a pane (or use its ⤢ button) to focus it as the main pane,
   and use **Restore layout** (or double-click again) to return to the multi-pane layout. **Drag**

@@ -440,6 +440,8 @@ pub struct TeamMeta {
     pub model_options: ModelOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     #[serde(default)]
     pub network: NetworkPolicy,
     #[serde(default)]

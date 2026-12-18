@@ -301,6 +301,7 @@ Create a multi-agent session in one workspace. Body:
   "workspace_id": null,
   "workspace_label": "Landing page",
   "cwd": "/workspace",
+  "prompt": "Build a responsive landing page and test it on mobile",
   "provider": "ollama",
   "model": "deepseek-v4.1-flash:1214-cloud",
   "network": {"mode": "allowlist", "allow": ["github.com"]},
@@ -337,10 +338,13 @@ Create a multi-agent session in one workspace. Body:
 - `limits` is optional and off by default; when set it applies to **each agent** in the team
   (same fields and enforcement semantics as `POST /api/chats`). Newly added team agents inherit
   the team's limits.
+- `prompt` is optional (max 4000 chars) and stores the team-wizard task description with the
+  team settings so it is returned by `GET /api/teams/{id}` and can be reused when editing or
+  duplicating the team.
 - Agents get the same network policy (unique proxy token per chat), per-agent `system_prompt`, and
   team env vars. The response returns `{ok, team_id, name, workspace_id, created_workspace,
   master_agent, agents:[{chat_id, pane_id, tab_id, agent_name, title, role, is_master}],
-  limits}`.
+  prompt, network, limits}`.
 - Team membership/role is included on `GET /api/state` chat objects as `team_id`, `team_name`,
   `team_role` (`"master"` or `"member"`).
 
@@ -484,15 +488,16 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   startup, marked `restore_state: "interrupted"`, and automatically resumed via
   `agent.prompt "Continue"` once Herdr restores the pane; manual resume remains available
   if the automatic attempt cannot complete.
-- `GET /api/teams/{id}` → `{team:{id, name, workspace_id, provider, model, cwd, network, skills,
-  allow_skill_tools, limits, master_agent, agents:[{chat_id, pane_id, agent_name, title, role,
-  is_master, provider, model, system_prompt, skills, allow_skill_tools, status, status_label}]}}` —
+- `GET /api/teams/{id}` → `{team:{id, name, workspace_id, provider, model, cwd, prompt, network,
+  skills, allow_skill_tools, limits, master_agent, agents:[{chat_id, pane_id, agent_name, title,
+  role, is_master, provider, model, system_prompt, skills, allow_skill_tools, status,
+  status_label}]}}` —
   full team configuration used to prefill `New team from this configuration` and `Edit settings`.
-- `PATCH /api/teams/{id}` body `{name?, provider?, model?, cwd?, network?, skills?,
+- `PATCH /api/teams/{id}` body `{name?, provider?, model?, cwd?, prompt?, network?, skills?,
   allow_skill_tools?, limits?, agents?:[{chat_id?, title?, agent_name?, system_prompt?,
   is_master?, provider?, model?, skills?, allow_skill_tools?}]}` → updates team settings and existing
-  member settings/roles, returning `{ok, team_id, team}`. Member rows are matched by `chat_id`
-  (preferred), `agent_name`, or `title`.
+  member settings/roles, returning `{ok, team_id, team}`. An empty `prompt` clears the saved task
+  description. Member rows are matched by `chat_id` (preferred), `agent_name`, or `title`.
 - `POST /api/teams/{id}/pause` → pauses every agent in the team (`Esc`).
 - `POST /api/teams/{id}/resume` → resumes the team's paused/stopped agents
   (`restore_state: "interrupted"`, or idle agents with a session; `agent.prompt "Continue"`).

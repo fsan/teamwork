@@ -1,4 +1,4 @@
-name: herdr-chat
+name: stormo
 
 services:
   egress-proxy:
@@ -103,7 +103,7 @@ services:
       EGRESS_PROXY_PORT: "8888"
       DEFAULT_NETWORK_POLICY: ${DEFAULT_NETWORK_POLICY:-allowlist}
       NETWORK_BACKEND: ${NETWORK_BACKEND:-egress-proxy}
-      RUST_LOG: ${RUST_LOG:-herdr_chat=info}
+      RUST_LOG: ${RUST_LOG:-stormo=info}
     ports:
       - "${PORT:-3000}:3000"
     volumes:

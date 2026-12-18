@@ -286,7 +286,7 @@ def handle_connect(conn, host, port, headers, rest=b""):
             pass
         return
     try:
-        conn.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: herdr-chat-egress\r\n\r\n")
+        conn.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: stormo-egress\r\n\r\n")
         if rest:
             upstream.sendall(rest)
     except Exception:

@@ -22,8 +22,8 @@ docker/
   entrypoint-herdr.sh  generates Pi config, installs Herdr Pi integration + team extension, starts herdr server
   egress_proxy.py      token-authenticated policy-enforcing HTTP/CONNECT proxy + access log
   model_relay.py       streaming byte relay to the configured LLM upstream
-  herdr-chat-team.ts   Pi extension: team system prompt + team_message/team_roster tools
-  herdr-chat-skill-tools.ts  Pi extension: skill tool policy note + bash guard
+  stormo-team.ts   Pi extension: team system prompt + team_message/team_roster tools
+  stormo-skill-tools.ts  Pi extension: skill tool policy note + bash guard
 skills/         default Pi skills (herdr, code-review, systematic-debugging, plan-first)
 Dockerfile.app / Dockerfile.herdr / Dockerfile.proxy / Dockerfile.relay
 docker-compose.yml
@@ -47,6 +47,16 @@ Then rebuild the app image: `docker compose build app && docker compose up -d ap
 make serve
 curl -s localhost:3000/api/health
 curl -s localhost:3000/api/skills
+# search/filter skills and include session uploads
+curl -s 'localhost:3000/api/skills?q=review'
+curl -s 'localhost:3000/api/skills?include_session=true'
+# create a library skill from JSON
+curl -s -X POST localhost:3000/api/skills -H 'content-type: application/json' \
+  -d '{"name":"release-notes","description":"Draft release notes from git history","content":"# Release notes\n\nSummarize merged changes."}'
+# list chats/teams and monitor one conversation over SSE
+curl -s localhost:3000/api/chats
+curl -s localhost:3000/api/teams
+curl -N localhost:3000/api/chats/<id>/events
 # Create an agent with skill tool execution blocked (default) or allowed:
 curl -s -X POST localhost:3000/api/chats -H 'content-type: application/json' \
   -d '{"title":"Tool policy test","skills":["code-review"],"allow_skill_tools":false,"network":{"mode":"none"}}'
@@ -103,15 +113,15 @@ docker compose exec herdr sh -lc 'curl -sS -m 5 https://example.com'
   `/data/pi-agent`, persisted in the `pi-agent` volume. `PI_OFFLINE=1` stops automatic pi.dev
   catalogue/version network calls; the `fd` binary is preinstalled for Pi's find tool.
 - The `app` container mounts `./workspace:/workspace` (same bind as `herdr`) so uploaded image
-  attachments under `/workspace/.herdr-chat-uploads/` are readable by Pi agents and the
+  attachments under `/workspace/.stormo-uploads/` are readable by Pi agents and the
   workspace-image endpoint can serve files created by agents.
 - Skills live in `./skills` (`/data/skills` in `app` only) and, for session-only uploads, in the
   `session-skills` volume (`/data/session-skills`, `app` only). At creation the app copies selected
   skills into `agent-skills:/data/agent-skills/<agent-name>/` (read-only in `herdr`) with permissions
   determined by `allow_skill_tools`; Pi is launched with `--no-skills --skill
   /data/agent-skills/<agent-name>/<skill>`. Startup pane output lists the loaded skills under
-  `[Skills]` and extensions including `herdr-chat-skill-tools.ts`. Check permissions with
-  `docker exec herdr-chat-herdr-1 find /data/agent-skills -maxdepth 4 -printf '%m %p\n'`; direct
+  `[Skills]` and extensions including `stormo-skill-tools.ts`. Check permissions with
+  `docker exec stormo-herdr-1 find /data/agent-skills -maxdepth 4 -printf '%m %p\n'`; direct
   execution in `herdr` should fail (`Permission denied`) when tools are blocked and succeed when
   allowed. Add `./skills/<name>/SKILL.md` or upload a `.zip`/`.tar`/`.tar.gz` from the creation modal
   (tick **Save to library for future sessions** to persist it in `./skills`; leave it unchecked for

@@ -31,13 +31,13 @@ Do not use it for single-agent scratch notes, secrets, or large binary blobs.
 
 ```bash
 COORD_DIR="${COORD_DIR:-/workspace/.coord}"
-SCOPE="${HERDR_TEAM_ID:-${HERDR_PANE_ID:-default}}"
+SCOPE="${STORMO_TEAM_ID:-${HERDR_PANE_ID:-default}}"
 DB="$COORD_DIR/$(printf '%s' "$SCOPE" | tr -c 'A-Za-z0-9._-' '_').db"
 ```
 
-`HERDR_TEAM_ID` makes all team agents share one DB; a solo chat falls back to its pane ID.
+`STORMO_TEAM_ID` makes all team agents share one DB; a solo chat falls back to its pane ID.
 Set `COORD_DB=/workspace/.coord/<name>.db` to force a specific database. Identity defaults to
-`HERDR_AGENT_NAME`, then `HERDR_PANE_ID`, then `agent`; pass `--agent` or set `COORD_AGENT` to
+`STORMO_AGENT_NAME`, then `HERDR_PANE_ID`, then `agent`; pass `--agent` or set `COORD_AGENT` to
 override. Use the same `COORD_DB` value for every command in a session.
 
 ## Recommended setup: materialize the helper once
@@ -76,7 +76,7 @@ snippets for initialization and every operation.
 python3 - <<'PY'
 import os, re, sqlite3
 base = os.environ.get("COORD_DIR", "/workspace/.coord")
-scope = os.environ.get("HERDR_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
+scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
 path = os.environ.get("COORD_DB") or os.path.join(base, re.sub(r"[^A-Za-z0-9._-]", "_", scope) + ".db")
 os.makedirs(os.path.dirname(path), exist_ok=True)
 con = sqlite3.connect(path, timeout=10, isolation_level=None)
@@ -102,7 +102,7 @@ PY
    run `heartbeat --id N --minutes 15`. If you lose a lease and completion fails (exit 5), do not
    overwrite someone else's result; re-read the task and coordinate.
 5. **Share progress durably.** Use `send` for concise findings, blockers, and handoffs. Target an
-   agent name, `*`/`all` for broadcast, or `master` (resolved via `HERDR_MASTER_AGENT`). Recipients
+   agent name, `*`/`all` for broadcast, or `master` (resolved via `STORMO_MASTER_AGENT`). Recipients
    consume messages with `inbox`, which advances a per-agent cursor (use `--peek` to inspect without
    advancing). When the team extension's `team_message` tool is available, call it after writing the
    DB record for urgent wake-ups: the DB is the durable log, `team_message` triggers the other

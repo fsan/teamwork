@@ -4,7 +4,7 @@ SHELL := /bin/bash
 .PHONY: help build serve down logs ps restart clean test check
 
 help:
-	@echo "Herdr Chat — web UI for Pi agents running inside Herdr"
+	@echo "Stormo — web UI for Pi agents running inside Herdr"
 	@echo ""
 	@echo "  make build    Build all Docker images"
 	@echo "  make serve    Start the stack (builds if needed) in the background"
@@ -22,7 +22,7 @@ build:
 serve:
 	docker compose up -d --build
 	@echo ""
-	@echo "Herdr Chat is starting at http://localhost:$${PORT:-3000}"
+	@echo "Stormo is starting at http://localhost:$${PORT:-3000}"
 	@echo "Run 'make logs' to follow startup, or 'make ps' to check health."
 
 down:

@@ -10,8 +10,8 @@ directory. All commands below assume:
 
 ```bash
 COORD=/workspace/.coord/coord.py
-# DB path: --db, $COORD_DB, or /workspace/.coord/<HERDR_TEAM_ID|HERDR_PANE_ID|default>.db
-# Agent:   --agent/--by/--from, $COORD_AGENT, $HERDR_AGENT_NAME, $HERDR_PANE_ID, or "agent"
+# DB path: --db, $COORD_DB, or /workspace/.coord/<STORMO_TEAM_ID|HERDR_PANE_ID|default>.db
+# Agent:   --agent/--by/--from, $COORD_AGENT, $STORMO_AGENT_NAME, $HERDR_PANE_ID, or "agent"
 ```
 
 ## Schema (v1)
@@ -103,7 +103,7 @@ Indexes: `tasks(status, priority DESC, id)` and `messages(recipient, id)`.
   `status='in_progress'`; otherwise exit non-zero and report the conflict.
 - Inbox cursors: `agents.last_read_message_id` stores the last message each agent consumed.
   `inbox` selects `id > cursor` where `recipient IN (agent,'*','all')` or `recipient='master'` and
-  the agent is `$HERDR_MASTER_AGENT`, then updates the cursor in the same write transaction. Use
+  the agent is `$STORMO_MASTER_AGENT`, then updates the cursor in the same write transaction. Use
   `--peek` to read without advancing.
 - Locks: `INSERT ... ON CONFLICT(name) DO UPDATE ... WHERE locks.expires_at < now OR
   locks.owner=excluded.owner`. Expired or self-owned locks are stealable/renewable; otherwise exit 6.
@@ -116,7 +116,7 @@ Set the same path logic first (export `COORD_DB` in your shell before running sn
 python3 - <<'PY'
 import os, re
 base = os.environ.get("COORD_DIR", "/workspace/.coord")
-scope = os.environ.get("HERDR_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
+scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
 path = os.environ.get("COORD_DB") or os.path.join(base, re.sub(r"[^A-Za-z0-9._-]", "_", scope) + ".db")
 os.makedirs(os.path.dirname(path), exist_ok=True)
 os.environ["COORD_DB"] = path
@@ -163,7 +163,7 @@ Materialize the helper below and run `python3 /workspace/.coord/coord.py init`, 
 ### Claim next task atomically
 
 ```python
-agent = os.environ.get("HERDR_AGENT_NAME") or os.environ.get("HERDR_PANE_ID") or "agent"
+agent = os.environ.get("STORMO_AGENT_NAME") or os.environ.get("HERDR_PANE_ID") or "agent"
 def claim(con):
     con.execute(
         "INSERT INTO agents(name) VALUES(?) ON CONFLICT(name) DO UPDATE "
@@ -200,7 +200,7 @@ def send(con):
 def inbox(con, agent):
     cur = con.execute("SELECT last_read_message_id FROM agents WHERE name=?", (agent,)).fetchone()
     cursor = cur["last_read_message_id"] if cur else 0
-    master = os.environ.get("HERDR_MASTER_AGENT") or ""
+    master = os.environ.get("STORMO_MASTER_AGENT") or ""
     msgs = con.execute(
         "SELECT * FROM messages WHERE id > ? AND (recipient IN (?, '*', 'all') "
         "OR (recipient='master' AND ? != '' AND ? = ?)) ORDER BY id",
@@ -303,8 +303,8 @@ PY
 | `events [--limit N]` | Recent tasks by update time |
 
 Global options before the subcommand: `--db PATH`, `--agent NAME`. Environment: `COORD_DB`,
-`COORD_DIR`, `COORD_AGENT`, `HERDR_TEAM_ID`, `HERDR_PANE_ID`, `HERDR_AGENT_NAME`,
-`HERDR_MASTER_AGENT`.
+`COORD_DIR`, `COORD_AGENT`, `STORMO_TEAM_ID`, `HERDR_PANE_ID`, `STORMO_AGENT_NAME`,
+`STORMO_MASTER_AGENT`.
 
 ## Helper source (`/workspace/.coord/coord.py`)
 
@@ -315,8 +315,8 @@ team wants a shared CLI. It is Python 3 stdlib only, tested with SQLite 3.40+ (`
 #!/usr/bin/env python3
 """Shared SQLite coordination CLI for multi-agent teams (Python stdlib only).
 
-DB path: --db or $COORD_DB, else /workspace/.coord/<HERDR_TEAM_ID|HERDR_PANE_ID|default>.db
-Agent name: --agent/--by/--from or $HERDR_AGENT_NAME, else $HERDR_PANE_ID, else "agent".
+DB path: --db or $COORD_DB, else /workspace/.coord/<STORMO_TEAM_ID|HERDR_PANE_ID|default>.db
+Agent name: --agent/--by/--from or $STORMO_AGENT_NAME, else $HERDR_PANE_ID, else "agent".
 Timestamps are UTC ISO-8601 strings and compare lexicographically.
 """
 import argparse
@@ -405,13 +405,13 @@ def default_db():
     if os.environ.get("COORD_DB"):
         return os.environ["COORD_DB"]
     base = os.environ.get("COORD_DIR", "/workspace/.coord")
-    scope = os.environ.get("HERDR_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
+    scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", scope)
     return os.path.join(base, safe + ".db")
 
 
 def default_agent():
-    return (os.environ.get("COORD_AGENT") or os.environ.get("HERDR_AGENT_NAME")
+    return (os.environ.get("COORD_AGENT") or os.environ.get("STORMO_AGENT_NAME")
             or os.environ.get("HERDR_PANE_ID") or "agent")
 
 
@@ -611,7 +611,7 @@ def cmd_inbox(con, args):
         ensure_agent(con, args.agent)
         row = con.execute("SELECT last_read_message_id FROM agents WHERE name=?", (args.agent,)).fetchone()
         cursor = row["last_read_message_id"] if row else 0
-        master = os.environ.get("HERDR_MASTER_AGENT") or ""
+        master = os.environ.get("STORMO_MASTER_AGENT") or ""
         msgs = con.execute(
             "SELECT * FROM messages WHERE id > ? AND (recipient IN (?, '*', 'all') "
             "OR (recipient='master' AND ? != '' AND ? = ?)) ORDER BY id",
@@ -742,7 +742,7 @@ def cmd_events(con, args):
 def build_parser():
     p = argparse.ArgumentParser(description="Shared SQLite coordination CLI")
     p.add_argument("--db", default=None, help="database path (else $COORD_DB or /workspace/.coord/<scope>.db)")
-    p.add_argument("--agent", default=None, help="agent name (else $HERDR_AGENT_NAME/$HERDR_PANE_ID)")
+    p.add_argument("--agent", default=None, help="agent name (else $STORMO_AGENT_NAME/$HERDR_PANE_ID)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)

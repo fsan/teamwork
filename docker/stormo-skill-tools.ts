@@ -1,8 +1,8 @@
 /**
- * Herdr Chat skill tool policy extension.
+ * Stormo skill tool policy extension.
  *
  * When the app creates an agent with allow_skill_tools=false, it passes
- * HERDR_SKILL_TOOLS_ALLOWED=0 and HERDR_BLOCKED_SKILL_DIRS=<runtime dirs>.
+ * STORMO_SKILL_TOOLS_ALLOWED=0 and STORMO_BLOCKED_SKILL_DIRS=<runtime dirs>.
  * The app has already stripped execute bits from the per-agent runtime copies
  * and mounted them read-only. This extension adds a second layer: it tells the
  * model not to run bundled tools and blocks bash commands that reference the
@@ -10,8 +10,8 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const ALLOWED = process.env.HERDR_SKILL_TOOLS_ALLOWED === "1";
-const BLOCKED_DIRS = (process.env.HERDR_BLOCKED_SKILL_DIRS || "")
+const ALLOWED = process.env.STORMO_SKILL_TOOLS_ALLOWED === "1";
+const BLOCKED_DIRS = (process.env.STORMO_BLOCKED_SKILL_DIRS || "")
 	.split(":")
 	.map((s) => s.trim())
 	.filter(Boolean);
@@ -24,7 +24,7 @@ const PROTECTED_PREFIXES = Array.from(
 	]),
 );
 
-export default function herdrChatSkillToolsExtension(pi: ExtensionAPI) {
+export default function stormoSkillToolsExtension(pi: ExtensionAPI) {
 	if (ALLOWED || BLOCKED_DIRS.length === 0) return;
 
 	pi.on("before_agent_start", async (event) => {

@@ -73,11 +73,11 @@ EOF
 # paths back through the socket API (used by the web UI for conversations).
 herdr integration install pi >/dev/null 2>&1 || true
 
-# Install the Herdr Chat team extension (registers team_message / team_roster
-# tools and appends team context when HERDR_TEAM_TOKEN is present).
+# Install the Stormo team extension (registers team_message / team_roster
+# tools and appends team context when STORMO_TEAM_TOKEN is present).
 mkdir -p "$PI_CODING_AGENT_DIR/extensions"
-cp /usr/local/share/herdr-chat-team.ts "$PI_CODING_AGENT_DIR/extensions/herdr-chat-team.ts"
-cp /usr/local/share/herdr-chat-skill-tools.ts "$PI_CODING_AGENT_DIR/extensions/herdr-chat-skill-tools.ts"
+cp /usr/local/share/stormo-team.ts "$PI_CODING_AGENT_DIR/extensions/stormo-team.ts"
+cp /usr/local/share/stormo-skill-tools.ts "$PI_CODING_AGENT_DIR/extensions/stormo-skill-tools.ts"
 
 # Pi runs inside Herdr's PTY panes. The server stays in the foreground.
 exec herdr server

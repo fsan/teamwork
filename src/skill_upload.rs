@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use flate2::read::GzDecoder;
 use serde::Serialize;
 
-use crate::skills::parse_skill_file;
+use crate::skills::{parse_skill_file, SkillInfo};
 
 const MAX_ARCHIVE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 80 * 1024 * 1024;
@@ -70,6 +70,88 @@ pub fn build_template_zip() -> Result<Vec<u8>, String> {
     Ok(cursor.into_inner())
 }
 
+/// Create or update a single library skill from JSON API input. Returns the
+/// installed skill descriptor; `overwrite` is required to replace an existing
+/// skill folder's SKILL.md (supporting files in the folder are preserved).
+pub fn create_library_skill(
+    library_dir: &Path,
+    raw_name: &str,
+    description: &str,
+    content: Option<&str>,
+    overwrite: bool,
+) -> Result<SkillInfo, String> {
+    let name: String = raw_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    if name.is_empty() {
+        return Err("skill name is required".into());
+    }
+    let description: String = description
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(1024)
+        .collect();
+    if description.is_empty() {
+        return Err("skill description is required".into());
+    }
+    let folder = sanitize_folder(&name);
+    if folder.is_empty() {
+        return Err("skill name is empty after sanitization".into());
+    }
+    let dest = library_dir.join(&folder);
+    if dest.exists() && !overwrite {
+        return Err(format!(
+            "skill '{folder}' already exists; pass \"overwrite\": true to update it"
+        ));
+    }
+    let body = content.unwrap_or("");
+    if body.len() > 1024 * 1024 {
+        return Err("skill content is larger than 1 MB".into());
+    }
+    let markdown = if body.trim_start().starts_with("---") {
+        // Caller supplied complete frontmatter; require it to remain valid.
+        body.to_string()
+    } else {
+        let default_body = format!("# {name}\n\n{description}\n");
+        let body = if body.trim().is_empty() { default_body.as_str() } else { body };
+        format!(
+            "---\nname: {}\ndescription: {}\n---\n\n{}\n",
+            serde_json::to_string(&name).unwrap_or_else(|_| format!("\"{}\"", name)),
+            serde_json::to_string(&description)
+                .unwrap_or_else(|_| format!("\"{}\"", description)),
+            body.trim_start_matches('\n').trim_end()
+        )
+    };
+    fs::create_dir_all(&dest).map_err(|e| format!("cannot create skill folder: {e}"))?;
+    let skill_file = dest.join("SKILL.md");
+    if overwrite {
+        // Keep existing supporting files, replace only SKILL.md atomically.
+        let tmp = dest.join("SKILL.md.tmp");
+        fs::write(&tmp, markdown.as_bytes())
+            .map_err(|e| format!("cannot write skill file: {e}"))?;
+        fs::rename(&tmp, &skill_file).map_err(|e| format!("cannot install skill file: {e}"))?;
+    } else {
+        fs::write(&skill_file, markdown.as_bytes())
+            .map_err(|e| format!("cannot write skill file: {e}"))?;
+    }
+    let (installed_name, installed_desc) = parse_skill_file(&skill_file)
+        .ok_or_else(|| "installed skill is missing valid SKILL.md frontmatter".to_string())?;
+    Ok(SkillInfo {
+        id: folder,
+        name: installed_name.chars().take(64).collect(),
+        description: installed_desc.chars().take(1024).collect(),
+        path: dest.to_string_lossy().to_string(),
+    })
+}
+
 pub fn store_uploaded_skills(
     library_dir: &Path,
     session_dir: &Path,
@@ -86,7 +168,7 @@ pub fn store_uploaded_skills(
     fs::create_dir_all(library_dir).map_err(|e| format!("cannot create skills library dir: {e}"))?;
     fs::create_dir_all(session_dir).map_err(|e| format!("cannot create session skills dir: {e}"))?;
     let staging = std::env::temp_dir().join(format!(
-        "herdr-skill-upload-{}",
+        "stormo-skill-upload-{}",
         uuid::Uuid::new_v4().simple()
     ));
     fs::create_dir_all(&staging).map_err(|e| format!("cannot create staging dir: {e}"))?;
@@ -379,5 +461,33 @@ mod tests {
     fn builds_template_zip() {
         let bytes = build_template_zip().unwrap();
         assert!(bytes.starts_with(b"PK"));
+    }
+
+    #[test]
+    fn creates_library_skill() {
+        let dir = std::env::temp_dir().join(format!(
+            "stormo-skill-create-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let created = create_library_skill(
+            &dir,
+            "My Demo Skill",
+            "Does useful demo things",
+            Some("# Demo\n\nSteps here"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(created.id, "my-demo-skill");
+        assert!(create_library_skill(&dir, "My Demo Skill", "desc", None, false).is_err());
+        let updated = create_library_skill(
+            &dir,
+            "My Demo Skill",
+            "Updated description",
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(updated.description, "Updated description");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

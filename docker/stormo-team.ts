@@ -1,20 +1,20 @@
 /**
- * Herdr Chat team extension.
+ * Stormo team extension.
  *
- * Activated only when HERDR_TEAM_TOKEN is present in the Pi process environment
+ * Activated only when STORMO_TEAM_TOKEN is present in the Pi process environment
  * (injected by the app when creating a team session). It appends team context
  * to the system prompt and registers tools for agent-to-agent coordination via
- * the Herdr Chat coordinator API (POST /api/team/message, GET /api/team/roster).
+ * the Stormo coordinator API (POST /api/team/message, GET /api/team/roster).
  */
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const TEAM_TOKEN = process.env.HERDR_TEAM_TOKEN || "";
-const TEAM_ID = process.env.HERDR_TEAM_ID || "";
-const AGENT_NAME = process.env.HERDR_AGENT_NAME || "";
-const MASTER_NAME = process.env.HERDR_MASTER_AGENT || "";
-const TEAM_CONTEXT = process.env.HERDR_TEAM_CONTEXT || "";
-const APP_URL = (process.env.HERDR_APP_URL || "http://app:3000").replace(/\/+$/, "");
+const TEAM_TOKEN = process.env.STORMO_TEAM_TOKEN || "";
+const TEAM_ID = process.env.STORMO_TEAM_ID || "";
+const AGENT_NAME = process.env.STORMO_AGENT_NAME || "";
+const MASTER_NAME = process.env.STORMO_MASTER_AGENT || "";
+const TEAM_CONTEXT = process.env.STORMO_TEAM_CONTEXT || "";
+const APP_URL = (process.env.STORMO_APP_URL || "http://app:3000").replace(/\/+$/, "");
 
 async function teamRequest(path: string, init: RequestInit = {}) {
 	const headers = {
@@ -35,7 +35,7 @@ const teamMessageTool = defineTool({
 	name: "team_message",
 	label: "Team message",
 	description:
-		"Send a message to another agent in your Herdr Chat team. Use to=\"master\" for the main/master agent, to=\"*\" to broadcast to all other teammates, or to=\"<agent-name>\" for a specific teammate. Messages are delivered into the target agent's conversation and trigger them to respond.",
+		"Send a message to another agent in your Stormo team. Use to=\"master\" for the main/master agent, to=\"*\" to broadcast to all other teammates, or to=\"<agent-name>\" for a specific teammate. Messages are delivered into the target agent's conversation and trigger them to respond.",
 	parameters: Type.Object({
 		to: Type.String({
 			description: "Target agent name, 'master' for the main agent, or '*' to broadcast to all other teammates.",
@@ -95,7 +95,7 @@ const teamMessageTool = defineTool({
 const teamRosterTool = defineTool({
 	name: "team_roster",
 	label: "Team roster",
-	description: "List the agents in your Herdr Chat team with their roles, titles, and current statuses.",
+	description: "List the agents in your Stormo team with their roles, titles, and current statuses.",
 	parameters: Type.Object({}),
 	async execute(_toolCallId, _params, signal) {
 		if (!TEAM_TOKEN) {
@@ -136,9 +136,9 @@ const teamRosterTool = defineTool({
 	},
 });
 
-export default function herdrChatTeamExtension(pi: ExtensionAPI) {
+export default function stormoTeamExtension(pi: ExtensionAPI) {
 	if (!TEAM_TOKEN || !AGENT_NAME) return;
-	const marker = "## Herdr Chat team";
+	const marker = "## Stormo team";
 	pi.on("before_agent_start", async (event) => {
 		if (!TEAM_CONTEXT || event.systemPrompt.includes(marker)) return;
 		return { systemPrompt: `${event.systemPrompt}\n\n${TEAM_CONTEXT}` };

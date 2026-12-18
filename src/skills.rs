@@ -60,6 +60,81 @@ fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<SkillInfo>) {
     }
 }
 
+/// Case-insensitive skill search over id/name/description. Every whitespace-separated
+/// query token must match as a substring or fuzzy subsequence; results are ranked
+/// (name matches first, then description matches) and stable by id.
+pub fn search_skills(skills: &[SkillInfo], query: &str) -> Vec<SkillInfo> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return skills.to_vec();
+    }
+    let mut scored: Vec<(i64, &SkillInfo)> = Vec::new();
+    for skill in skills {
+        let id = skill.id.to_ascii_lowercase();
+        let name = skill.name.to_ascii_lowercase();
+        let desc = skill.description.to_ascii_lowercase();
+        let mut score: i64 = 0;
+        let mut all = true;
+        for token in &tokens {
+            let mut token_score = 0i64;
+            if name == *token {
+                token_score += 100;
+            } else if name.starts_with(token) {
+                token_score += 70;
+            } else if name.contains(token) {
+                token_score += 50;
+            }
+            if id.contains(token) {
+                token_score += 30;
+            }
+            if desc.contains(token) {
+                token_score += 15;
+            }
+            if token_score == 0 {
+                if fuzzy_subsequence(token, &name) {
+                    token_score += 10;
+                } else if fuzzy_subsequence(token, &id) || fuzzy_subsequence(token, &desc) {
+                    token_score += 4;
+                }
+            }
+            if token_score == 0 {
+                all = false;
+                break;
+            }
+            score += token_score;
+        }
+        if all {
+            scored.push((score, skill));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    scored.into_iter().map(|(_, s)| s.clone()).collect()
+}
+
+fn fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut chars = needle.chars().peekable();
+    for ch in haystack.chars() {
+        if chars.peek() == Some(&ch) {
+            chars.next();
+            if chars.peek().is_none() {
+                return true;
+            }
+        }
+    }
+    chars.peek().is_none()
+}
+
 /// Parse a SKILL.md file and return (name, description). Description is required
 /// for Pi to load a skill; name falls back to the containing directory name.
 pub fn parse_skill_file(file: &Path) -> Option<(String, String)> {
@@ -209,5 +284,31 @@ mod tests {
         let text = "---\nname: block\ndescription: >\n  First line\n  second line\n---\n";
         let meta = parse_frontmatter(text).unwrap();
         assert_eq!(meta.get("description").unwrap(), "First line second line");
+    }
+
+    #[test]
+    fn searches_skills_by_token_and_fuzzy() {
+        let skills = vec![
+            SkillInfo {
+                id: "code-review".into(),
+                name: "code-review".into(),
+                description: "Review diffs for bugs".into(),
+                path: "/skills/code-review".into(),
+            },
+            SkillInfo {
+                id: "plan-first".into(),
+                name: "plan-first".into(),
+                description: "Make a plan before editing".into(),
+                path: "/skills/plan-first".into(),
+            },
+        ];
+        let hits = search_skills(&skills, "plan");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "plan-first");
+        let fuzzy = search_skills(&skills, "plnf");
+        assert_eq!(fuzzy[0].id, "plan-first");
+        let by_desc = search_skills(&skills, "bugs diffs");
+        assert_eq!(by_desc[0].id, "code-review");
+        assert!(search_skills(&skills, "nomatch").is_empty());
     }
 }

@@ -1,6 +1,30 @@
 (() => {
   'use strict';
 
+  // Migrate browser preferences saved under the previous app name.
+  try {
+    const legacyKeys = {
+      'herdr-chat-selected': 'stormo-selected',
+      'herdr-chat-collapsed': 'stormo-collapsed',
+      'herdr-chat-collapsed-teams': 'stormo-collapsed-teams',
+      'herdr-chat-team-layout': 'stormo-team-layout',
+      'herdr-chat-team-hidden': 'stormo-team-hidden',
+      'herdr-chat-archived-open': 'stormo-archived-open',
+      'herdr-chat-render-modes': 'stormo-render-modes',
+    };
+    for (const [oldKey, newKey] of Object.entries(legacyKeys)) {
+      const value = localStorage.getItem(oldKey);
+      if (value !== null) {
+        if (localStorage.getItem(newKey) === null) localStorage.setItem(newKey, value);
+        localStorage.removeItem(oldKey);
+      }
+    }
+    // Drop the old robot-avatar cache so bird avatars regenerate.
+    localStorage.removeItem('herdr-chat-avatar-cache-v1');
+  } catch {
+    // localStorage may be unavailable.
+  }
+
   const $ = (id) => document.getElementById(id);
   const els = {
     sidebar: $('sidebar'),
@@ -143,7 +167,7 @@
     network_backend: 'egress-proxy',
   };
   let modelsInfo = { default_provider: '', default_model: '', providers: [] };
-  let selectedId = localStorage.getItem('herdr-chat-selected') || null;
+  let selectedId = localStorage.getItem('stormo-selected') || null;
   let selectedMessages = [];
   const SCROLL_BOTTOM_THRESHOLD = 24;
   let messagesFollowing = true;
@@ -152,8 +176,8 @@
   let terminalTimer = null;
   let blockedTerminalFetchedFor = null;
   let searchQuery = '';
-  const collapsedWorkspaces = new Set(JSON.parse(localStorage.getItem('herdr-chat-collapsed') || '[]'));
-  const collapsedTeams = new Set(JSON.parse(localStorage.getItem('herdr-chat-collapsed-teams') || '[]'));
+  const collapsedWorkspaces = new Set(JSON.parse(localStorage.getItem('stormo-collapsed') || '[]'));
+  const collapsedTeams = new Set(JSON.parse(localStorage.getItem('stormo-collapsed-teams') || '[]'));
   let networkModalChatId = null;
   let terminalModalChatId = null;
   const teamMessages = new Map();
@@ -162,12 +186,12 @@
   const teamLoading = new Set();
   let teamLayoutByTeam = {};
   try {
-    teamLayoutByTeam = JSON.parse(localStorage.getItem('herdr-chat-team-layout') || '{}') || {};
+    teamLayoutByTeam = JSON.parse(localStorage.getItem('stormo-team-layout') || '{}') || {};
   } catch {
     teamLayoutByTeam = {};
   }
   try {
-    const legacyHidden = JSON.parse(localStorage.getItem('herdr-chat-team-hidden') || '{}') || {};
+    const legacyHidden = JSON.parse(localStorage.getItem('stormo-team-hidden') || '{}') || {};
     for (const [teamId, ids] of Object.entries(legacyHidden)) {
       if (!teamLayoutByTeam[teamId] && Array.isArray(ids)) {
         teamLayoutByTeam[teamId] = { order: [], hidden: ids, maximized: null };
@@ -199,8 +223,8 @@
   const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
   const MAX_TEAM_MEMBERS = 16;
   const DEFAULT_MEMBER_PROMPT = 'You are a team member. Work on the tasks assigned by the master, report concrete results and blockers using team_message, and ask when unsure.';
-  let archivedExpanded = localStorage.getItem('herdr-chat-archived-open') === '1';
-  const CHAT_RENDER_MODES_KEY = 'herdr-chat-render-modes';
+  let archivedExpanded = localStorage.getItem('stormo-archived-open') === '1';
+  const CHAT_RENDER_MODES_KEY = 'stormo-render-modes';
   let chatRenderModes = {};
   try {
     const storedModes = JSON.parse(localStorage.getItem(CHAT_RENDER_MODES_KEY) || '{}');
@@ -671,7 +695,7 @@
   }
 
   // ---------- Agent avatars ----------
-  const AVATAR_CACHE_KEY = 'herdr-chat-avatar-cache-v1';
+  const AVATAR_CACHE_KEY = 'stormo-avatar-cache-v2';
   const AVATAR_CACHE_LIMIT = 300;
 
   function hashString(value) {
@@ -757,19 +781,216 @@
     return svg;
   }
 
-  function generateAgentAvatarSvg(seed, master) {
-    const rand = seededRandom(seed);
-    const h1 = Math.floor(rand() * 360);
-    const h2 = (h1 + 35 + Math.floor(rand() * 95)) % 360;
-    const h3 = (h1 + 170 + Math.floor(rand() * 70)) % 360;
-    const bgA = hslColor(h1, 46, 22);
-    const bgB = hslColor((h1 + 24) % 360, 58, 36);
-    const head = hslColor(h2, 70, 62);
-    const headShade = hslColor(h2, 62, 46);
-    const accent = hslColor(h3, 86, 68);
-    const dark = hslColor(h1, 48, 16);
+  const BIRD_BREEDS = [
+    { id: 'starling', body: '#46566b', shade: '#2c3949', belly: '#7f93a9', wing: '#263241', beak: '#f2c14e', beakType: 'short', eye: '#171c24', speckles: true },
+    { id: 'owl', body: '#8b6b4b', shade: '#6c5137', belly: '#e5d1b4', wing: '#5f462f', beak: '#e8a23a', beakType: 'short', eye: '#f5b73b', bigEyes: true, tufts: true, faceDisc: '#ead9bd' },
+    { id: 'robin', body: '#6c5b4b', shade: '#514235', belly: '#e77a3f', wing: '#4b3c30', beak: '#e5c04a', beakType: 'short', eye: '#161616', breastPatch: '#e77a3f' },
+    { id: 'cardinal', body: '#ce3540', shade: '#a52630', belly: '#e45a61', wing: '#9a222b', beak: '#f0a33a', beakType: 'short', eye: '#17171b', crest: 'tall', faceMask: '#222227' },
+    { id: 'bluejay', body: '#3f80d2', shade: '#2d5fa5', belly: '#eef3f9', wing: '#28508c', beak: '#2a2c33', beakType: 'short', eye: '#161616', crest: 'tuft', necklace: '#20242b' },
+    { id: 'parrot', body: '#30ad6b', shade: '#228a53', belly: '#f2d56d', wing: '#1e7c4a', beak: '#f2a03a', beakType: 'hook', eye: '#141414', facePatch: '#f8f3e7', wingAccent: '#ef5f5f' },
+    { id: 'penguin', body: '#252e3a', shade: '#161c25', belly: '#f4f7fb', wing: '#141a22', beak: '#f08a2c', beakType: 'short', eye: '#141414', facePatch: '#f4f7fb' },
+    { id: 'seagull', body: '#f1f5f9', shade: '#cfd9e3', belly: '#ffffff', wing: '#9aa9b9', beak: '#f0b43a', beakType: 'short', eye: '#23272e' },
+    { id: 'sparrow', body: '#9a7752', shade: '#7a5c3e', belly: '#e7d3b5', wing: '#6c5035', beak: '#d9a441', beakType: 'short', eye: '#171717', cheek: '#4a3321' },
+    { id: 'canary', body: '#f1cf3e', shade: '#d1aa22', belly: '#faea93', wing: '#c1981c', beak: '#e88c38', beakType: 'short', eye: '#1b1b1b' },
+    { id: 'crow', body: '#2a303c', shade: '#171b23', belly: '#394150', wing: '#141920', beak: '#3d434f', beakType: 'short', eye: '#f2f5fa' },
+    { id: 'hummingbird', body: '#2f9e7c', shade: '#1f795d', belly: '#edf5f2', wing: '#1d6a52', beak: '#2b2f36', beakType: 'long', eye: '#141414', throat: '#e34f6c' },
+    { id: 'eagle', body: '#71563b', shade: '#543d28', belly: '#f0e5d4', wing: '#493421', beak: '#f0b232', beakType: 'hook', eye: '#241a12', headWhite: '#f3ede2' },
+    { id: 'cockatoo', body: '#f3f1ea', shade: '#d7d2c7', belly: '#ffffff', wing: '#cbc5b8', beak: '#3a3d44', beakType: 'hook', eye: '#1a1a1a', crest: 'cockatoo' },
+  ];
+
+  // Build one bird character (bust, no background) in the shared 64×64 space.
+  function buildBirdFigure(seedKey, master) {
+    const rand = seededRandom(seedKey);
+    const hue = Math.floor(rand() * 360);
+    const breed = BIRD_BREEDS[Math.floor(rand() * BIRD_BREEDS.length)];
+    const accent = hslColor((hue + 165) % 360, 82, 66);
+    const accentDeep = hslColor((hue + 165) % 360, 70, 48);
+    const ink = '#1b2029';
     const white = '#f6fbff';
-    const shirt = hslColor((h1 + 12) % 360, 44, 28);
+    const headColor = breed.headWhite || breed.body;
+    const parts = [];
+
+    // Shoulders / body.
+    parts.push(`<path d="M9 64 C10 51 19 45 32 45 C45 45 54 51 55 64 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.4"/>`);
+    if (breed.breastPatch) {
+      parts.push(`<path d="M18 64 C18 52 24 46 32 46 C40 46 46 52 46 64 Z" fill="${breed.breastPatch}"/>`);
+    }
+    if (breed.belly) {
+      parts.push(`<ellipse cx="32" cy="58" rx="${breed.id === 'penguin' ? 13.5 : 11.5}" ry="10" fill="${breed.belly}" opacity="0.96"/>`);
+    }
+    // Folded wings.
+    parts.push(`<path d="M9 64 C11 52 17 47 24 46 C18.5 51 16.5 57 16.5 64 Z" fill="${breed.wing}" opacity="0.94"/>`);
+    parts.push(`<path d="M55 64 C53 52 47 47 40 46 C45.5 51 47.5 57 47.5 64 Z" fill="${breed.wing}" opacity="0.94"/>`);
+    if (breed.wingAccent) {
+      parts.push(`<path d="M13 58 C15 52 18 49 21 47.5 L20 56 Z" fill="${breed.wingAccent}" opacity="0.9"/><path d="M51 58 C49 52 46 49 43 47.5 L44 56 Z" fill="${breed.wingAccent}" opacity="0.9"/>`);
+    }
+    // Starling speckles.
+    if (breed.speckles) {
+      for (let i = 0; i < 7; i += 1) {
+        const sx = 21 + rand() * 22;
+        const sy = 49 + rand() * 10;
+        parts.push(`<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${(0.7 + rand() * 0.7).toFixed(1)}" fill="${white}" opacity="0.35"/>`);
+      }
+    }
+    if (breed.necklace) {
+      parts.push(`<path d="M19 43 Q32 51 45 43" fill="none" stroke="${breed.necklace}" stroke-width="3.2" stroke-linecap="round" opacity="0.9"/>`);
+    }
+
+    // Neckwear goes under the head.
+    const neckStyles = ['none', 'scarf', 'bowtie', 'tie', 'bandana', 'collar', 'necklace'];
+    const neckStyle = master ? 'tie' : neckStyles[Math.floor(rand() * neckStyles.length)];
+    if (neckStyle === 'scarf') {
+      parts.push(`<path d="M17 41 Q32 50 47 41 L46 47 Q32 56 18 47 Z" fill="${accent}"/>`);
+      parts.push(`<path d="M38 47 L43 48 L41 61 L35 60 Z" fill="${accentDeep}"/>`);
+      parts.push(`<path d="M36 52 L42 53 M35 56 L41 57" stroke="${white}" stroke-width="1" opacity="0.5"/>`);
+    } else if (neckStyle === 'bowtie') {
+      parts.push(`<path d="M32 46 L21 41 L21 51 Z" fill="${accent}" stroke="${accentDeep}" stroke-width="1.1" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M32 46 L43 41 L43 51 Z" fill="${accent}" stroke="${accentDeep}" stroke-width="1.1" stroke-linejoin="round"/>`);
+      parts.push(`<circle cx="32" cy="46" r="2.6" fill="${accentDeep}" stroke="${white}" stroke-width="0.8"/>`);
+    } else if (neckStyle === 'tie') {
+      parts.push(`<path d="M23 42 L32 49 L41 42 L38 41 L32 45 L26 41 Z" fill="${white}" opacity="0.96"/>`);
+      parts.push(`<path d="M32 46 L28.4 48.5 L26.5 58 L32 62.5 L37.5 58 L35.6 48.5 Z" fill="${accent}" stroke="${accentDeep}" stroke-width="1.2" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M28 51.5 L36 51.5 M27.6 55.5 L36.4 55.5" stroke="${accentDeep}" stroke-width="1.1" opacity="0.55"/>`);
+      if (master) {
+        parts.push(`<circle cx="32" cy="52" r="1.8" fill="${white}" opacity="0.9"/>`);
+      }
+    } else if (neckStyle === 'bandana') {
+      parts.push(`<path d="M18 42 Q32 50 46 42 L40 52 L32 47 L24 52 Z" fill="${accent}"/>`);
+      parts.push(`<path d="M24 44 L40 44" stroke="${white}" stroke-width="1" opacity="0.4" stroke-dasharray="2 2"/>`);
+    } else if (neckStyle === 'collar') {
+      parts.push(`<path d="M18 43 Q32 51 46 43 L44 49 Q32 57 20 49 Z" fill="${accentDeep}"/>`);
+      parts.push(`<path d="M21 45 Q32 52 43 45" fill="none" stroke="${white}" stroke-width="1.1" opacity="0.45"/>`);
+    } else if (neckStyle === 'necklace') {
+      parts.push(`<path d="M20 43 Q32 52 44 43" fill="none" stroke="${accent}" stroke-width="1.7" stroke-dasharray="2.4 1.8"/>`);
+      parts.push(`<path d="M32 50 L29.4 54 L32 58 L34.6 54 Z" fill="${accentDeep}" stroke="${white}" stroke-width="0.7"/>`);
+    }
+
+    // Beak (drawn before face patches? face patches behind beak).
+    if (breed.faceDisc) {
+      parts.push(`<circle cx="25.4" cy="28" r="10.2" fill="${breed.faceDisc}"/><circle cx="38.6" cy="28" r="10.2" fill="${breed.faceDisc}"/>`);
+    }
+    if (breed.faceMask) {
+      parts.push(`<path d="M21 25 Q32 20 43 25 L39 37 Q32 39 25 37 Z" fill="${breed.faceMask}"/>`);
+    }
+    if (breed.facePatch) {
+      parts.push(`<ellipse cx="32" cy="29.5" rx="10.5" ry="10" fill="${breed.facePatch}"/>`);
+      if (breed.id === 'parrot') {
+        parts.push(`<path d="M20 25 Q25 22 31 23" fill="none" stroke="${breed.shade}" stroke-width="1.2" opacity="0.45"/>`);
+      }
+    }
+    if (breed.cheek) {
+      parts.push(`<circle cx="22.5" cy="31.5" r="2.7" fill="${breed.cheek}"/><circle cx="41.5" cy="31.5" r="2.7" fill="${breed.cheek}"/>`);
+    }
+    if (breed.throat) {
+      parts.push(`<ellipse cx="32" cy="36.5" rx="6.5" ry="4.6" fill="${breed.throat}"/>`);
+    }
+
+    // Crests and ear tufts sit behind the head.
+    if (breed.tufts) {
+      parts.push(`<path d="M20 18 L15.5 8 L26.5 14 Z" fill="${headColor}" stroke="${breed.shade}" stroke-width="1.3" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M44 18 L48.5 8 L37.5 14 Z" fill="${headColor}" stroke="${breed.shade}" stroke-width="1.3" stroke-linejoin="round"/>`);
+    }
+    if (breed.crest === 'tall') {
+      parts.push(`<path d="M24 17 C21 9 23 4 27 1 C26.5 7 28.5 11 31 17 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M30 16 C30 7 33 2 37 0 C36 6 37 11 39 16 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M38 18 C41 11 44 8 47 7 C45 11 44 15 43 19 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2" stroke-linejoin="round"/>`);
+    } else if (breed.crest === 'tuft') {
+      parts.push(`<path d="M24 17 L21 5 L28 13 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M32 15 L33 2 L38 13 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M40 17 L46 6 L45 18 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2" stroke-linejoin="round"/>`);
+    } else if (breed.crest === 'cockatoo') {
+      parts.push(`<path d="M27 16 C25 8 27 3 32 1 C30 6 30 11 32 16 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2"/>`);
+      parts.push(`<path d="M34 17 C38 8 42 5 47 4 C43 8 40 12 38 18 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2"/>`);
+      parts.push(`<path d="M22 18 C20 11 21 7 24 4 C24 9 25 13 27 17 Z" fill="${breed.body}" stroke="${breed.shade}" stroke-width="1.2"/>`);
+      parts.push(`<circle cx="32" cy="2.4" r="1.8" fill="#f2d14a"/><circle cx="46" cy="4.2" r="1.6" fill="#f2d14a"/><circle cx="24" cy="4.4" r="1.5" fill="#f2d14a"/>`);
+    }
+
+    // Head.
+    if (breed.bigEyes) {
+      parts.push(`<ellipse cx="32" cy="28" rx="17" ry="15" fill="${headColor}" stroke="${breed.shade}" stroke-width="1.6"/>`);
+    } else {
+      parts.push(`<circle cx="32" cy="28" r="15" fill="${headColor}" stroke="${breed.shade}" stroke-width="1.6"/>`);
+    }
+    parts.push(`<path d="M18.5 21 Q23 16 29 15.5" fill="none" stroke="${white}" stroke-width="2" stroke-linecap="round" opacity="0.32"/>`);
+
+    // Eyes.
+    const eyeY = 26.8;
+    const eyeStyle = breed.bigEyes ? 'owl' : Math.floor(rand() * 4);
+    const winkLeft = eyeStyle === 2 && rand() < 0.5;
+    for (const ex of [25.8, 38.2]) {
+      const closed = eyeStyle === 2 && ((ex < 32) === winkLeft);
+      if (eyeStyle === 'owl') {
+        parts.push(`<circle cx="${ex}" cy="${eyeY + 0.4}" r="5.6" fill="${breed.eye}" stroke="${ink}" stroke-width="1.3"/><circle cx="${ex}" cy="${eyeY + 0.4}" r="2.7" fill="${ink}"/><circle cx="${(ex - 1.2).toFixed(1)}" cy="${(eyeY - 0.8).toFixed(1)}" r="1" fill="${white}"/>`);
+      } else if (eyeStyle === 1 || closed) {
+        parts.push(`<path d="M${(ex - 4).toFixed(1)} ${(eyeY + 1).toFixed(1)} Q${ex} ${(eyeY - 3.2).toFixed(1)} ${(ex + 4).toFixed(1)} ${(eyeY + 1).toFixed(1)}" fill="none" stroke="${ink}" stroke-width="2.3" stroke-linecap="round"/>`);
+      } else {
+        const r = eyeStyle === 3 ? 4.6 : 4.1;
+        parts.push(`<circle cx="${ex}" cy="${eyeY}" r="${r}" fill="${white}" stroke="${ink}" stroke-width="0.9"/><circle cx="${(ex + 0.5).toFixed(1)}" cy="${(eyeY + 0.4).toFixed(1)}" r="${(r * 0.52).toFixed(1)}" fill="${breed.eye === '#f2f5fa' ? ink : breed.eye}"/><circle cx="${(ex - 1).toFixed(1)}" cy="${(eyeY - 1.2).toFixed(1)}" r="${(r * 0.22).toFixed(1)}" fill="${white}"/>`);
+      }
+    }
+
+    // Beak.
+    if (breed.beakType === 'hook') {
+      parts.push(`<path d="M27 30.5 C29.5 29.4 34.5 29.4 37 30.5 C37.6 35.5 35.6 39.8 31.2 41.2 C33.4 38 33.7 34.8 32.4 33.1 C30.4 33.4 28.6 32.5 27 30.5 Z" fill="${breed.beak}" stroke="${breed.shade}" stroke-width="1" stroke-linejoin="round"/>`);
+    } else if (breed.beakType === 'long') {
+      parts.push(`<path d="M30.4 31 L33.6 31 L32.2 45.5 Z" fill="${breed.beak}" stroke="${breed.shade}" stroke-width="0.9" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M31.7 32 L31.7 43" stroke="${white}" stroke-width="0.8" opacity="0.3"/>`);
+    } else {
+      parts.push(`<path d="M32 30.2 L27.4 34.9 L32 39.6 L36.6 34.9 Z" fill="${breed.beak}" stroke="${breed.shade}" stroke-width="1" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M27.8 34.9 L36.2 34.9" stroke="${breed.shade}" stroke-width="0.9" opacity="0.5"/>`);
+    }
+
+    // Glasses / monocle.
+    const glassesRoll = rand();
+    const useMonocle = glassesRoll > 0.86;
+    if (useMonocle) {
+      parts.push(`<circle cx="38.2" cy="${eyeY}" r="6.4" fill="none" stroke="${accent}" stroke-width="2"/>`);
+      parts.push(`<path d="M44.6 28 Q49 35 43 42" fill="none" stroke="${accent}" stroke-width="1.2" opacity="0.8"/>`);
+    } else if (glassesRoll < 0.42) {
+      const style = Math.floor(rand() * 3);
+      if (style === 0) {
+        parts.push(`<g fill="none" stroke="${ink}" stroke-width="1.8"><circle cx="25.8" cy="${eyeY}" r="5.8"/><circle cx="38.2" cy="${eyeY}" r="5.8"/><path d="M31.6 ${eyeY} L32.4 ${eyeY} M20 ${eyeY} L16.5 ${eyeY - 1.5} M44 ${eyeY} L47.5 ${eyeY - 1.5}"/></g>`);
+      } else if (style === 1) {
+        parts.push(`<g fill="none" stroke="${ink}" stroke-width="1.8"><rect x="18.8" y="${eyeY - 4.6}" width="13" height="9.2" rx="2.4"/><rect x="32.2" y="${eyeY - 4.6}" width="13" height="9.2" rx="2.4"/><path d="M31.8 ${eyeY} L32.2 ${eyeY} M18.8 ${eyeY - 1} L16 ${eyeY - 2} M45.2 ${eyeY - 1} L48 ${eyeY - 2}"/></g>`);
+      } else {
+        parts.push(`<g fill="${ink}" opacity="0.9"><rect x="18.6" y="${eyeY - 4.2}" width="14" height="8.6" rx="3"/><rect x="31.4" y="${eyeY - 4.2}" width="14" height="8.6" rx="3"/></g><path d="M31 ${eyeY} L32 ${eyeY}" stroke="${ink}" stroke-width="2.4"/><path d="M21.5 ${eyeY - 2} L26.5 ${eyeY - 2.8} M34.5 ${eyeY - 2} L39.5 ${eyeY - 2.8}" stroke="${white}" stroke-width="1.1" opacity="0.45"/>`);
+      }
+    }
+
+    // Headwear.
+    const canWearHat = breed.crest !== 'tall' && breed.crest !== 'cockatoo' && !breed.tufts;
+    const hatRoll = rand();
+    if (canWearHat && hatRoll < 0.48) {
+      const hatStyle = Math.floor(rand() * 6);
+      if (hatStyle === 0) {
+        parts.push(`<path d="M17 19 Q17 6.5 32 6.5 Q47 6.5 47 19 Z" fill="${accent}" stroke="${accentDeep}" stroke-width="1.2"/><rect x="15.5" y="17.5" width="33" height="5" rx="2.5" fill="${accentDeep}"/><path d="M23 9 L23 17 M32 7 L32 17 M41 9 L41 17" stroke="${white}" stroke-width="1" opacity="0.28"/><circle cx="32" cy="4.4" r="3" fill="${white}"/>`);
+      } else if (hatStyle === 1) {
+        parts.push(`<path d="M17.5 18.5 Q17.5 5 32 5 Q46.5 5 46.5 18.5 Z" fill="${accent}" stroke="${accentDeep}" stroke-width="1.2"/><path d="M32 16 Q46 15 51.5 20.5 Q43 23 31 20.5 Z" fill="${accentDeep}"/><circle cx="32" cy="5.2" r="2.2" fill="${white}"/>`);
+      } else if (hatStyle === 2) {
+        parts.push(`<rect x="16.5" y="12.5" width="31" height="4" rx="2" fill="${ink}"/><rect x="21.5" y="1.5" width="21" height="12" rx="2" fill="${ink}"/><rect x="21.5" y="9" width="21" height="3" fill="${accent}"/>`);
+      } else if (hatStyle === 3) {
+        parts.push(`<path d="M32 0.5 L19.5 18.5 Q32 14.5 44.5 18.5 Z" fill="${accent}" stroke="${accentDeep}" stroke-width="1.2" stroke-linejoin="round"/><ellipse cx="32" cy="18.6" rx="17" ry="3.2" fill="${accentDeep}"/><circle cx="28" cy="9" r="1.1" fill="${white}" opacity="0.75"/><circle cx="35" cy="12.5" r="0.9" fill="${white}" opacity="0.65"/>`);
+      } else if (hatStyle === 4) {
+        parts.push(`<path d="M16 22 Q32 0.5 48 22" fill="none" stroke="${ink}" stroke-width="3" stroke-linecap="round"/><rect x="11.5" y="19" width="8.5" height="13" rx="4" fill="${accent}" stroke="${ink}" stroke-width="1.3"/><rect x="44" y="19" width="8.5" height="13" rx="4" fill="${accent}" stroke="${ink}" stroke-width="1.3"/>`);
+      } else {
+        parts.push(`<ellipse cx="32" cy="10.5" rx="16.5" ry="8" fill="${accent}" stroke="${accentDeep}" stroke-width="1.2"/><path d="M32 3.2 L32 0.6" stroke="${accentDeep}" stroke-width="1.6" stroke-linecap="round"/><path d="M22 11.5 Q32 14 42 11.5" fill="none" stroke="${white}" stroke-width="1.1" opacity="0.35"/>`);
+      }
+    } else if (!canWearHat && hatRoll > 0.8) {
+      // Flower crown for crested/tufted birds.
+      parts.push(`<path d="M18 18.5 Q32 14 46 18.5" fill="none" stroke="#4f9b57" stroke-width="2.2"/>`);
+      for (const [fx, fy, fc] of [[20, 17, accent], [26, 15.2, white], [32, 14.5, accent], [38, 15.2, white], [44, 17, accent]]) {
+        parts.push(`<circle cx="${fx}" cy="${fy}" r="2.1" fill="${fc}"/><circle cx="${fx}" cy="${fy}" r="0.9" fill="${accentDeep}"/>`);
+      }
+    }
+
+    return { parts, hue, accent, accentDeep, breed };
+  }
+
+  function avatarBackgroundParts(seedKey, hue, accent) {
+    const rand = seededRandom(`${seedKey}|background`);
+    const bgA = hslColor(hue, 44, 20);
+    const bgB = hslColor((hue + 26) % 360, 60, 38);
+    const dark = hslColor(hue, 46, 14);
     const parts = [];
     parts.push(`<circle cx="32" cy="32" r="32" fill="${bgA}"/>`);
     parts.push(`<circle cx="32" cy="32" r="30" fill="none" stroke="${bgB}" stroke-width="2.5" opacity="0.8"/>`);
@@ -777,177 +998,37 @@
     for (let i = 0; i < dots; i += 1) {
       const a = rand() * Math.PI * 2;
       const r = 21 + rand() * 8;
-      parts.push(`<circle cx="${(32 + Math.cos(a) * r).toFixed(1)}" cy="${(32 + Math.sin(a) * r).toFixed(1)}" r="${(1.2 + rand() * 1.6).toFixed(1)}" fill="${accent}" opacity="0.22"/>`);
+      parts.push(`<circle cx="${(32 + Math.cos(a) * r).toFixed(1)}" cy="${(32 + Math.sin(a) * r).toFixed(1)}" r="${(1.1 + rand() * 1.5).toFixed(1)}" fill="${accent}" opacity="0.22"/>`);
     }
-    // Antenna(s) sit behind the head.
-    const antennaStyle = Math.floor(rand() * 4);
-    if (antennaStyle === 0) {
-      parts.push(`<path d="M32 13 L32 6" stroke="${dark}" stroke-width="2.4" stroke-linecap="round"/><circle cx="32" cy="5" r="3" fill="${accent}"/>`);
-    } else if (antennaStyle === 1) {
-      parts.push(`<path d="M26 13 L21 5 M38 13 L43 5" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/><circle cx="20" cy="4.5" r="2.6" fill="${accent}"/><circle cx="44" cy="4.5" r="2.6" fill="${accent}"/>`);
-    } else if (antennaStyle === 2) {
-      parts.push(`<path d="M32 13 C24 9 40 6 32 3" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/><circle cx="32" cy="2.8" r="2.4" fill="${accent}"/>`);
-    } else {
-      parts.push(`<path d="M32 13 L29.5 8 L34.5 8 L32 3" fill="none" stroke="${accent}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>`);
-    }
-    // Little shoulders / shirt.
-    parts.push(`<path d="M7 64 C9 49 18 44 32 44 C46 44 55 49 57 64 Z" fill="${shirt}"/>`);
-    // Ears / side bolts.
-    parts.push(`<circle cx="12" cy="27" r="4.2" fill="${accent}" stroke="${headShade}" stroke-width="1.4"/><circle cx="52" cy="27" r="4.2" fill="${accent}" stroke="${headShade}" stroke-width="1.4"/>`);
-    // Head: round or rounded-square.
-    const squareHead = rand() < 0.38;
-    if (squareHead) {
-      parts.push(`<rect x="14" y="11" width="36" height="32" rx="13" fill="${head}" stroke="${headShade}" stroke-width="1.8"/>`);
-    } else {
-      parts.push(`<ellipse cx="32" cy="27" rx="19" ry="17" fill="${head}" stroke="${headShade}" stroke-width="1.8"/>`);
-    }
-    parts.push(`<path d="M17 17 Q22 13 28 13" fill="none" stroke="${white}" stroke-width="2" stroke-linecap="round" opacity="0.35"/>`);
-    // Eyes.
-    const eyeStyle = Math.floor(rand() * 6);
-    const eyeY = 25.5;
-    for (const ex of [24.5, 39.5]) {
-      if (eyeStyle === 0) {
-        parts.push(`<circle cx="${ex}" cy="${eyeY}" r="5" fill="${white}"/><circle cx="${(ex + 0.8).toFixed(1)}" cy="${(eyeY + 0.6).toFixed(1)}" r="2.4" fill="${dark}"/><circle cx="${(ex - 1).toFixed(1)}" cy="${(eyeY - 1.2).toFixed(1)}" r="0.9" fill="${white}"/>`);
-      } else if (eyeStyle === 1) {
-        parts.push(`<circle cx="${ex}" cy="${eyeY}" r="3" fill="${dark}"/><circle cx="${(ex - 0.8).toFixed(1)}" cy="${(eyeY - 0.9).toFixed(1)}" r="0.9" fill="${white}"/>`);
-      } else if (eyeStyle === 2) {
-        parts.push(`<path d="M${(ex - 4).toFixed(1)} ${(eyeY + 1).toFixed(1)} Q${ex} ${(eyeY - 3).toFixed(1)} ${(ex + 4).toFixed(1)} ${(eyeY + 1).toFixed(1)}" fill="none" stroke="${dark}" stroke-width="2.4" stroke-linecap="round"/>`);
-      } else if (eyeStyle === 3) {
-        parts.push(`<rect x="${(ex - 3).toFixed(1)}" y="${(eyeY - 3).toFixed(1)}" width="6" height="6" rx="1.2" fill="${dark}"/><rect x="${(ex - 1.8).toFixed(1)}" y="${(eyeY - 2).toFixed(1)}" width="2" height="2" fill="${white}"/>`);
-      } else if (eyeStyle === 4) {
-        parts.push(`<path d="M${(ex - 4).toFixed(1)} ${(eyeY + 1).toFixed(1)} Q${ex} ${(eyeY - 4).toFixed(1)} ${(ex + 4).toFixed(1)} ${(eyeY + 1).toFixed(1)}" fill="none" stroke="${dark}" stroke-width="2.6" stroke-linecap="round"/>`);
-      } else {
-        parts.push(`<circle cx="${ex}" cy="${eyeY}" r="4.2" fill="${white}" stroke="${dark}" stroke-width="1.2"/><circle cx="${ex}" cy="${eyeY}" r="1.8" fill="${dark}"/>`);
-      }
-    }
-    // Eyebrows.
-    if (rand() < 0.55) {
-      const browLift = (rand() - 0.5) * 2.5;
-      parts.push(`<path d="M20 ${(20.5 + browLift).toFixed(1)} L28 ${(20.5 - browLift).toFixed(1)} M36 ${(20.5 - browLift).toFixed(1)} L44 ${(20.5 + browLift).toFixed(1)}" stroke="${dark}" stroke-width="2" stroke-linecap="round"/>`);
-    }
-    // Accessories: glasses, monocle, mustache, freckles.
-    const hasHat = rand() < 0.36;
-    const useMonocle = !hasHat && rand() < 0.18;
-    const glassesRoll = rand();
-    if (!useMonocle && glassesRoll < 0.4) {
-      const style = Math.floor(rand() * 3);
-      if (style === 0) {
-        parts.push(`<g fill="none" stroke="${dark}" stroke-width="2"><circle cx="24.5" cy="25.5" r="6.2"/><circle cx="39.5" cy="25.5" r="6.2"/><path d="M30.7 25.5 L33.3 25.5 M18.3 25.5 L14 24 M45.7 25.5 L50 24"/></g>`);
-      } else if (style === 1) {
-        parts.push(`<g fill="none" stroke="${dark}" stroke-width="2"><rect x="17.5" y="20.5" width="14" height="10" rx="2.4"/><rect x="32.5" y="20.5" width="14" height="10" rx="2.4"/><path d="M31.5 25.5 L32.5 25.5 M17.5 24 L14 23 M46.5 24 L50 23"/></g>`);
-      } else {
-        parts.push(`<g fill="${dark}" opacity="0.92"><rect x="17" y="21" width="15" height="9.5" rx="3"/><rect x="32" y="21" width="15" height="9.5" rx="3"/><path d="M31 25 L32 25" stroke="${dark}" stroke-width="2.5"/></g><path d="M20 23.5 L25 22.5 M35 23.5 L40 22.5" stroke="${white}" stroke-width="1.2" opacity="0.5"/>`);
-      }
-    }
-    if (useMonocle) {
-      parts.push(`<circle cx="39.5" cy="25.5" r="6.5" fill="none" stroke="${accent}" stroke-width="2.2"/><path d="M46 28 Q50 36 43 43" fill="none" stroke="${accent}" stroke-width="1.4" opacity="0.85"/><path d="M22 23.5 L27 22.5" stroke="${dark}" stroke-width="1.8" stroke-linecap="round"/>`);
-    }
-    if (rand() < 0.26) {
-      parts.push(`<path d="M32 31.5 C28 29 23 30 21 33 C25 34 29 33 32 32 C35 33 39 34 43 33 C41 30 36 29 32 31.5 Z" fill="${dark}" opacity="0.9"/>`);
-    }
-    if (rand() < 0.32) {
-      parts.push(`<g fill="${accent}" opacity="0.45"><circle cx="18" cy="33" r="1.1"/><circle cx="21" cy="34.5" r="1"/><circle cx="43" cy="34.5" r="1"/><circle cx="46" cy="33" r="1.1"/></g>`);
-    }
-    // Mouth.
-    const mouthStyle = Math.floor(rand() * 7);
-    const mouthY = 35;
-    if (mouthStyle === 0) {
-      parts.push(`<path d="M26 ${mouthY} Q32 ${mouthY + 5} 38 ${mouthY}" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/>`);
-    } else if (mouthStyle === 1) {
-      parts.push(`<path d="M26 ${mouthY} Q29 ${mouthY + 3.5} 32 ${mouthY} Q35 ${mouthY + 3.5} 38 ${mouthY}" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/>`);
-    } else if (mouthStyle === 2) {
-      parts.push(`<path d="M27 ${mouthY + 1} L37 ${mouthY + 1}" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/>`);
-    } else if (mouthStyle === 3) {
-      parts.push(`<ellipse cx="32" cy="${mouthY + 1.5}" rx="2.6" ry="3.3" fill="${dark}"/>`);
-    } else if (mouthStyle === 4) {
-      parts.push(`<path d="M26 ${mouthY} Q32 ${mouthY + 5} 38 ${mouthY} Z" fill="${dark}"/><path d="M27.5 ${mouthY + 1.2} L36.5 ${mouthY + 1.2} L35 ${mouthY + 2.8} L29 ${mouthY + 2.8} Z" fill="${white}" opacity="0.9"/>`);
-    } else if (mouthStyle === 5) {
-      parts.push(`<path d="M26 ${mouthY} Q32 ${mouthY + 5} 38 ${mouthY}" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/><path d="M30 ${mouthY + 3} Q32 ${mouthY + 6} 34 ${mouthY + 3} Z" fill="#ef6b7a"/>`);
-    } else {
-      parts.push(`<path d="M26 ${mouthY + 1} Q29 ${mouthY - 1.5} 32 ${mouthY + 0.6} Q35 ${mouthY + 2.5} 38 ${mouthY + 0.5}" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/>`);
-    }
-    // Headwear or headphones.
-    if (!hasHat && rand() < 0.24) {
-      parts.push(`<path d="M15 22 Q32 -1 49 22" fill="none" stroke="${dark}" stroke-width="3.5" stroke-linecap="round"/><rect x="9" y="20" width="8" height="13" rx="3" fill="${accent}" stroke="${dark}" stroke-width="1.4"/><rect x="47" y="20" width="8" height="13" rx="3" fill="${accent}" stroke="${dark}" stroke-width="1.4"/>`);
-    } else if (hasHat) {
-      const hatStyle = Math.floor(rand() * 5);
-      if (hatStyle === 0) {
-        parts.push(`<path d="M32 2 L22 15 L42 15 Z" fill="${accent}" stroke="${dark}" stroke-width="1.4" stroke-linejoin="round"/><path d="M28 9 L35 9 M26 12 L39 12" stroke="${white}" stroke-width="1.4" opacity="0.65"/><circle cx="32" cy="2" r="2.4" fill="${white}"/>`);
-      } else if (hatStyle === 1) {
-        parts.push(`<rect x="21" y="1.5" width="22" height="11" rx="2.5" fill="${dark}"/><rect x="16" y="11" width="32" height="3.2" rx="1.6" fill="${dark}"/><rect x="21" y="8.5" width="22" height="3" fill="${accent}"/>`);
-      } else if (hatStyle === 2) {
-        parts.push(`<path d="M17 15 Q32 0 47 15 Z" fill="${accent}" stroke="${dark}" stroke-width="1.4"/><rect x="17" y="13" width="30" height="4" rx="2" fill="${dark}" opacity="0.75"/><circle cx="32" cy="2.5" r="2.6" fill="${white}"/>`);
-      } else if (hatStyle === 3) {
-        parts.push(`<path d="M18 15 Q18 4 33 3 Q44 3 46 13 L52 14 L46 17 L18 16 Z" fill="${accent}" stroke="${dark}" stroke-width="1.4" stroke-linejoin="round"/><circle cx="33" cy="3.5" r="2.2" fill="${dark}"/>`);
-      } else {
-        parts.push(`<path d="M17 15 Q32 1 47 15 Z" fill="${accent}" stroke="${dark}" stroke-width="1.4"/><rect x="17" y="13" width="30" height="4" rx="2" fill="${dark}" opacity="0.75"/><path d="M32 2 L32 -0.5" stroke="${dark}" stroke-width="1.6"/><path d="M22 0 Q32 -4 42 0" fill="none" stroke="${white}" stroke-width="2" stroke-linecap="round"/>`);
-      }
-    }
-    // Lead tie is always visible on the team master.
-    if (master) {
-      parts.push(`<path d="M25 44 L32 49 L39 44 L36 42 L28 42 Z" fill="${white}" opacity="0.95"/>`);
-      parts.push(`<path d="M32 47 L28.5 49 L26.5 57 L32 61 L37.5 57 L35.5 49 Z" fill="${accent}" stroke="${dark}" stroke-width="1.2" stroke-linejoin="round"/>`);
-      parts.push(`<path d="M28 51 L36 51 M27.5 54.5 L36.5 54.5" stroke="${dark}" stroke-width="1.2" opacity="0.55"/>`);
-    } else if (rand() < 0.22) {
-      parts.push(`<path d="M32 47 L25 43 L25 51 Z M32 47 L39 43 L39 51 Z" fill="${accent}" stroke="${dark}" stroke-width="1.2" stroke-linejoin="round"/><circle cx="32" cy="47" r="2.1" fill="${dark}"/>`);
-    }
+    // A couple of distant flock chevrons for the Stormo feeling.
+    parts.push(`<path d="M11 17 Q13.2 14.2 15.4 17 Q17.6 14.2 19.8 17" fill="none" stroke="${dark}" stroke-width="1.3" stroke-linecap="round" opacity="0.55"/>`);
+    parts.push(`<path d="M45 48 Q46.8 45.8 48.6 48 Q50.4 45.8 52.2 48" fill="none" stroke="${dark}" stroke-width="1.2" stroke-linecap="round" opacity="0.45"/>`);
+    return parts;
+  }
+
+  function generateAgentAvatarSvg(seed, master) {
+    const figure = buildBirdFigure(seed, master);
+    const parts = avatarBackgroundParts(seed, figure.hue, figure.accent);
+    parts.push(...figure.parts);
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false">${parts.join('')}</svg>`;
   }
 
-  function agentAvatarSvg(chat, opts = {}) {
-    const master = Boolean(opts.master ?? (chat?.team_role === 'master'));
-    const key = agentAvatarCacheKey(chat, master);
-    return avatarSvgFromCache(key, () => generateAgentAvatarSvg(key, master));
-  }
-
   function generateTeamAvatarSvg(seed, memberSeeds, hasLead) {
-    const rand = seededRandom(seed);
+    const rand = seededRandom(`${seed}|team-bg`);
     const h1 = Math.floor(rand() * 360);
-    const bgA = hslColor(h1, 44, 20);
-    const bgB = hslColor((h1 + 28) % 360, 58, 36);
-    const dark = hslColor(h1, 48, 14);
-    const white = '#f6fbff';
-    const hueFor = (value) => hashString(value) % 360;
+    const accent = hslColor((h1 + 165) % 360, 82, 66);
+    const parts = avatarBackgroundParts(`${seed}|team`, h1, accent);
     const centerSeed = memberSeeds[0] || seed;
     const leftSeed = memberSeeds[1] || `${seed}-left`;
     const rightSeed = memberSeeds[2] || `${seed}-right`;
-    const centerHue = hueFor(centerSeed);
-    const leftHue = hueFor(leftSeed);
-    const rightHue = hueFor(rightSeed);
-    const parts = [];
-    parts.push(`<circle cx="32" cy="32" r="32" fill="${bgA}"/>`);
-    parts.push(`<circle cx="32" cy="32" r="30" fill="none" stroke="${bgB}" stroke-width="2.5" opacity="0.8"/>`);
-    for (let i = 0; i < 5; i += 1) {
-      const a = rand() * Math.PI * 2;
-      const r = 21 + rand() * 8;
-      parts.push(`<circle cx="${(32 + Math.cos(a) * r).toFixed(1)}" cy="${(32 + Math.sin(a) * r).toFixed(1)}" r="${(1.2 + rand() * 1.4).toFixed(1)}" fill="${hslColor(centerHue, 70, 65)}" opacity="0.25"/>`);
-    }
-    const miniBot = (cx, cy, r, hue, front = false) => {
-      const head = hslColor(hue, 70, 62);
-      const shade = hslColor(hue, 62, 44);
-      const accent = hslColor((hue + 160) % 360, 86, 68);
-      const eyeR = Math.max(1.3, r * 0.13);
-      const eyeDx = r * 0.34;
-      const bot = [];
-      bot.push(`<path d="M${cx} ${(cy - r + 1).toFixed(1)} L${cx} ${(cy - r - 4).toFixed(1)}" stroke="${dark}" stroke-width="2" stroke-linecap="round"/><circle cx="${cx}" cy="${(cy - r - 4.5).toFixed(1)}" r="${Math.max(1.6, r * 0.15).toFixed(1)}" fill="${accent}"/>`);
-      if (front && hasLead) {
-        bot.push(`<path d="M${(cx - 8).toFixed(1)} 64 Q${(cx - 4).toFixed(1)} 51 ${cx} 51 Q${(cx + 4).toFixed(1)} 51 ${(cx + 8).toFixed(1)} 64 Z" fill="${hslColor(h1, 44, 28)}"/>`);
-      }
-      bot.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="${head}" stroke="${shade}" stroke-width="1.4"/>`);
-      bot.push(`<circle cx="${(cx - r * 1.08).toFixed(1)}" cy="${cy}" r="${Math.max(1.6, r * 0.18).toFixed(1)}" fill="${accent}"/><circle cx="${(cx + r * 1.08).toFixed(1)}" cy="${cy}" r="${Math.max(1.6, r * 0.18).toFixed(1)}" fill="${accent}"/>`);
-      bot.push(`<circle cx="${(cx - eyeDx).toFixed(1)}" cy="${(cy - r * 0.08).toFixed(1)}" r="${eyeR.toFixed(1)}" fill="${dark}"/><circle cx="${(cx + eyeDx).toFixed(1)}" cy="${(cy - r * 0.08).toFixed(1)}" r="${eyeR.toFixed(1)}" fill="${dark}"/>`);
-      bot.push(`<path d="M${(cx - r * 0.28).toFixed(1)} ${(cy + r * 0.32).toFixed(1)} Q${cx} ${(cy + r * 0.58).toFixed(1)} ${(cx + r * 0.28).toFixed(1)} ${(cy + r * 0.32).toFixed(1)}" fill="none" stroke="${dark}" stroke-width="${Math.max(1, r * 0.1).toFixed(1)}" stroke-linecap="round"/>`);
-      if (!front && rand() < 0.35) {
-        bot.push(`<g fill="none" stroke="${dark}" stroke-width="1.2"><circle cx="${(cx - eyeDx).toFixed(1)}" cy="${(cy - r * 0.08).toFixed(1)}" r="${(eyeR * 1.7).toFixed(1)}"/><circle cx="${(cx + eyeDx).toFixed(1)}" cy="${(cy - r * 0.08).toFixed(1)}" r="${(eyeR * 1.7).toFixed(1)}"/><path d="M${(cx - eyeDx * 0.5).toFixed(1)} ${(cy - r * 0.08).toFixed(1)} L${(cx + eyeDx * 0.5).toFixed(1)} ${(cy - r * 0.08).toFixed(1)}"/></g>`);
-      }
-      return `<g>${bot.join('')}</g>`;
-    };
-    parts.push(miniBot(16, 25, 10.5, leftHue, false));
-    parts.push(miniBot(48, 25, 10.5, rightHue, false));
-    parts.push(miniBot(32, 33, 14.5, centerHue, true));
-    if (hasLead) {
-      parts.push(`<path d="M25 47 L32 52 L39 47 L36 45 L28 45 Z" fill="${white}" opacity="0.95"/>`);
-      parts.push(`<path d="M32 50 L28.8 52 L27 59 L32 62 L37 59 L35.2 52 Z" fill="${hslColor((centerHue + 160) % 360, 86, 64)}" stroke="${dark}" stroke-width="1.1" stroke-linejoin="round"/>`);
+    const birds = [
+      { key: `${leftSeed}|team`, cx: 14, cy: 42, scale: 0.41, master: false },
+      { key: `${rightSeed}|team`, cx: 50, cy: 42, scale: 0.41, master: false },
+      { key: `${centerSeed}|team`, cx: 32, cy: 49, scale: 0.61, master: hasLead },
+    ];
+    for (const bird of birds) {
+      const figure = buildBirdFigure(bird.key, bird.master);
+      parts.push(`<g transform="translate(${bird.cx} ${bird.cy}) scale(${bird.scale}) translate(-32 -46)">${figure.parts.join('')}</g>`);
     }
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false">${parts.join('')}</svg>`;
   }
@@ -1600,7 +1681,7 @@
     }
     const changed = selectedId !== id;
     selectedId = id;
-    localStorage.setItem('herdr-chat-selected', id);
+    localStorage.setItem('stormo-selected', id);
     if (changed) {
       currentMessagesRevision = null;
       selectedMessages = [];
@@ -1636,7 +1717,7 @@
     layout.maximized = null;
     saveTeamLayout(teamId, layout);
     if (collapsedTeams.delete(teamId)) {
-      localStorage.setItem('herdr-chat-collapsed-teams', JSON.stringify([...collapsedTeams]));
+      localStorage.setItem('stormo-collapsed-teams', JSON.stringify([...collapsedTeams]));
     }
     const current = selectedChat();
     const target = current && current.team_id === teamId
@@ -1878,7 +1959,7 @@
 
   function saveTeamLayout(teamId, layout) {
     teamLayoutByTeam[teamId] = layout;
-    localStorage.setItem('herdr-chat-team-layout', JSON.stringify(teamLayoutByTeam));
+    localStorage.setItem('stormo-team-layout', JSON.stringify(teamLayoutByTeam));
   }
 
   function orderedTeamMembers(chat) {
@@ -2305,7 +2386,7 @@
       selectedId = null;
       currentMessagesRevision = null;
       selectedMessages = [];
-      localStorage.removeItem('herdr-chat-selected');
+      localStorage.removeItem('stormo-selected');
       fetchState();
     } catch (err) {
       toast(err.message, 'error');
@@ -2415,7 +2496,7 @@
         });
         if (nextArchived) {
           archivedExpanded = true;
-          localStorage.setItem('herdr-chat-archived-open', '1');
+          localStorage.setItem('stormo-archived-open', '1');
         }
         toast(nextArchived ? 'Workspace archived' : 'Workspace unarchived', 'success');
         await refreshAfterWorkspaceMutation();
@@ -2437,7 +2518,7 @@
           selectedId = null;
           currentMessagesRevision = null;
           selectedMessages = [];
-          localStorage.removeItem('herdr-chat-selected');
+          localStorage.removeItem('stormo-selected');
         }
         toast(`Workspace "${label}" deleted`, 'success');
         await refreshAfterWorkspaceMutation();
@@ -2797,7 +2878,7 @@
       closeModal(els.newChatModal);
       toast(`Created "${title}" — Pi is starting`, 'success');
       selectedId = result.chat_id;
-      localStorage.setItem('herdr-chat-selected', selectedId);
+      localStorage.setItem('stormo-selected', selectedId);
       currentMessagesRevision = null;
       selectedMessages = [];
       await fetchState();
@@ -3037,7 +3118,7 @@
       toast(`Team "${name}" created with ${agents.length} agents`, 'success');
       if (master) {
         selectedId = master.chat_id;
-        localStorage.setItem('herdr-chat-selected', selectedId);
+        localStorage.setItem('stormo-selected', selectedId);
       }
       currentMessagesRevision = null;
       selectedMessages = [];
@@ -3508,7 +3589,7 @@
       const archivedToggle = event.target.closest('[data-archived-toggle]');
       if (archivedToggle) {
         archivedExpanded = !archivedExpanded;
-        localStorage.setItem('herdr-chat-archived-open', archivedExpanded ? '1' : '0');
+        localStorage.setItem('stormo-archived-open', archivedExpanded ? '1' : '0');
         renderSidebar();
         return;
       }
@@ -3517,7 +3598,7 @@
         const ws = toggle.getAttribute('data-ws-toggle');
         if (collapsedWorkspaces.has(ws)) collapsedWorkspaces.delete(ws);
         else collapsedWorkspaces.add(ws);
-        localStorage.setItem('herdr-chat-collapsed', JSON.stringify([...collapsedWorkspaces]));
+        localStorage.setItem('stormo-collapsed', JSON.stringify([...collapsedWorkspaces]));
         renderSidebar();
         return;
       }
@@ -3528,7 +3609,7 @@
         const teamId = collapseBtn.getAttribute('data-team-collapse');
         if (collapsedTeams.has(teamId)) collapsedTeams.delete(teamId);
         else collapsedTeams.add(teamId);
-        localStorage.setItem('herdr-chat-collapsed-teams', JSON.stringify([...collapsedTeams]));
+        localStorage.setItem('stormo-collapsed-teams', JSON.stringify([...collapsedTeams]));
         renderSidebar();
         return;
       }

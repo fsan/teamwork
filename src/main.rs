@@ -1,6 +1,9 @@
+#![recursion_limit = "512"]
+
 mod api;
 mod config;
 mod herdr;
+mod openapi;
 mod pi_session;
 mod skill_tools;
 mod skill_upload;
@@ -33,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "herdr_chat=info,tower_http=info".into()),
+                .unwrap_or_else(|_| "stormo=info,tower_http=info".into()),
         )
         .init();
 
@@ -71,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = api::router(Arc::clone(&shared));
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
-    info!(address = %cfg.bind_addr, "Herdr Chat listening");
+    info!(address = %cfg.bind_addr, "Stormo listening");
     info!(herdr_socket = %cfg.herdr_socket.display(), "Herdr socket");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

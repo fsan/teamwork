@@ -10,7 +10,7 @@ FROM debian:bookworm-slim
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl \
   && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /app/target/release/herdr-chat /usr/local/bin/herdr-chat
+COPY --from=builder /app/target/release/stormo /usr/local/bin/stormo
 ENV BIND_ADDR=0.0.0.0:3000
 EXPOSE 3000
-ENTRYPOINT ["herdr-chat"]
+ENTRYPOINT ["stormo"]

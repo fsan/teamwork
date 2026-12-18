@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stormo API Docs</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #161d25; --panel2: #1c2631; --border: #2a3744;
+    --text: #e6edf3; --muted: #8b9bab; --accent: #57b6ff; --green: #4cc38a;
+    --yellow: #e6b450; --red: #f07178; --blue: #6cb6ff; --purple: #c792ea;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  a { color: var(--accent); }
+  header { position: sticky; top: 0; z-index: 10; background: rgba(15,20,25,.95); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); padding: 14px 22px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 19px; letter-spacing: .2px; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  header .links { margin-left: auto; display: flex; gap: 14px; font-size: 13px; }
+  .layout { max-width: 1180px; margin: 0 auto; padding: 22px; display: grid; grid-template-columns: 220px 1fr; gap: 22px; align-items: start; }
+  nav { position: sticky; top: 78px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+  nav input { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; margin-bottom: 8px; outline: none; }
+  nav input:focus { border-color: var(--accent); }
+  nav a { display: block; padding: 6px 8px; border-radius: 6px; color: var(--muted); text-decoration: none; font-size: 13px; }
+  nav a:hover { background: var(--panel2); color: var(--text); }
+  main { min-width: 0; }
+  .intro { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 18px; color: var(--muted); }
+  .intro strong { color: var(--text); }
+  h2.group { font-size: 16px; margin: 24px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+  .op { background: var(--panel); border: 1px solid var(--border); border-radius: 9px; margin-bottom: 9px; overflow: hidden; }
+  .op-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px; cursor: pointer; user-select: none; }
+  .op-head:hover { background: var(--panel2); }
+  .op-head .path { font-family: var(--mono); font-size: 13px; word-break: break-all; }
+  .op-head .summary { color: var(--muted); font-size: 13px; margin-left: auto; text-align: right; }
+  .method { font-family: var(--mono); font-size: 11px; font-weight: 700; padding: 3px 7px; border-radius: 5px; min-width: 58px; text-align: center; }
+  .m-get { background: rgba(76,195,138,.16); color: var(--green); }
+  .m-post { background: rgba(108,182,255,.16); color: var(--blue); }
+  .m-put { background: rgba(230,180,80,.16); color: var(--yellow); }
+  .m-patch { background: rgba(199,146,234,.16); color: var(--purple); }
+  .m-delete { background: rgba(240,113,120,.16); color: var(--red); }
+  .op-body { display: none; border-top: 1px solid var(--border); padding: 13px 14px; }
+  .op.open .op-body { display: block; }
+  .desc { color: var(--muted); margin: 0 0 12px; }
+  .row { margin-bottom: 11px; }
+  .row label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .row label .req { color: var(--red); }
+  .row label code { color: var(--text); }
+  input[type=text], input[type=number], textarea, select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font: 13px var(--mono); outline: none; }
+  textarea { min-height: 120px; resize: vertical; }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .actions { display: flex; gap: 9px; align-items: center; margin-top: 10px; }
+  button { background: var(--accent); color: #06121d; border: 0; border-radius: 6px; padding: 7px 13px; font-weight: 700; cursor: pointer; font-size: 13px; }
+  button:hover { filter: brightness(1.08); }
+  button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
+  button:disabled { opacity: .55; cursor: default; }
+  .hint { color: var(--muted); font-size: 12px; }
+  pre { background: #0a0f14; border: 1px solid var(--border); border-radius: 7px; padding: 11px; overflow: auto; font: 12px/1.45 var(--mono); max-height: 360px; white-space: pre-wrap; word-break: break-word; margin: 10px 0 0; }
+  .status { font-family: var(--mono); font-size: 12px; margin-top: 9px; }
+  .status.ok { color: var(--green); }
+  .status.err { color: var(--red); }
+  .param-help { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .empty { color: var(--muted); padding: 30px; text-align: center; }
+  @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } nav { position: static; } .op-head .summary { display: none; } .grid2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Stormo API</h1>
+  <span class="sub" id="version"></span>
+  <div class="links">
+    <a href="/api/openapi.json" target="_blank">openapi.json</a>
+    <a href="/">Open UI</a>
+  </div>
+</header>
+
+<div class="layout">
+  <nav>
+    <input id="filter" type="text" placeholder="Filter endpoints…">
+    <div id="nav-links"></div>
+  </nav>
+  <main>
+    <div class="intro" id="intro">Loading OpenAPI spec…</div>
+    <div id="content"></div>
+  </main>
+</div>
+
+<script>
+const METHODS = ['get', 'post', 'put', 'patch', 'delete'];
+let SPEC = null;
+
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function resolveRef(ref) {
+  if (!ref || !ref.startsWith('#/')) return null;
+  let cur = SPEC;
+  for (const part of ref.slice(2).split('/')) {
+    cur = cur && cur[part.replace(/~1/g, '/').replace(/~0/g, '~')];
+  }
+  return cur;
+}
+function schemaOf(obj) {
+  if (!obj) return null;
+  if (obj.$ref) return resolveRef(obj.$ref) || obj;
+  return obj;
+}
+function exampleFor(media) {
+  if (!media) return null;
+  if (media.example !== undefined) return media.example;
+  const examples = media.examples;
+  if (examples) {
+    const first = Object.values(examples)[0];
+    if (first && first.value !== undefined) return first.value;
+  }
+  const schema = schemaOf(media.schema);
+  if (!schema) return null;
+  if (schema.example !== undefined) return schema.example;
+  if (schema.type === 'object' && schema.properties) {
+    const out = {};
+    for (const [k, p] of Object.entries(schema.properties)) {
+      const ps = schemaOf(p);
+      if (ps && ps.example !== undefined) out[k] = ps.example;
+      else if (ps && ps.type === 'string') out[k] = '';
+      else if (ps && ps.type === 'boolean') out[k] = false;
+      else if (ps && ps.type === 'integer') out[k] = 0;
+      else if (ps && ps.type === 'array') out[k] = [];
+      else if (ps && ps.type === 'object') out[k] = {};
+    }
+    return out;
+  }
+  return null;
+}
+function opId(method, path) {
+  return method + ':' + path;
+}
+function collectOperations() {
+  const ops = [];
+  for (const [path, item] of Object.entries(SPEC.paths || {})) {
+    for (const method of METHODS) {
+      if (!item[method]) continue;
+      ops.push({ path, method, op: item[method], pathParams: item.parameters || [] });
+    }
+  }
+  const order = ['Health & state', 'Chats', 'Teams', 'Messages & media', 'Skills', 'Network', 'Workspaces', 'Settings & templates'];
+  ops.sort((a, b) => {
+    const ta = (a.op.tags && a.op.tags[0]) || '';
+    const tb = (b.op.tags && b.op.tags[0]) || '';
+    const ia = order.indexOf(ta), ib = order.indexOf(tb);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.path.localeCompare(b.path) || METHODS.indexOf(a.method) - METHODS.indexOf(b.method);
+  });
+  return ops;
+}
+
+function render() {
+  const ops = collectOperations();
+  const nav = document.getElementById('nav-links');
+  const content = document.getElementById('content');
+  nav.innerHTML = '';
+  content.innerHTML = '';
+  let lastGroup = null;
+  let groupEl = null;
+  const groups = {};
+  for (const entry of ops) {
+    const tag = (entry.op.tags && entry.op.tags[0]) || 'Other';
+    if (!groups[tag]) {
+      groups[tag] = document.createElement('section');
+      groups[tag].id = 'group-' + tag.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+      const h = document.createElement('h2');
+      h.className = 'group';
+      h.textContent = tag;
+      groups[tag].appendChild(h);
+      content.appendChild(groups[tag]);
+      const link = document.createElement('a');
+      link.href = '#' + groups[tag].id;
+      link.textContent = tag;
+      nav.appendChild(link);
+    }
+    groups[tag].appendChild(renderOp(entry));
+  }
+}
+
+function renderOp(entry) {
+  const { path, method, op, pathParams } = entry;
+  const card = document.createElement('div');
+  card.className = 'op';
+  card.dataset.search = (method + ' ' + path + ' ' + (op.summary || '') + ' ' + (op.description || '') + ' ' + ((op.tags || []).join(' '))).toLowerCase();
+  card.id = 'op-' + method + '-' + path.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+
+  const head = document.createElement('div');
+  head.className = 'op-head';
+  head.innerHTML = `<span class="method m-${method}">${method.toUpperCase()}</span><span class="path">${esc(path)}</span><span class="summary">${esc(op.summary || '')}</span>`;
+  head.onclick = () => card.classList.toggle('open');
+  card.appendChild(head);
+
+  const body = document.createElement('div');
+  body.className = 'op-body';
+  let html = '';
+  if (op.description) html += `<p class="desc">${esc(op.description)}</p>`;
+
+  const params = [...pathParams, ...(op.parameters || [])].map(p => p.$ref ? resolveRef(p.$ref) : p).filter(Boolean);
+  const formId = opId(method, path).replace(/[^a-z0-9]/gi, '_');
+  const inputs = [];
+  for (const p of params) {
+    const id = formId + '_' + p.in + '_' + p.name;
+    inputs.push({ ...p, inputId: id });
+    const label = `${esc(p.name)} <span class="req">${p.required ? '*' : ''}</span> <span class="hint">(${esc(p.in)})</span>`;
+    let input;
+    if (p.in === 'header') input = `<input type="text" id="${id}" placeholder="${esc((schemaOf(p.schema) || {}).default || '')}">`;
+    else if ((schemaOf(p.schema) || {}).enum) {
+      const s = schemaOf(p.schema);
+      input = `<select id="${id}"><option value="">— default —</option>${s.enum.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('')}</select>`;
+    } else {
+      input = `<input type="text" id="${id}" placeholder="${esc((schemaOf(p.schema) || {}).default ?? '')}">`;
+    }
+    html += `<div class="row"><label for="${id}">${label}</label>${input}${p.description ? `<div class="param-help">${esc(p.description)}</div>` : ''}</div>`;
+  }
+
+  const rb = op.requestBody;
+  let bodyType = null;
+  if (rb) {
+    const content = rb.content || {};
+    bodyType = Object.keys(content)[0];
+    const media = content[bodyType];
+    const ex = exampleFor(media);
+    if (bodyType === 'multipart/form-data') {
+      const props = (schemaOf(media.schema) || {}).properties || {};
+      html += `<div class="row"><label>Request body (multipart/form-data)</label>`;
+      for (const [name, prop] of Object.entries(props)) {
+        html += `<div class="param-help">${esc(name)}${prop.format === 'binary' ? ' (file)' : ''}</div>`;
+        if (prop.format === 'binary') html += `<input type="file" id="${formId}_file_${esc(name)}">`;
+        else html += `<input type="text" id="${formId}_field_${esc(name)}" placeholder="${esc(prop.description || prop.type || '')}">`;
+      }
+      html += `</div>`;
+    } else {
+      html += `<div class="row"><label>Request body <span class="hint">(${esc(bodyType)})</span></label><textarea id="${formId}_body">${esc(ex == null ? '{}' : JSON.stringify(ex, null, 2))}</textarea></div>`;
+    }
+  }
+
+  const isSse = Object.keys((op.responses && op.responses['200'] && op.responses['200'].content) || {}).includes('text/event-stream');
+  html += `<div class="actions"><button data-action="try" data-form="${formId}">${isSse ? 'Stream' : 'Try it'}</button><button class="secondary" data-action="clear" data-form="${formId}">Clear result</button>${isSse ? '<span class="hint">SSE stream — click Stream to open, Stop to abort</span>' : '<span class="hint">Runs against this server</span>'}</div>`;
+  html += `<div class="status" id="${formId}_status"></div><pre id="${formId}_out" style="display:none"></pre>`;
+  body.innerHTML = html;
+  card.appendChild(body);
+
+  const tryBtn = body.querySelector(`[data-action="try"]`);
+  const clearBtn = body.querySelector(`[data-action="clear"]`);
+  const out = body.querySelector('#' + formId + '_out');
+  const status = body.querySelector('#' + formId + '_status');
+  clearBtn.onclick = () => { if (tryBtn.dataset.abort) tryBtn.dataset.abort = '1'; out.style.display = 'none'; out.textContent = ''; status.textContent = ''; status.className = 'status'; tryBtn.textContent = isSse ? 'Stream' : 'Try it'; };
+  tryBtn.onclick = async (ev) => {
+    ev.stopPropagation();
+    if (isSse && tryBtn.dataset.abort === 'streaming') { tryBtn.dataset.abort = '1'; return; }
+    let url = path;
+    const headers = {};
+    const query = new URLSearchParams();
+    for (const p of inputs) {
+      const el = document.getElementById(p.inputId);
+      if (!el) continue;
+      let val = el.value;
+      if (val === '') continue;
+      if (p.in === 'path') url = url.replace('{' + p.name + '}', encodeURIComponent(val));
+      else if (p.in === 'query') query.set(p.name, val);
+      else if (p.in === 'header') headers[p.name] = val;
+    }
+    if ([...query.keys()].length) url += '?' + query.toString();
+    const opts = { method: method.toUpperCase(), headers };
+    if (rb && bodyType) {
+      if (bodyType === 'multipart/form-data') {
+        const fd = new FormData();
+        const props = (schemaOf((rb.content || {})[bodyType].schema) || {}).properties || {};
+        for (const [name, prop] of Object.entries(props)) {
+          if (prop.format === 'binary') {
+            const f = document.getElementById(`${formId}_file_${name}`);
+            if (f && f.files[0]) fd.append(name, f.files[0], f.files[0].name);
+          } else {
+            const f = document.getElementById(`${formId}_field_${name}`);
+            if (f && f.value !== '') fd.append(name, f.value);
+          }
+        }
+        opts.body = fd;
+      } else {
+        const txt = document.getElementById(formId + '_body');
+        if (txt && txt.value.trim()) {
+          try { JSON.parse(txt.value); } catch (e) { status.className = 'status err'; status.textContent = 'Invalid JSON: ' + e.message; return; }
+          opts.body = txt.value;
+          headers['Content-Type'] = bodyType;
+        }
+      }
+    }
+    out.style.display = 'block';
+    out.textContent = '';
+    status.className = 'status';
+    status.textContent = isSse ? 'Streaming…' : 'Running…';
+    if (isSse) {
+      const ctrl = new AbortController();
+      opts.signal = ctrl.signal;
+      tryBtn.dataset.abort = 'streaming';
+      tryBtn.textContent = 'Stop';
+      try {
+        const res = await fetch(url, opts);
+        status.textContent = 'HTTP ' + res.status + ' ' + res.statusText;
+        status.className = 'status ' + (res.ok ? 'ok' : 'err');
+        if (!res.body) { out.textContent = await res.text(); return; }
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          out.textContent += dec.decode(value, { stream: true });
+          out.scrollTop = out.scrollHeight;
+          if (tryBtn.dataset.abort === '1') { ctrl.abort(); break; }
+        }
+      } catch (e) {
+        if (e.name !== 'AbortError') { status.className = 'status err'; status.textContent = 'Error: ' + e.message; }
+        else status.textContent += ' (stopped)';
+      } finally {
+        tryBtn.dataset.abort = '';
+        tryBtn.textContent = isSse ? 'Stream' : 'Try it';
+      }
+      return;
+    }
+    try {
+      const res = await fetch(url, opts);
+      const text = await res.text();
+      status.textContent = 'HTTP ' + res.status + ' ' + res.statusText;
+      status.className = 'status ' + (res.ok ? 'ok' : 'err');
+      try { out.textContent = JSON.stringify(JSON.parse(text), null, 2); }
+      catch (_) { out.textContent = text; }
+    } catch (e) {
+      status.className = 'status err';
+      status.textContent = 'Error: ' + e.message;
+    }
+  };
+  return card;
+}
+
+async function init() {
+  try {
+    const res = await fetch('/api/openapi.json');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    SPEC = await res.json();
+    document.getElementById('version').textContent = 'v' + (SPEC.info && SPEC.info.version || '');
+    document.getElementById('intro').innerHTML = `<strong>${esc(SPEC.info.title)}</strong> — ${esc(SPEC.info.description || '')}<br>Base URL: <code>${esc(location.origin)}</code>`;
+    render();
+    const filter = document.getElementById('filter');
+    filter.oninput = () => {
+      const q = filter.value.trim().toLowerCase();
+      document.querySelectorAll('.op').forEach(el => {
+        el.style.display = !q || el.dataset.search.includes(q) ? '' : 'none';
+      });
+    };
+  } catch (e) {
+    document.getElementById('content').innerHTML = `<div class="empty">Failed to load API spec: ${esc(e.message)}</div>`;
+  }
+}
+init();
+</script>
+</body>
+</html>

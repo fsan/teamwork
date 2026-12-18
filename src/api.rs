@@ -9,7 +9,7 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,8 +23,8 @@ use crate::pi_session::{
     SessionSummary,
 };
 use crate::skill_tools::{remove_agent_skills, PreparedAgentSkills};
-use crate::skill_upload::{build_template_zip, store_uploaded_skills};
-use crate::skills::{scan_skills, SkillInfo};
+use crate::skill_upload::{build_template_zip, create_library_skill, store_uploaded_skills};
+use crate::skills::{scan_skills, search_skills, SkillInfo};
 use crate::state::{
     unix_ms, write_policy_file, AgentTemplate, AttachmentFile, AttachmentGroup,
     ChatMeta, ChatView, NetworkPolicy, Store, TeamMeta, WorkspaceView,
@@ -38,6 +38,12 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/styles.css", get(styles))
         .route("/app.js", get(app_js))
         .route("/favicon.svg", get(favicon))
+        .route("/docs", get(api_docs))
+        .route("/api/docs", get(api_docs))
+        .route("/swagger", get(api_docs))
+        .route("/api/openapi.json", get(openapi_json))
+        .route("/openapi.json", get(openapi_json))
+        .route("/swagger.json", get(openapi_json))
         .route("/api/health", get(health))
         .route("/api/state", get(get_state))
         .route("/api/events", get(events))
@@ -45,7 +51,7 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/templates", get(get_templates).post(create_template))
         .route("/api/templates/{id}", delete(delete_template))
-        .route("/api/skills", get(get_skills).delete(delete_skill))
+        .route("/api/skills", get(get_skills).post(create_skill).delete(delete_skill))
         .route("/api/skills/template", get(skill_template))
         .route("/api/skills/upload", post(upload_skill))
         .route("/api/workspaces", get(get_workspaces))
@@ -53,12 +59,13 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/workspaces/{id}/export", get(export_workspace))
         .route("/api/workspaces/{id}/archive", post(archive_workspace))
         .route("/api/workspaces/{id}", delete(delete_workspace))
-        .route("/api/chats", post(create_chat))
-        .route("/api/teams", post(create_team))
+        .route("/api/chats", get(list_chats).post(create_chat))
+        .route("/api/teams", get(list_teams).post(create_team))
         .route("/api/team/roster", get(team_roster))
         .route("/api/team/message", post(team_message))
-        .route("/api/chats/{id}", patch(rename_chat))
+        .route("/api/chats/{id}", get(get_chat_detail).patch(rename_chat))
         .route("/api/chats/{id}", delete(delete_chat))
+        .route("/api/chats/{id}/events", get(chat_events))
         .route("/api/chats/{id}/messages", get(get_messages))
         .route("/api/chats/{id}/messages", post(send_message))
         .route("/api/chats/{id}/pause", post(pause_chat))
@@ -156,6 +163,17 @@ async fn favicon() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "image/svg+xml")],
         include_str!("../web/favicon.svg"),
     )
+}
+
+async fn api_docs() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        include_str!("../web/docs.html"),
+    )
+}
+
+async fn openapi_json() -> Json<Value> {
+    Json(crate::openapi::spec())
 }
 
 async fn health(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
@@ -355,6 +373,71 @@ fn load_models_info(
 async fn get_workspaces(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
     let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     Json(json!({"workspaces": view.workspaces}))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ChatsQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn list_chats(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Query(query): Query<ChatsQuery>,
+) -> Json<Value> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let chats: Vec<ChatView> = view
+        .chats
+        .iter()
+        .filter(|c| {
+            query
+                .workspace_id
+                .as_deref()
+                .map(|w| c.workspace_id == w)
+                .unwrap_or(true)
+                && query
+                    .team_id
+                    .as_deref()
+                    .map(|t| c.team_id.as_deref() == Some(t))
+                    .unwrap_or(true)
+                && query
+                    .status
+                    .as_deref()
+                    .map(|s| c.status.eq_ignore_ascii_case(s))
+                    .unwrap_or(true)
+                && (q.is_empty() || {
+                    let haystack = format!(
+                        "{} {} {} {} {} {} {}",
+                        c.id,
+                        c.title,
+                        c.agent_name.clone().unwrap_or_default(),
+                        c.workspace_label,
+                        c.cwd.clone().unwrap_or_default(),
+                        c.model.clone().unwrap_or_default(),
+                        c.preview
+                    )
+                    .to_ascii_lowercase();
+                    q.split_whitespace().all(|token| haystack.contains(token))
+                })
+        })
+        .cloned()
+        .collect();
+    Json(json!({"chats": chats}))
+}
+
+async fn get_chat_detail(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let chat = get_chat(&shared, &id)?;
+    Ok(Json(json!({"chat": chat})))
 }
 
 fn find_workspace(view: &crate::state::AppView, id: &str) -> Result<WorkspaceView, ApiError> {
@@ -933,12 +1016,127 @@ async fn delete_workspace(
     })))
 }
 
-async fn get_skills(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
-    let skills = scan_skills(&shared.cfg.skills_dir);
-    Json(json!({
-        "skills": skills,
+#[derive(Debug, Deserialize, Default)]
+struct SkillsQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    include_session: Option<bool>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn get_skills(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Query(query): Query<SkillsQuery>,
+) -> Json<Value> {
+    let include_session = query.include_session.unwrap_or(false);
+    let query_text = query.q.unwrap_or_default();
+    let want_id = query.id.unwrap_or_default().trim().to_string();
+
+    let library = scan_skills(&shared.cfg.skills_dir);
+    let session = if include_session {
+        scan_skills(&shared.cfg.session_skills_dir)
+    } else {
+        Vec::new()
+    };
+
+    let mut items: Vec<Value> = Vec::new();
+    let library_filtered = if !query_text.trim().is_empty() {
+        search_skills(&library, &query_text)
+    } else {
+        library
+    };
+    for skill in library_filtered {
+        if !want_id.is_empty() && skill.id != want_id && skill.name != want_id {
+            continue;
+        }
+        let mut value = json!(skill);
+        if include_session {
+            value["source"] = json!("library");
+        }
+        items.push(value);
+    }
+    let session_filtered = if !query_text.trim().is_empty() {
+        search_skills(&session, &query_text)
+    } else {
+        session
+    };
+    for skill in session_filtered {
+        if !want_id.is_empty() && skill.id != want_id && skill.name != want_id {
+            continue;
+        }
+        items.push(json!({
+            "id": skill.id,
+            "name": skill.name,
+            "description": skill.description,
+            "path": skill.path,
+            "source": "session",
+            "session_only": true,
+        }));
+    }
+    let mut response = json!({
+        "skills": items,
         "skills_dir": shared.cfg.skills_dir.to_string_lossy(),
-    }))
+        "query": query_text,
+        "include_session": include_session,
+    });
+    if include_session {
+        response["session_skills_dir"] = json!(shared.cfg.session_skills_dir.to_string_lossy());
+    }
+    Json(response)
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSkillRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    overwrite: Option<bool>,
+}
+
+async fn create_skill(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Json(req): Json<CreateSkillRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let raw_name = req
+        .name
+        .or(req.id)
+        .unwrap_or_default();
+    let description = req.description.as_deref().unwrap_or("");
+    let content = req.content.as_deref().or(req.body.as_deref());
+    let overwrite = req.overwrite.unwrap_or(false);
+    match create_library_skill(
+        &shared.cfg.skills_dir,
+        &raw_name,
+        description,
+        content,
+        overwrite,
+    ) {
+        Ok(skill) => Ok(Json(json!({"ok": true, "skill": skill}))),
+        Err(message) => {
+            let lower = message.to_ascii_lowercase();
+            let status = if lower.contains("already exists") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let code = if status == StatusCode::CONFLICT {
+                "skill_exists"
+            } else {
+                "invalid_skill"
+            };
+            Err(ApiError::new(status, code, message))
+        }
+    }
 }
 
 fn settings_json(cfg: &Config, store: &Store) -> Value {
@@ -1424,13 +1622,13 @@ async fn create_chat(
     for key in ["NO_PROXY", "no_proxy"] {
         set_env(key, no_proxy);
     }
-    set_env("HERDR_SKILL_TOOLS_ALLOWED", if allow_skill_tools { "1" } else { "0" });
+    set_env("STORMO_SKILL_TOOLS_ALLOWED", if allow_skill_tools { "1" } else { "0" });
     let blocked_skill_dirs = if allow_skill_tools {
         Vec::new()
     } else {
         prepared_skills.blocked_dirs()
     };
-    set_env("HERDR_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
+    set_env("STORMO_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
 
     let provider = req
         .provider
@@ -1695,7 +1893,7 @@ fn build_team_context(
         "You are a team member. Focus on the tasks assigned to your role, report concrete results and blockers to the master (or relevant teammates), and ask the master when priorities are unclear."
     };
     format!(
-        "## Herdr Chat team\nYou are \"{title}\" (agent name: {me}) on the team \"{team_name}\".\nRole: {role}. The main/master agent is \"{master_name}\".\n\nTeam members:\n{roster}\n\nCoordination:\n- Use the `team_message` tool to message a teammate by agent name, use to=\"master\" for the main agent, or to=\"*\" to broadcast.\n- Use `team_roster` to list members, roles, and current statuses.\n- Messages from teammates arrive in your conversation as user messages beginning with \"[Team message from ...]\".\n- If the team tools are unavailable, POST JSON {{\"from\":\"{me}\",\"to\":\"<agent-name|master|*>\",\"text\":\"...\"}} to $HERDR_APP_URL/api/team/message with header \"X-Team-Token: $HERDR_TEAM_TOKEN\".\n- Keep messages concise and actionable. Do not impersonate other agents.\n\n{role_line}"
+        "## Stormo team\nYou are \"{title}\" (agent name: {me}) on the team \"{team_name}\".\nRole: {role}. The main/master agent is \"{master_name}\".\n\nTeam members:\n{roster}\n\nCoordination:\n- Use the `team_message` tool to message a teammate by agent name, use to=\"master\" for the main agent, or to=\"*\" to broadcast.\n- Use `team_roster` to list members, roles, and current statuses.\n- Messages from teammates arrive in your conversation as user messages beginning with \"[Team message from ...]\".\n- If the team tools are unavailable, POST JSON {{\"from\":\"{me}\",\"to\":\"<agent-name|master|*>\",\"text\":\"...\"}} to $STORMO_APP_URL/api/team/message with header \"X-Team-Token: $STORMO_TEAM_TOKEN\".\n- Keep messages concise and actionable. Do not impersonate other agents.\n\n{role_line}"
     )
 }
 
@@ -1730,17 +1928,17 @@ fn build_team_agent_env(
     if !agent.model.trim().is_empty() {
         set_env("PI_MODEL", agent.model.trim());
     }
-    set_env("HERDR_APP_URL", "http://app:3000");
-    set_env("HERDR_TEAM_ID", team_id);
-    set_env("HERDR_TEAM_TOKEN", team_token);
-    set_env("HERDR_AGENT_NAME", &agent.agent_name);
-    set_env("HERDR_MASTER_AGENT", master_name);
-    set_env("HERDR_TEAM_CONTEXT", context);
+    set_env("STORMO_APP_URL", "http://app:3000");
+    set_env("STORMO_TEAM_ID", team_id);
+    set_env("STORMO_TEAM_TOKEN", team_token);
+    set_env("STORMO_AGENT_NAME", &agent.agent_name);
+    set_env("STORMO_MASTER_AGENT", master_name);
+    set_env("STORMO_TEAM_CONTEXT", context);
     set_env(
-        "HERDR_SKILL_TOOLS_ALLOWED",
+        "STORMO_SKILL_TOOLS_ALLOWED",
         if agent.allow_skill_tools { "1" } else { "0" },
     );
-    set_env("HERDR_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
+    set_env("STORMO_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
     Value::Object(env_map)
 }
 
@@ -1750,6 +1948,86 @@ fn collect_team_tabs(result: &Value, what: &str) -> Result<(String, String), Api
     let tab_id = extract_string(result, &["tab", "tab_id"])
         .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", format!("{what} returned no tab id")))?;
     Ok((pane_id, tab_id))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TeamsQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn list_teams(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Query(query): Query<TeamsQuery>,
+) -> Json<Value> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let teams_snapshot: Vec<TeamMeta> = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.teams.values().cloned().collect()
+    };
+    let mut teams: Vec<Value> = Vec::new();
+    for team in teams_snapshot {
+        if let Some(ws) = query.workspace_id.as_deref() {
+            if team.workspace_id != ws {
+                continue;
+            }
+        }
+        let members = team_members(&shared, &team.id);
+        let master = members
+            .iter()
+            .find(|m| m.role == "master")
+            .map(|m| m.agent_name.clone());
+        let agents: Vec<Value> = members
+            .iter()
+            .map(|m| {
+                let chat = view.find_chat(&m.pane_id);
+                json!({
+                    "chat_id": m.pane_id,
+                    "pane_id": m.pane_id,
+                    "agent_name": m.agent_name,
+                    "title": m.title,
+                    "role": m.role,
+                    "is_master": m.role == "master",
+                    "status": chat.map(|c| c.status.clone()).unwrap_or_else(|| "unknown".into()),
+                    "status_label": chat.map(|c| c.status_label.clone()).unwrap_or_else(|| "Unknown".into()),
+                })
+            })
+            .collect();
+        if !q.is_empty() {
+            let haystack = format!(
+                "{} {} {}",
+                team.id,
+                team.name,
+                members
+                    .iter()
+                    .map(|m| format!("{} {}", m.agent_name, m.title))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+            .to_ascii_lowercase();
+            if !q.split_whitespace().all(|token| haystack.contains(token)) {
+                continue;
+            }
+        }
+        teams.push(json!({
+            "id": team.id,
+            "name": team.name,
+            "workspace_id": team.workspace_id,
+            "created_at": team.created_at,
+            "master_agent": master,
+            "agents": agents,
+        }));
+    }
+    teams.sort_by(|a, b| {
+        b.get("created_at")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .cmp(&a.get("created_at").and_then(Value::as_u64).unwrap_or(0))
+    });
+    Json(json!({"teams": teams}))
 }
 
 async fn create_team(
@@ -2361,11 +2639,7 @@ async fn delete_chat(
     Ok(Json(json!({"ok": true, "result": result})))
 }
 
-async fn get_messages(
-    State(shared): State<std::sync::Arc<Shared>>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let chat = get_chat(&shared, &id)?;
+fn messages_payload(shared: &Shared, chat: &ChatView, id: &str) -> Value {
     let (summary, mut messages) = if let Some(path) = chat.session_path.as_deref() {
         shared.cache.messages(&PathBuf::from(path))
     } else {
@@ -2375,21 +2649,124 @@ async fn get_messages(
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         store
             .chats
-            .get(&id)
+            .get(id)
             .map(|m| m.attachment_groups.clone())
             .unwrap_or_default()
     };
-    enrich_messages_with_attachments(&mut messages, &id, &groups);
-    Ok(Json(json!({
+    enrich_messages_with_attachments(&mut messages, id, &groups);
+    json!({
         "chat_id": id,
+        "chat": chat,
         "messages": messages,
+        "message_revision": chat.message_revision,
+        "message_count": messages.len(),
         "summary": summary,
         "session_path": chat.session_path,
         "has_session": chat.has_session,
         "status": chat.status,
         "status_label": chat.status_label,
         "title": chat.title,
-    })))
+    })
+}
+
+async fn get_messages(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let chat = get_chat(&shared, &id)?;
+    Ok(Json(messages_payload(&shared, &chat, &id)))
+}
+
+/// Per-chat SSE stream for monitoring a conversation.
+///
+/// Events:
+/// - `snapshot`: initial message payload (same shape as `GET /api/chats/{id}/messages`).
+/// - `chat`: chat metadata/status changed, payload `{chat_id, chat}`.
+/// - `messages`: conversation changed, payload same as `GET /api/chats/{id}/messages`.
+///   The SSE event id is the chat's `message_revision`.
+/// - `deleted`: the chat disappeared (workspace/chat closed).
+async fn chat_events(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let initial_chat = get_chat(&shared, &id)?;
+    let initial_payload = messages_payload(&shared, &initial_chat, &id);
+    let mut rx = shared.tx.subscribe();
+    let (tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+
+    if let Ok(event) = Event::default()
+        .event("snapshot")
+        .id(initial_chat.message_revision.clone())
+        .json_data(&initial_payload)
+    {
+        let _ = tx.try_send(Ok(event));
+    }
+
+    tokio::spawn(async move {
+        let mut last_chat = initial_chat;
+        loop {
+            let view = match rx.recv().await {
+                Ok(view) => view,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Resync from the latest snapshot so a fast conversation does not
+                    // miss its final revision after lagging.
+                    shared.view.read().unwrap_or_else(|e| e.into_inner()).clone()
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if !view.connected {
+                if let Ok(event) = Event::default().event("state").json_data(json!({
+                    "chat_id": id,
+                    "connected": false,
+                    "error": view.error,
+                })) {
+                    if tx.send(Ok(event)).await.is_err() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let Some(chat) = view.find_chat(&id).cloned() else {
+                if let Ok(event) = Event::default()
+                    .event("deleted")
+                    .json_data(json!({"chat_id": id, "deleted": true}))
+                {
+                    let _ = tx.send(Ok(event)).await;
+                }
+                break;
+            };
+            if chat == last_chat {
+                continue;
+            }
+            let messages_changed = chat.message_revision != last_chat.message_revision
+                || chat.session_path != last_chat.session_path
+                || chat.has_session != last_chat.has_session;
+            if let Ok(event) = Event::default()
+                .event("chat")
+                .json_data(json!({"chat_id": id, "chat": chat}))
+            {
+                if tx.send(Ok(event)).await.is_err() {
+                    break;
+                }
+            }
+            if messages_changed {
+                let payload = messages_payload(&shared, &chat, &id);
+                if let Ok(event) = Event::default()
+                    .event("messages")
+                    .id(chat.message_revision.clone())
+                    .json_data(&payload)
+                {
+                    if tx.send(Ok(event)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            last_chat = chat;
+        }
+    });
+
+    Ok(Sse::new(ReceiverStream::new(sse_rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2455,7 +2832,7 @@ fn workspace_root(cfg: &Config) -> PathBuf {
 
 fn chat_upload_dir(cfg: &Config, chat_id: &str) -> PathBuf {
     workspace_root(cfg)
-        .join(".herdr-chat-uploads")
+        .join(".stormo-uploads")
         .join(safe_filename_part(chat_id))
 }
 
@@ -2485,15 +2862,21 @@ fn enrich_messages_with_attachments(
     chat_id: &str,
     groups: &[AttachmentGroup],
 ) {
-    const PREFIX: &str = "<!-- herdr-chat-attachments:";
+    const PREFIXES: [&str; 2] = [
+        "<!-- stormo-attachments:",
+        "<!-- herdr-chat-attachments:",
+    ];
     for msg in messages.iter_mut() {
         if msg.role != "user" {
             continue;
         }
-        let Some(start) = msg.text.find(PREFIX) else {
+        let Some((start, prefix_len)) = PREFIXES
+            .iter()
+            .find_map(|prefix| msg.text.find(prefix).map(|start| (start, prefix.len())))
+        else {
             continue;
         };
-        let after_prefix = start + PREFIX.len();
+        let after_prefix = start + prefix_len;
         let Some(rel_end) = msg.text[after_prefix..].find("-->") else {
             continue;
         };
@@ -2613,7 +2996,7 @@ async fn send_message(
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("image-{}.{}", idx + 1, ext));
         let rel_path = format!(
-            "{}/.herdr-chat-uploads/{}/{}",
+            "{}/.stormo-uploads/{}/{}",
             cfg.default_cwd.trim_end_matches('/'),
             safe_chat,
             stored_name
@@ -2634,7 +3017,7 @@ async fn send_message(
         for file in &group_files {
             prompt.push_str(&format!("- {} ({})\n", file.path, file.mime));
         }
-        prompt.push_str(&format!("<!-- herdr-chat-attachments:{} -->", group_id));
+        prompt.push_str(&format!("<!-- stormo-attachments:{} -->", group_id));
     }
 
     let result = match shared.herdr.prompt_agent(&chat.pane_id, &prompt).await {

@@ -6,6 +6,14 @@ Base URL: `http://localhost:3000`. All request/response bodies are JSON unless n
 { "error": { "code": "agent_blocked", "message": "..." } }
 ```
 
+## Interactive API docs
+
+- `GET /docs` (aliases: `/api/docs`, `/swagger`) → self-contained interactive API explorer that loads the
+  OpenAPI spec, supports endpoint filtering, and can execute requests (including SSE streams) from the
+  browser. It needs no external CDN.
+- `GET /api/openapi.json` (aliases: `/openapi.json`, `/swagger.json`) → OpenAPI 3.0.3 specification
+  for all REST/SSE endpoints.
+
 Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, `*_not_found` → 404,
 `herdr_unavailable`/timeout → 503, name conflicts/invalid arguments → 409, others → 500.
 
@@ -39,11 +47,22 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   ```
 - `GET /api/events` → SSE (`text/event-stream`); events named `state` with the full `AppView` JSON.
   An initial event is sent immediately; subsequent events are sent when the polled view changes.
+  Use this lightweight stream for workspace/agent status monitoring; for conversation content use the
+  per-chat stream below (or fetch `/api/chats/{id}/messages` when `message_revision` changes).
 - `GET /api/models` → `{default_provider, default_model, providers:[{provider, api, base_url,
   models:[{id, name}]}], network_backend}`.
-- `GET /api/skills` → `{skills:[{id, name, description, path}], skills_dir}`. Library skills are
-  discovered recursively from `SKILLS_DIR` (`/data/skills`, bind-mounted from `./skills`); `path` is the skill
-  directory inside the shared mount. Session-only uploaded skills are not listed here.
+- `GET /api/skills` → `{skills:[{id, name, description, path}], skills_dir, query, include_session}`.
+  Library skills are discovered recursively from `SKILLS_DIR` (`/data/skills`, bind-mounted from
+  `./skills`); `path` is the skill directory inside the shared mount. Optional query parameters:
+  `q=<text>` filters/ranks skills (case-insensitive substring and fuzzy subsequence over id, name,
+  description), `id=<id|name>` returns a single matching skill, and `include_session=true` also
+  returns session-only uploads (with `source: "session"`, `session_only: true`) alongside library
+  skills (`source: "library"`). Session-only uploaded skills are not listed by default.
+- `POST /api/skills` body `{"name": "my-skill", "description": "When to use it",
+  "content": "# Optional markdown body", "overwrite": false}` → creates a library skill directory
+  `SKILLS_DIR/<sanitized-name>/SKILL.md` (`description` required; `content`/`body` optional) and
+  returns `{ok, skill:{id, name, description, path}}`. Existing skills return `409` unless
+  `overwrite: true` (only `SKILL.md` is replaced; other files in the folder are kept).
 - `DELETE /api/skills?id=<id>` → removes a library skill directory from `SKILLS_DIR` and returns
   `{ok, id}`. Only skills currently returned by `GET /api/skills` can be deleted; the path is
   canonicalized and must stay inside `SKILLS_DIR` (otherwise `400`); unknown ids return `404`.
@@ -142,7 +161,15 @@ Closes the Herdr workspace via `workspace.close` (retrying with `close_group: tr
 `workspace_group_close_required`), then removes all chat metadata for its panes, orphaned team
 metadata, policy tokens and archive state. Running panes in that workspace are terminated by Herdr.
 
-## Chats
+## Chats and teams
+
+- `GET /api/chats?workspace_id=&team_id=&status=&q=` → `{chats: ChatView[]}`. Filters by workspace,
+  team, status (`starting|working|blocked|idle|done`), and case-insensitive search across title,
+  agent name, workspace, cwd, model, preview, and id. Without query parameters returns all chats.
+- `GET /api/chats/{id}` → `{chat: ChatView}` for a single running chat/agent.
+- `GET /api/teams?workspace_id=&q=` → `{teams:[{id, name, workspace_id, created_at, master_agent,
+  agents:[{chat_id, pane_id, agent_name, title, role, is_master, status, status_label}]}]}`,
+  newest first. Team tokens are never returned.
 
 ### `POST /api/chats`
 
@@ -177,7 +204,7 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
   selected skills may execute. The app prepares per-agent runtime copies under
   `/data/agent-skills/<agent-name>/<skill>/` and passes those paths to Pi via `--skill`. When
   `false`, execute/setuid bits are stripped from all regular files and `bash` commands referencing
-  skill directories are blocked by the `herdr-chat-skill-tools` Pi extension. When `true`,
+  skill directories are blocked by the `stormo-skill-tools` Pi extension. When `true`,
   executable bits are kept (and applied to ELF/`#!` files when the archive lacked modes). See
   [Skill tool execution policy](#skill-tool-execution-policy).
 - `network` may be omitted; then `network_policy`/`network_allow` or server defaults are used.
@@ -231,8 +258,8 @@ Create a multi-agent session in one workspace. Body:
 
 ### Team coordination endpoints (agent-authenticated)
 
-These endpoints use the shared team token injected as `HERDR_TEAM_TOKEN`; clients send it in
-`X-Team-Token`. They are normally called by the `herdr-chat-team.ts` Pi extension.
+These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clients send it in
+`X-Team-Token`. They are normally called by the `stormo-team.ts` Pi extension.
 
 - `GET /api/team/roster` → `{ok, team_id, team_name, master_agent, agents:[{agent_name, title,
   role, is_master, pane_id, status, status_label}]}`.
@@ -250,7 +277,7 @@ These endpoints use the shared team token injected as `HERDR_TEAM_TOKEN`; client
   `app`, so agents cannot reach original files with execute bits.
 - `allow_skill_tools=false`: regular files in the runtime copy are `0644` (no execute, setuid,
   setgid, or sticky bits); directories remain `0755` for traversal/reading `SKILL.md`. The
-  `herdr-chat-skill-tools.ts` extension adds a system-policy note and blocks `bash` tool calls whose
+  `stormo-skill-tools.ts` extension adds a system-policy note and blocks `bash` tool calls whose
   command references `/data/agent-skills`, `/data/skills`, or `/data/session-skills`.
 - `allow_skill_tools=true`: executable files are `0755`; non-executable data stays `0644`; ELF
   binaries and `#!` scripts are made executable even if the uploaded archive lost Unix mode bits.
@@ -269,8 +296,9 @@ These endpoints use the shared team token injected as `HERDR_TEAM_TOKEN`; client
 - `PATCH /api/chats/{id}` body `{title}` → renames Herdr tab and metadata.
 - `DELETE /api/chats/{id}` → closes Herdr tab (and its pane) and removes metadata/token.
 - `GET /api/chats/{id}/messages` →
-  `{chat_id, messages, summary, session_path, has_session, status, status_label, title}`.
-  Message shape:
+  `{chat_id, chat, messages, message_revision, message_count, summary, session_path, has_session,
+  status, status_label, title}`. `chat` is the current `ChatView`; `message_revision` changes when
+  the Pi session file changes. Message shape:
   ```json
   {
     "id": "f2d3fd23", "role": "assistant",
@@ -292,7 +320,7 @@ These endpoints use the shared team token injected as `HERDR_TEAM_TOKEN`; client
   return 409 `agent_blocked` if Pi is waiting for input. `text` may be empty when `attachments` is
   non-empty. Each attachment is `{filename, mime_type, data_base64}`; up to 8 images per message,
   max 10 MB decoded each, MIME restricted to PNG/JPEG/GIF/WebP/BMP/AVIF (sniffed and validated). Files
-  are stored under `/workspace/.herdr-chat-uploads/<chat>/` and the prompt includes their absolute
+  are stored under `/workspace/.stormo-uploads/<chat>/` and the prompt includes their absolute
   paths for Pi's `read` tool plus an internal HTML marker. Response adds `attachments: <count>`.
   Invalid base64/MIME returns `400`; oversized returns `413`.
 - `GET /api/chats/{id}/attachments/{group}/{index}` → streams the stored image with its
@@ -301,6 +329,21 @@ These endpoints use the shared team token injected as `HERDR_TEAM_TOKEN`; client
   workspace root for markdown image rendering. The path is canonicalized and must remain under the
   workspace (`400` otherwise); missing/non-image files return `404`/`400`; size cap 25 MB (`413`).
 - `POST /api/chats/{id}/pause` → `agent.send_keys ["esc"]`.
+- `GET /api/chats/{id}/events` → per-chat SSE (`text/event-stream`) for real-time conversation
+  monitoring. Events:
+  - `snapshot` (initial): same JSON payload as `GET /api/chats/{id}/messages`; SSE `id:` is
+    `message_revision`.
+  - `chat`: chat metadata/status changed (including renames, pause/blocked transitions, network or
+    skill changes); payload `{chat_id, chat}`.
+  - `messages`: the conversation changed (new/updated messages); payload matches
+    `GET /api/chats/{id}/messages`, SSE `id:` is the new `message_revision`.
+  - `state`: Herdr disconnected (`{chat_id, connected:false, error}`); stream stays open and will
+    emit `chat`/`messages` after reconnect.
+  - `deleted`: the chat/workspace was closed/removed; the stream ends.
+  Keep-alive comments are sent every 15 s. SSE is used instead of WebSockets because monitoring is
+  server→client one-way, works over plain HTTP/proxies, and automatically reconnects; clients can
+  send messages with ordinary `POST` requests. On reconnect, use the initial `snapshot` (or compare
+  `message_revision`/message ids) to resynchronize.
 - `POST /api/chats/{id}/cancel` → `agent.send_keys ["esc"]`, 250 ms wait, `agent.send_keys
   ["ctrl+c"]`.
 - `POST /api/chats/{id}/keys` body `{keys: ["enter"]}` → `agent.send_keys`; max 16 keys, each ≤64

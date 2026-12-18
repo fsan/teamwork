@@ -24,8 +24,8 @@ RUN set -eux; \
     herdr --version
 
 COPY docker/entrypoint-herdr.sh /usr/local/bin/entrypoint-herdr.sh
-COPY docker/herdr-chat-team.ts /usr/local/share/herdr-chat-team.ts
-COPY docker/herdr-chat-skill-tools.ts /usr/local/share/herdr-chat-skill-tools.ts
+COPY docker/stormo-team.ts /usr/local/share/stormo-team.ts
+COPY docker/stormo-skill-tools.ts /usr/local/share/stormo-skill-tools.ts
 RUN chmod +x /usr/local/bin/entrypoint-herdr.sh
 
 WORKDIR /workspace

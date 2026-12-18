@@ -1,0 +1,1056 @@
+use serde_json::{json, Value};
+
+/// OpenAPI 3.0 description of the Stormo REST + SSE API.
+pub fn spec() -> Value {
+    json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "Stormo API",
+            "version": "0.1.0",
+            "description": "REST and SSE API for managing Pi agents and teams running inside Herdr, including conversations, skills, network policies, templates, settings, and workspace exports. Interactive documentation is also available at /docs.",
+        },
+        "servers": [
+            { "url": "/", "description": "Current Stormo server" }
+        ],
+        "tags": [
+            { "name": "Health & state", "description": "Server state, SSE events, and configured models." },
+            { "name": "Chats", "description": "Create, inspect, prompt, and control agents." },
+            { "name": "Teams", "description": "Create and coordinate multi-agent teams." },
+            { "name": "Messages & media", "description": "Conversation transcripts, attachments, and images." },
+            { "name": "Skills", "description": "Create, search, select, upload, and delete Pi skills." },
+            { "name": "Network", "description": "Per-chat egress policy and proxy access logs." },
+            { "name": "Workspaces", "description": "Workspace usage, exports, archive, and deletion." },
+            { "name": "Settings & templates", "description": "Defaults for new agents and saved chat/team templates." }
+        ],
+        "paths": {
+            "/api/health": {
+                "get": {
+                    "tags": ["Health & state"],
+                    "summary": "Liveness and Herdr connection status",
+                    "responses": {
+                        "200": {
+                            "description": "Health payload",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        }
+                    }
+                }
+            },
+            "/api/state": {
+                "get": {
+                    "tags": ["Health & state"],
+                    "summary": "Full AppView snapshot",
+                    "description": "Returns connected state, Herdr version, network backend, workspaces, and chats.",
+                    "responses": {
+                        "200": {
+                            "description": "Current app view",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        }
+                    }
+                }
+            },
+            "/api/events": {
+                "get": {
+                    "tags": ["Health & state"],
+                    "summary": "Global SSE stream of state snapshots",
+                    "description": "text/event-stream. Emits a `state` event immediately and whenever the polled AppView changes. Use /api/chats/{id}/events for conversation messages.",
+                    "responses": {
+                        "200": {
+                            "description": "SSE stream of `state` events",
+                            "content": { "text/event-stream": { "schema": { "type": "string" } } }
+                        }
+                    }
+                }
+            },
+            "/api/models": {
+                "get": {
+                    "tags": ["Health & state"],
+                    "summary": "Configured provider and model suggestions",
+                    "responses": {
+                        "200": {
+                            "description": "Default provider/model and provider catalogue",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        }
+                    }
+                }
+            },
+            "/api/settings": {
+                "get": {
+                    "tags": ["Settings & templates"],
+                    "summary": "Effective defaults and stored overrides",
+                    "responses": {
+                        "200": {
+                            "description": "Settings",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Settings" } } }
+                        }
+                    }
+                },
+                "put": {
+                    "tags": ["Settings & templates"],
+                    "summary": "Update app defaults",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/SettingsUpdateRequest" },
+                                "example": {
+                                    "defaults": {
+                                        "provider": "ollama",
+                                        "model": "deepseek-v4.1-flash:1214-cloud",
+                                        "cwd": "/workspace",
+                                        "network_policy": "allowlist",
+                                        "network_allow": ["github.com"]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Updated settings",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Settings" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" }
+                    }
+                }
+            },
+            "/api/templates": {
+                "get": {
+                    "tags": ["Settings & templates"],
+                    "summary": "List chat/team templates",
+                    "parameters": [
+                        {
+                            "name": "kind",
+                            "in": "query",
+                            "schema": { "type": "string", "enum": ["chat", "team"] },
+                            "description": "Optional filter by template kind"
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Templates sorted by most recently updated",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" }
+                    }
+                },
+                "post": {
+                    "tags": ["Settings & templates"],
+                    "summary": "Create or update a template",
+                    "description": "Upserts by kind and case-insensitive name.",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/CreateTemplateRequest" },
+                                "example": {
+                                    "name": "Demo agent",
+                                    "kind": "chat",
+                                    "data": {
+                                        "title": "Demo",
+                                        "cwd": "/workspace",
+                                        "skills": [],
+                                        "network": { "mode": "none", "allow": [] }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Saved template",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" }
+                    }
+                }
+            },
+            "/api/templates/{id}": {
+                "delete": {
+                    "tags": ["Settings & templates"],
+                    "summary": "Delete a template",
+                    "parameters": [{ "$ref": "#/components/parameters/Id" }],
+                    "responses": {
+                        "200": { "description": "Deleted", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/skills": {
+                "get": {
+                    "tags": ["Skills"],
+                    "summary": "List, search, and filter skills",
+                    "description": "Scans the library recursively. Session-only uploads are included only with include_session=true.",
+                    "parameters": [
+                        {
+                            "name": "q",
+                            "in": "query",
+                            "schema": { "type": "string" },
+                            "description": "Case-insensitive substring/fuzzy search over id, name, and description"
+                        },
+                        {
+                            "name": "id",
+                            "in": "query",
+                            "schema": { "type": "string" },
+                            "description": "Filter to one skill id or name"
+                        },
+                        {
+                            "name": "include_session",
+                            "in": "query",
+                            "schema": { "type": "boolean", "default": false },
+                            "description": "Include session-only uploads (marked source=session, session_only=true)"
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Skill list",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "skills": { "type": "array", "items": { "$ref": "#/components/schemas/Skill" } },
+                                            "skills_dir": { "type": "string" },
+                                            "query": { "type": "string" },
+                                            "include_session": { "type": "boolean" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "post": {
+                    "tags": ["Skills"],
+                    "summary": "Create or update a library skill from JSON",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/CreateSkillRequest" },
+                                "example": {
+                                    "name": "release-notes",
+                                    "description": "Draft release notes from git history",
+                                    "content": "# Release notes\n\nSummarize merged changes."
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Skill created or updated",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "409": { "$ref": "#/components/responses/Conflict" }
+                    }
+                },
+                "delete": {
+                    "tags": ["Skills"],
+                    "summary": "Delete a library skill",
+                    "parameters": [
+                        {
+                            "name": "id",
+                            "in": "query",
+                            "required": true,
+                            "schema": { "type": "string" },
+                            "description": "Library skill id or name"
+                        }
+                    ],
+                    "responses": {
+                        "200": { "description": "Deleted", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/skills/template": {
+                "get": {
+                    "tags": ["Skills"],
+                    "summary": "Download starter skill zip",
+                    "description": "Returns skill-template.zip containing my-skill/SKILL.md and my-skill/scripts/example.sh.",
+                    "responses": {
+                        "200": {
+                            "description": "Zip archive",
+                            "content": { "application/zip": { "schema": { "type": "string", "format": "binary" } } }
+                        }
+                    }
+                }
+            },
+            "/api/skills/upload": {
+                "post": {
+                    "tags": ["Skills"],
+                    "summary": "Upload skill archive(s)",
+                    "description": "Accepts a .zip, .tar, or .tar.gz archive containing one or more SKILL.md folders (or a root SKILL.md).",
+                    "parameters": [
+                        {
+                            "name": "save",
+                            "in": "query",
+                            "schema": { "type": "boolean", "default": false },
+                            "description": "true persists into the library; false makes session-only skills"
+                        }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["file"],
+                                    "properties": {
+                                        "file": { "type": "string", "format": "binary" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Uploaded skill descriptors",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" }
+                    }
+                }
+            },
+            "/api/chats": {
+                "get": {
+                    "tags": ["Chats"],
+                    "summary": "List running chats/agents",
+                    "parameters": [
+                        { "name": "workspace_id", "in": "query", "schema": { "type": "string" } },
+                        { "name": "team_id", "in": "query", "schema": { "type": "string" } },
+                        { "name": "status", "in": "query", "schema": { "type": "string" }, "description": "starting, working, blocked, idle, or done" },
+                        { "name": "q", "in": "query", "schema": { "type": "string" }, "description": "Search title, agent, workspace, cwd, model, preview, and id" }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Chat views",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "chats": { "type": "array", "items": { "$ref": "#/components/schemas/ChatView" } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "post": {
+                    "tags": ["Chats"],
+                    "summary": "Create an agent chat",
+                    "description": "Starts a new Herdr workspace/tab or adds a tab to an existing workspace and launches Pi with the selected skills and network policy.",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/CreateChatRequest" },
+                                "example": {
+                                    "title": "Build helper",
+                                    "cwd": "/workspace",
+                                    "provider": "ollama",
+                                    "model": "deepseek-v4.1-flash:1214-cloud",
+                                    "system_prompt": "You are terse.",
+                                    "skills": ["code-review", "plan-first"],
+                                    "allow_skill_tools": false,
+                                    "network": { "mode": "allowlist", "allow": ["github.com"] }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Created chat",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+                    }
+                }
+            },
+            "/api/chats/{id}": {
+                "get": {
+                    "tags": ["Chats"],
+                    "summary": "Get one chat/agent view",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "responses": {
+                        "200": {
+                            "description": "Chat view",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                },
+                "patch": {
+                    "tags": ["Chats"],
+                    "summary": "Rename a chat",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["title"],
+                                    "properties": { "title": { "type": "string" } }
+                                },
+                                "example": { "title": "Renamed agent" }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Renamed", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                },
+                "delete": {
+                    "tags": ["Chats"],
+                    "summary": "Close a chat/pane and remove metadata",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "responses": {
+                        "200": { "description": "Deleted", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/chats/{id}/events": {
+                "get": {
+                    "tags": ["Chats", "Messages & media"],
+                    "summary": "Per-chat SSE conversation stream",
+                    "description": "text/event-stream. Emits `snapshot` on connect, `chat` on metadata/status changes, `messages` when the Pi session changes (SSE id = message_revision), `state` on disconnect, and `deleted` when the chat disappears.",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "responses": {
+                        "200": {
+                            "description": "SSE conversation stream",
+                            "content": { "text/event-stream": { "schema": { "type": "string" } } }
+                        },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/chats/{id}/messages": {
+                "get": {
+                    "tags": ["Messages & media"],
+                    "summary": "Fetch parsed conversation",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "responses": {
+                        "200": {
+                            "description": "Conversation snapshot",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatMessages" } } }
+                        },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                },
+                "post": {
+                    "tags": ["Messages & media"],
+                    "summary": "Send a prompt (with optional image attachments)",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/SendMessageRequest" },
+                                "example": { "text": "Say hello" }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Prompt submitted", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" },
+                        "409": { "$ref": "#/components/responses/Conflict" },
+                        "413": { "description": "Attachment too large", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+                    }
+                }
+            },
+            "/api/chats/{id}/pause": {
+                "post": {
+                    "tags": ["Chats"],
+                    "summary": "Pause the current run (Esc)",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "responses": {
+                        "200": { "description": "Paused", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" },
+                        "409": { "$ref": "#/components/responses/Conflict" }
+                    }
+                }
+            },
+            "/api/chats/{id}/cancel": {
+                "post": {
+                    "tags": ["Chats"],
+                    "summary": "Cancel and clear the prompt queue (Esc, Ctrl+C)",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "responses": {
+                        "200": { "description": "Cancelled", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/chats/{id}/keys": {
+                "post": {
+                    "tags": ["Chats"],
+                    "summary": "Send raw keys to a blocked agent",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["keys"],
+                                    "properties": {
+                                        "keys": {
+                                            "type": "array",
+                                            "maxItems": 16,
+                                            "items": { "type": "string" }
+                                        }
+                                    }
+                                },
+                                "example": { "keys": ["enter"] }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Keys sent", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" }
+                    }
+                }
+            },
+            "/api/chats/{id}/terminal": {
+                "get": {
+                    "tags": ["Chats"],
+                    "summary": "Read pane terminal output",
+                    "parameters": [
+                        { "$ref": "#/components/parameters/ChatId" },
+                        { "name": "lines", "in": "query", "schema": { "type": "integer", "default": 120 } },
+                        {
+                            "name": "source",
+                            "in": "query",
+                            "schema": { "type": "string", "enum": ["visible", "recent", "recent_unwrapped", "detection"], "default": "recent_unwrapped" }
+                        }
+                    ],
+                    "responses": {
+                        "200": { "description": "Terminal text", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/chats/{id}/attachments/{group}/{index}": {
+                "get": {
+                    "tags": ["Messages & media"],
+                    "summary": "Fetch an uploaded image attachment",
+                    "parameters": [
+                        { "$ref": "#/components/parameters/ChatId" },
+                        { "name": "group", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "index", "in": "path", "required": true, "schema": { "type": "integer" } }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Image bytes",
+                            "content": { "image/*": { "schema": { "type": "string", "format": "binary" } } }
+                        },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/chats/{id}/workspace-image": {
+                "get": {
+                    "tags": ["Messages & media"],
+                    "summary": "Fetch an image from inside /workspace",
+                    "parameters": [
+                        { "$ref": "#/components/parameters/ChatId" },
+                        { "name": "path", "in": "query", "required": true, "schema": { "type": "string" }, "description": "Absolute /workspace/... or relative workspace image path" }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Image bytes",
+                            "content": { "image/*": { "schema": { "type": "string", "format": "binary" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/chats/{id}/network": {
+                "get": {
+                    "tags": ["Network"],
+                    "summary": "Get a chat's network policy and proxy activity",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "responses": {
+                        "200": { "description": "Policy + filtered access log", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                },
+                "put": {
+                    "tags": ["Network"],
+                    "summary": "Update a chat's live network policy",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/NetworkPolicy" },
+                                "example": { "mode": "allowlist", "allow": ["github.com", "*.npmjs.org"] }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Updated policy", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/network/log": {
+                "get": {
+                    "tags": ["Network"],
+                    "summary": "Recent proxy access decisions",
+                    "parameters": [
+                        { "name": "chat_id", "in": "query", "schema": { "type": "string" } },
+                        { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Access log entries", "content": { "application/json": { "schema": { "type": "object" } } } }
+                    }
+                }
+            },
+            "/api/teams": {
+                "get": {
+                    "tags": ["Teams"],
+                    "summary": "List teams with members, roles, and statuses",
+                    "parameters": [
+                        { "name": "workspace_id", "in": "query", "schema": { "type": "string" } },
+                        { "name": "q", "in": "query", "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Teams", "content": { "application/json": { "schema": { "type": "object" } } } }
+                    }
+                },
+                "post": {
+                    "tags": ["Teams"],
+                    "summary": "Create a multi-agent team session",
+                    "description": "Allocates one workspace and one tab/pane per agent (2-16 agents, exactly one master).",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/CreateTeamRequest" },
+                                "example": {
+                                    "name": "Ship landing page",
+                                    "workspace_label": "Landing page",
+                                    "cwd": "/workspace",
+                                    "network": { "mode": "allowlist", "allow": ["github.com"] },
+                                    "skills": ["code-review"],
+                                    "allow_skill_tools": false,
+                                    "agents": [
+                                        { "title": "Lead", "agent_name": "lead", "is_master": true, "system_prompt": "Coordinate the team." },
+                                        { "title": "Frontend", "agent_name": "frontend", "system_prompt": "Own UI files." }
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Created team", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+                    }
+                }
+            },
+            "/api/team/roster": {
+                "get": {
+                    "tags": ["Teams"],
+                    "summary": "Team roster (agent-authenticated)",
+                    "description": "Called by agents with the shared team token injected as STORMO_TEAM_TOKEN.",
+                    "parameters": [
+                        { "name": "X-Team-Token", "in": "header", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Roster", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "401": { "description": "Missing/invalid team token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+                    }
+                }
+            },
+            "/api/team/message": {
+                "post": {
+                    "tags": ["Teams"],
+                    "summary": "Send a team message (agent-authenticated)",
+                    "parameters": [
+                        { "name": "X-Team-Token", "in": "header", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["from", "to", "text"],
+                                    "properties": {
+                                        "from": { "type": "string" },
+                                        "to": { "type": "string", "description": "Teammate agent_name/title/pane id, master, or * for broadcast" },
+                                        "text": { "type": "string" }
+                                    }
+                                },
+                                "example": { "from": "lead", "to": "frontend", "text": "Please share the current status." }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Delivery report", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "401": { "description": "Missing/invalid team token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+                        "403": { "description": "Unknown sender", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/workspaces": {
+                "get": {
+                    "tags": ["Workspaces"],
+                    "summary": "List workspaces from the current snapshot",
+                    "responses": {
+                        "200": { "description": "Workspaces (including archived flag)", "content": { "application/json": { "schema": { "type": "object" } } } }
+                    }
+                }
+            },
+            "/api/workspaces/{id}": {
+                "delete": {
+                    "tags": ["Workspaces"],
+                    "summary": "Close a workspace and clean up metadata",
+                    "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                    "responses": {
+                        "200": { "description": "Closed", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/usage": {
+                "get": {
+                    "tags": ["Workspaces"],
+                    "summary": "Token usage analytics",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "from_ms", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "to_ms", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "bucket_ms", "in": "query", "schema": { "type": "integer" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Usage totals, agents, series, and events", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/export": {
+                "get": {
+                    "tags": ["Workspaces"],
+                    "summary": "Export all agent conversations",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["md", "json"], "default": "md" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Markdown or JSON attachment", "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/archive": {
+                "post": {
+                    "tags": ["Workspaces"],
+                    "summary": "Archive or unarchive a workspace",
+                    "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["archived"],
+                                    "properties": { "archived": { "type": "boolean" } }
+                                },
+                                "example": { "archived": true }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Updated", "content": { "application/json": { "schema": { "type": "object" } } } }
+                    }
+                }
+            }
+        },
+        "components": {
+            "parameters": {
+                "ChatId": {
+                    "name": "id",
+                    "in": "path",
+                    "required": true,
+                    "schema": { "type": "string" },
+                    "description": "Herdr pane/chat id, e.g. w1:p1"
+                },
+                "Id": {
+                    "name": "id",
+                    "in": "path",
+                    "required": true,
+                    "schema": { "type": "string" }
+                }
+            },
+            "responses": {
+                "BadRequest": {
+                    "description": "Invalid request",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+                },
+                "Conflict": {
+                    "description": "Conflict (agent blocked/name conflict/already exists)",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+                },
+                "NotFound": {
+                    "description": "Resource not found",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+                },
+                "ServiceUnavailable": {
+                    "description": "Herdr unavailable",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+                }
+            },
+            "schemas": {
+                "Error": {
+                    "type": "object",
+                    "properties": {
+                        "error": {
+                            "type": "object",
+                            "properties": {
+                                "code": { "type": "string" },
+                                "message": { "type": "string" }
+                            }
+                        }
+                    }
+                },
+                "NetworkPolicy": {
+                    "type": "object",
+                    "required": ["mode"],
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["none", "allowlist", "unrestricted"] },
+                        "allow": { "type": "array", "items": { "type": "string" }, "example": ["github.com", "*.npmjs.org"] }
+                    }
+                },
+                "Skill": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "description": { "type": "string" },
+                        "path": { "type": "string" },
+                        "source": { "type": "string", "enum": ["library", "session"] },
+                        "session_only": { "type": "boolean" }
+                    }
+                },
+                "CreateSkillRequest": {
+                    "type": "object",
+                    "required": ["name", "description"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Skill name; folder is slugified" },
+                        "id": { "type": "string", "description": "Alias for name" },
+                        "description": { "type": "string", "description": "What the skill does and when to use it" },
+                        "content": { "type": "string", "description": "Markdown body (frontmatter is generated unless content starts with ---)" },
+                        "body": { "type": "string", "description": "Alias for content" },
+                        "overwrite": { "type": "boolean", "default": false }
+                    }
+                },
+                "Settings": {
+                    "type": "object",
+                    "properties": {
+                        "defaults": {
+                            "type": "object",
+                            "properties": {
+                                "provider": { "type": "string" },
+                                "model": { "type": "string" },
+                                "cwd": { "type": "string" },
+                                "network_policy": { "type": "string" },
+                                "network_allow": { "type": "array", "items": { "type": "string" } }
+                            }
+                        },
+                        "overrides": { "type": "object" },
+                        "skills_dir": { "type": "string" }
+                    }
+                },
+                "SettingsUpdateRequest": {
+                    "type": "object",
+                    "properties": {
+                        "defaults": {
+                            "type": "object",
+                            "properties": {
+                                "provider": { "type": "string" },
+                                "model": { "type": "string" },
+                                "cwd": { "type": "string" },
+                                "network_policy": { "type": "string", "enum": ["none", "allowlist", "unrestricted"] },
+                                "network_allow": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    }
+                },
+                "CreateTemplateRequest": {
+                    "type": "object",
+                    "required": ["name", "kind", "data"],
+                    "properties": {
+                        "name": { "type": "string", "maxLength": 80 },
+                        "kind": { "type": "string", "enum": ["chat", "team"] },
+                        "data": { "type": "object" }
+                    }
+                },
+                "CreateChatRequest": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "name": { "type": "string" },
+                        "agent_name": { "type": "string" },
+                        "workspace_id": { "type": "string", "description": "Omit or __new__ for a new workspace" },
+                        "workspace_label": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "provider": { "type": "string" },
+                        "model": { "type": "string" },
+                        "system_prompt": { "type": "string" },
+                        "skills": { "type": "array", "items": { "type": "string" }, "description": "Omitted/[] means no skills" },
+                        "allow_skill_tools": { "type": "boolean", "default": false },
+                        "network": { "$ref": "#/components/schemas/NetworkPolicy" },
+                        "network_policy": { "type": "string" },
+                        "network_allow": { "type": "array", "items": { "type": "string" } }
+                    }
+                },
+                "CreateTeamRequest": {
+                    "type": "object",
+                    "required": ["agents"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "title": { "type": "string" },
+                        "workspace_id": { "type": "string" },
+                        "workspace_label": { "type": "string" },
+                        "cwd": { "type": "string" },
+                        "provider": { "type": "string" },
+                        "model": { "type": "string" },
+                        "network": { "$ref": "#/components/schemas/NetworkPolicy" },
+                        "network_policy": { "type": "string" },
+                        "network_allow": { "type": "array", "items": { "type": "string" } },
+                        "skills": { "type": "array", "items": { "type": "string" } },
+                        "allow_skill_tools": { "type": "boolean", "default": false },
+                        "agents": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 16,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string" },
+                                    "name": { "type": "string" },
+                                    "agent_name": { "type": "string" },
+                                    "system_prompt": { "type": "string" },
+                                    "is_master": { "type": "boolean" },
+                                    "master": { "type": "boolean" },
+                                    "provider": { "type": "string" },
+                                    "model": { "type": "string" },
+                                    "skills": { "type": "array", "items": { "type": "string" } },
+                                    "allow_skill_tools": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "ChatView": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "pane_id": { "type": "string" },
+                        "workspace_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "agent_name": { "type": "string", "nullable": true },
+                        "status": { "type": "string" },
+                        "status_label": { "type": "string" },
+                        "message_revision": { "type": "string" },
+                        "message_count": { "type": "integer" },
+                        "preview": { "type": "string" },
+                        "model": { "type": "string", "nullable": true },
+                        "skills": { "type": "array", "items": { "type": "string" } },
+                        "allow_skill_tools": { "type": "boolean" },
+                        "network": { "$ref": "#/components/schemas/NetworkPolicy" },
+                        "team_id": { "type": "string", "nullable": true },
+                        "team_role": { "type": "string", "nullable": true }
+                    },
+                    "additionalProperties": true
+                },
+                "ChatMessage": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "role": { "type": "string", "enum": ["user", "assistant", "tool", "system"] },
+                        "timestamp": { "type": "string" },
+                        "timestamp_ms": { "type": "integer" },
+                        "text": { "type": "string" },
+                        "thinking": { "type": "string" },
+                        "tool_calls": { "type": "array", "items": { "type": "object" } },
+                        "images": { "type": "array", "items": { "type": "object" } },
+                        "model": { "type": "string" },
+                        "usage": { "type": "string" },
+                        "stop_reason": { "type": "string" }
+                    }
+                },
+                "ChatMessages": {
+                    "type": "object",
+                    "properties": {
+                        "chat_id": { "type": "string" },
+                        "chat": { "$ref": "#/components/schemas/ChatView" },
+                        "messages": { "type": "array", "items": { "$ref": "#/components/schemas/ChatMessage" } },
+                        "message_revision": { "type": "string" },
+                        "message_count": { "type": "integer" },
+                        "summary": { "type": "object" },
+                        "has_session": { "type": "boolean" },
+                        "status": { "type": "string" },
+                        "status_label": { "type": "string" },
+                        "title": { "type": "string" }
+                    }
+                },
+                "SendMessageRequest": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "attachments": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "description": "Up to 8 images, max 10 MB decoded each (PNG/JPEG/GIF/WebP/BMP/AVIF)",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "filename": { "type": "string" },
+                                    "mime_type": { "type": "string" },
+                                    "data_base64": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_describes_core_endpoints() {
+        let value = spec();
+        assert_eq!(value["openapi"], "3.0.3");
+        let paths = value["paths"].as_object().unwrap();
+        for path in [
+            "/api/chats",
+            "/api/chats/{id}/events",
+            "/api/chats/{id}/messages",
+            "/api/teams",
+            "/api/skills",
+            "/api/chats/{id}/network",
+            "/api/workspaces/{id}/export",
+        ] {
+            assert!(paths.contains_key(path), "missing OpenAPI path {path}");
+        }
+        assert!(serde_json::to_string(&value).is_ok());
+    }
+}

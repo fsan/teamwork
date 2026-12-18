@@ -1,8 +1,8 @@
 [package]
-name = "herdr-chat"
+name = "stormo"
 version = "0.1.0"
 edition = "2021"
-description = "Web chat interface for herds of Pi agents running inside Herdr"
+description = "Stormo — web chat interface for flocks of Pi agents running inside Herdr"
 license = "MIT"
 
 [dependencies]

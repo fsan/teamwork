@@ -1,4 +1,6 @@
-# Herdr Chat
+# Stormo
+
+> **Stormo** is Italian for a flock of starlings — a murmuration.
 
 A Rust web application that gives you a Telegram/WhatsApp-Web style chat UI over a running
 [Herdr](https://github.com/herdrdev/herdr) server managing multiple
@@ -14,9 +16,10 @@ per-agent system prompts, a designated **master/main agent**, and built-in `team
 item with its agents nested underneath; clicking the team item shows all panes and expands the team,
 while clicking a nested agent targets that member. Team panes can be shown/hidden, double-clicked to
 focus one pane, restored to the original layout, and reordered by drag-and-drop; the layout is
-remembered per team in the browser. Agents get deterministic, cached SVG robot avatars with
-per-agent colors and funny accessories (glasses, hats, mustaches, monocles, headphones, bowties,
-and a tie for the team lead).
+remembered per team in the browser. Agents get deterministic, cached SVG bird avatars with
+different breeds (owl, cardinal, blue jay, parrot, penguin, robin, starling, eagle, and more),
+per-agent colors and clothing accessories (glasses, hats, scarves, bowties, bandanas, headphones,
+and a tie for the team lead). The application logo is an SVG flock of starlings.
 
 Creation modals support **saved agent and team templates**, **settings** (defaults for new agents
 and skill-library management), and **image attachments** (PNG, JPEG, GIF, WebP, BMP, AVIF) that
@@ -139,7 +142,7 @@ modal; those overrides are stored in the app state and take precedence over `.en
   progress while working/starting or when an agent is blocked.
 - **Composer & images** — Enter sends, Shift+Enter adds a newline. The 📎 button attaches up to 8
   images per message (PNG/JPEG/GIF/WebP/BMP/AVIF, max 10 MB each) with thumbnail previews and remove
-  buttons. Attachments are written under `/workspace/.herdr-chat-uploads/<chat>/`, included in the
+  buttons. Attachments are written under `/workspace/.stormo-uploads/<chat>/`, included in the
   prompt as local paths for Pi's `read` tool, and shown inline in the conversation. While an agent
   is working, messages are queued/steered through Pi. **Pause** sends `Esc` (`app.interrupt`),
   **Cancel** sends `Esc` then `Ctrl+C` to cancel and clear the prompt queue.
@@ -169,7 +172,7 @@ modal; those overrides are stored in the app state and take precedence over `.en
   per-agent override). When off, the app creates a per-agent read-only runtime copy in
   `/data/agent-skills/<agent-name>/` with execute/setuid bits stripped from regular files; Herdr
   mounts only that runtime volume read-only (never the library or session volumes). A Pi extension
-  (`docker/herdr-chat-skill-tools.ts`) also adds a policy note and blocks `bash` commands that
+  (`docker/stormo-skill-tools.ts`) also adds a policy note and blocks `bash` commands that
   reference skill directories. When on, executable permissions are preserved/restored for ELF
   binaries and `#!` scripts so bundled tools can run.
 - **Workspace context menu** — right-click a workspace group (or click its `⋯` button) for:
@@ -208,11 +211,14 @@ incrementally and map tool calls/thinking/usage to chat bubbles. Herdr state/con
 the `herdr-data` volume so sessions survive container restarts.
 
 The 400 ms poller rebuilds an `AppView` and broadcasts diffs to browsers over SSE
-(`/api/events`, event `state`).
+(`/api/events`, event `state`). For conversation monitoring, `GET /api/chats/{id}/events` adds a
+per-chat SSE stream emitting `snapshot`, `chat`, `messages` (with `message_revision` as the SSE event
+id), `state`, and `deleted` events; ordinary REST calls remain available for creating agents/teams,
+sending messages, managing skills/network rules, and fetching transcripts.
 
-For teams, every agent gets `HERDR_TEAM_ID`, `HERDR_TEAM_TOKEN`, `HERDR_AGENT_NAME`,
-`HERDR_MASTER_AGENT`, `HERDR_APP_URL` and `HERDR_TEAM_CONTEXT` in its pane environment. The
-`herdr-chat-team.ts` Pi extension reads these, appends the team instructions to the system prompt,
+For teams, every agent gets `STORMO_TEAM_ID`, `STORMO_TEAM_TOKEN`, `STORMO_AGENT_NAME`,
+`STORMO_MASTER_AGENT`, `STORMO_APP_URL` and `STORMO_TEAM_CONTEXT` in its pane environment. The
+`stormo-team.ts` Pi extension reads these, appends the team instructions to the system prompt,
 and registers `team_message`/`team_roster` tools that call the app's coordinator API over
 `agentnet`. The app relays `team_message` calls into the target agent via Herdr's `agent.prompt`,
 so coordination uses the same supported Herdr path as user chat messages.
@@ -255,7 +261,7 @@ so coordination uses the same supported Herdr path as user chat messages.
 - `POST /api/chats` and `POST /api/teams` accept `allow_skill_tools` (boolean, default `false`).
   Teams accept it at the top level (applies to all agents) and per agent as an override.
 - `false` (default): per-agent runtime copies are stripped of execute bits (`0644` files, `0755`
-  directories), mounted read-only in Herdr, and the `docker/herdr-chat-skill-tools.ts` Pi extension
+  directories), mounted read-only in Herdr, and the `docker/stormo-skill-tools.ts` Pi extension
   adds a policy note plus blocks bash commands referencing `/data/agent-skills`, `/data/skills`, or
   `/data/session-skills`. Direct execution of bundled tools fails with `Permission denied`;
   deleting a chat/workspace removes its runtime directory.
@@ -287,7 +293,7 @@ so coordination uses the same supported Herdr path as user chat messages.
 - **Images:** the `app` container mounts the same `./workspace:/workspace` bind as `herdr`.
   `POST /api/chats/{id}/messages` accepts optional `attachments` (`filename`, `mime_type`,
   `data_base64`), validates allowed image MIME types by sniffing/extension, caps at 8 files × 10 MB,
-  writes them to `/workspace/.herdr-chat-uploads/<chat>/<group>-<i>.<ext>`, and appends a prompt note
+  writes them to `/workspace/.stormo-uploads/<chat>/<group>-<i>.<ext>`, and appends a prompt note
   listing the paths plus an HTML marker carrying the attachment group id. The marker is stripped
   from displayed messages and replaced with `images` URLs served by
   `GET /api/chats/{id}/attachments/{group}/{index}`. Pi JSONL image blocks (e.g. `read` tool results)
@@ -297,20 +303,24 @@ so coordination uses the same supported Herdr path as user chat messages.
   inside the workspace root, sniffs allowed image MIME, and caps size at 25 MB. Pi declares image
   input via `models.json` unless `LLM_SUPPORTS_IMAGES=0`.
 - **Team layout:** the UI stores `{order, hidden, maximized}` per `team_id` in browser localStorage
-  (`herdr-chat-team-layout`, migrating the older `herdr-chat-team-hidden`). Double-click/⤢ toggles
+  (`stormo-team-layout`, migrating the older `stormo-team-hidden`). Double-click/⤢ toggles
   the focused pane, drag-and-drop reorders `order` using HTML5 drag events, visibility chips update
   `hidden`, and **Restore layout** clears `maximized` while preserving hidden panes and order.
-  Collapsed team groups in the sidebar are stored under `herdr-chat-collapsed-teams`. Clicking a team
+  Collapsed team groups in the sidebar are stored under `stormo-collapsed-teams`. Clicking a team
   row clears hidden/maximized state for that team and selects a member so all panes are visible.
-- **Agent avatars:** inline SVGs are generated deterministically from the agent name (team lead role
-  forces a tie; other accessories and colors vary by hash), cached in memory and in localStorage
-  under `herdr-chat-avatar-cache-v1` (capped at 300 entries). Team parent rows use a composite
-  three-bot avatar seeded by the team and its members.
+- **Agent avatars:** inline SVGs are generated deterministically from the agent name, choosing a
+  bird breed (starling, owl, robin, cardinal, blue jay, parrot, penguin, seagull, sparrow, canary,
+  crow, hummingbird, eagle, cockatoo) plus breed-specific features (crests, ear tufts, beaks, face
+  patches) and clothing accessories (glasses/monocle, hats/headphones, scarves, bowties, bandanas,
+  ties; team lead forces a tie). They are cached in memory and in localStorage under
+  `stormo-avatar-cache-v2` (capped at 300 entries). Team parent rows use a composite three-bird
+  flock avatar seeded by the team and its members. The UI icon and favicon (`web/logo.svg`,
+  `web/favicon.svg`) depict a flock of starlings.
 - **Message rendering:** `renderMarkdown` parses headings, nested/task lists, fenced code blocks,
   blockquotes, horizontal rules, tables with alignment, inline code, links, images, autolinks, bare
   URLs, emphasis, and strikethrough; raw HTML is escaped and `javascript:`/`data:` link targets are
   rejected. `renderChatText` wraps output in `.md-body` (markdown) or `.msg-plain` (escaped plain
-  text). Per-agent modes live in localStorage under `herdr-chat-render-modes`; default is markdown.
+  text). Per-agent modes live in localStorage under `stormo-render-modes`; default is markdown.
   The chat header `renderModeBtn` and each team pane's `data-render-toggle` button switch modes.
 
 ### Internet access control
@@ -363,11 +373,17 @@ All endpoints return JSON (except static assets and SSE). Errors use
 
 | Method | Path | Description |
 | --- | --- | --- |
+| GET | `/docs` | Self-contained interactive API docs (OpenAPI-driven; aliases `/api/docs`, `/swagger`). |
+| GET | `/api/openapi.json` | OpenAPI 3.0.3 spec for all endpoints (aliases `/openapi.json`, `/swagger.json`). |
 | GET | `/api/health` | Liveness, Herdr connection and chat count. |
 | GET | `/api/state` | Full `AppView` snapshot (workspaces + chats). |
-| GET | `/api/events` | SSE stream of `state` events. |
+| GET | `/api/events` | SSE stream of `state` events for workspace/agent monitoring. |
 | GET | `/api/models` | Configured provider/model suggestions. |
-| GET | `/api/skills` | Discovered Pi library skills from `./skills` (id, name, description, path). |
+| GET | `/api/chats` | List running chats/agents (`?workspace_id=&team_id=&status=&q=`). |
+| GET | `/api/chats/{id}` | Current chat/agent view. |
+| GET | `/api/teams` | List teams with members/roles/statuses (`?workspace_id=&q=`). |
+| GET | `/api/skills` | Discovered Pi library skills (`?q=` search, `?id=`, `?include_session=true`). |
+| POST | `/api/skills` | Create/update a library skill from JSON (`name`, `description`, optional `content`). |
 | GET | `/api/skills/template` | Download a starter skill folder as `skill-template.zip`. |
 | POST | `/api/skills/upload?save=true\|false` | Upload a `.zip`/`.tar`/`.tar.gz` skill archive (multipart `file`); optionally save it to the library for future sessions. |
 | GET | `/api/workspaces` | Workspace list from current snapshot (includes `archived` flag). |
@@ -382,6 +398,7 @@ All endpoints return JSON (except static assets and SSE). Errors use
 | PATCH | `/api/chats/{id}` | Rename chat (`{"title": "..."}`). |
 | DELETE | `/api/chats/{id}` | Close tab/pane and delete chat metadata. |
 | GET | `/api/chats/{id}/messages` | Parsed conversation from Pi's JSONL session. |
+| GET | `/api/chats/{id}/events` | Per-chat SSE stream (`snapshot`, `chat`, `messages`, `deleted`) for conversation monitoring. |
 | POST | `/api/chats/{id}/messages` | Prompt the agent (`{"text": "..."}`). |
 | POST | `/api/chats/{id}/pause` | Interrupt current run (`Esc`). |
 | POST | `/api/chats/{id}/cancel` | Cancel + clear (`Esc`, `Ctrl+C`). |

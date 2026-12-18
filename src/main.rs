@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod herdr;
 mod pi_session;
+mod skill_tools;
 mod skill_upload;
 mod skills;
 mod state;

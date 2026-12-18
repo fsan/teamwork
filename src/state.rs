@@ -68,6 +68,8 @@ pub struct ChatMeta {
     pub team_role: Option<String>,
     #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub allow_skill_tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +128,7 @@ impl Store {
             team_id: None,
             team_role: None,
             skills: Vec::new(),
+            allow_skill_tools: false,
         };
         self.chats.insert(pane_id.to_string(), meta);
         true
@@ -179,6 +182,7 @@ pub struct ChatView {
     pub team_name: Option<String>,
     pub team_role: Option<String>,
     pub skills: Vec<String>,
+    pub allow_skill_tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -346,6 +350,7 @@ pub fn build_view(
                 team_id: None,
                 team_role: None,
                 skills: Vec::new(),
+                allow_skill_tools: false,
             });
         let team = meta
             .team_id
@@ -455,6 +460,7 @@ pub fn build_view(
             team_name: team.map(|t| t.name.clone()),
             team_role: meta.team_role.clone(),
             skills: meta.skills.clone(),
+            allow_skill_tools: meta.allow_skill_tools,
         };
         let tab_number = tab.map(|t| t.number).unwrap_or(usize::MAX);
         let pane_order = pane_order_key(&agent.pane_id);

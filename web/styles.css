@@ -748,6 +748,22 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
 .skill-save-check { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); cursor: pointer; }
 .skill-save-check input { accent-color: var(--accent); }
 .skill-upload-status { font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.skill-tools-row { display: flex; flex-direction: column; gap: 3px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: rgba(255, 255, 255, 0.02); }
+.skill-tools-check { color: var(--text); font-size: 12px; align-items: flex-start; }
+.skill-tools-check input { margin-top: 2px; }
+.skill-tools-hint { font-size: 10.5px; line-height: 1.4; }
+.tool-policy-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(240, 180, 41, 0.14);
+  color: #ffd28c;
+  vertical-align: middle;
+  margin-left: 4px;
+}
+.tool-policy-badge.allowed { background: rgba(69, 214, 144, 0.14); color: #9ef0c4; }
 .skill-option-tag {
   display: inline-block;
   margin-left: 5px;

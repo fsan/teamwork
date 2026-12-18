@@ -11,7 +11,9 @@
      snapshots over SSE.
    - Scans `/data/skills` (library) and `/data/session-skills` (per-upload session skills,
      `src/skill_upload.rs`) for `SKILL.md` metadata and exposes library skills via `/api/skills`;
-     stores selected skill ids per chat. Handles template download and zip/tar/tar.gz uploads.
+     stores selected skill ids + `allow_skill_tools` per chat. Handles template download and
+     zip/tar/tar.gz uploads. Creates sanitized per-agent runtime skill copies in
+     `/data/agent-skills/<agent-name>/` via `src/skill_tools.rs`.
    - Owns chat metadata and archived workspaces (`/data/app/state.json`) and generates
     `/data/policy/policies.json` for the egress proxy.
   - Parses Pi JSONL `usage` records (`src/usage.rs`) on demand for workspace token analytics and
@@ -19,9 +21,9 @@
 
 2. **herdr** (`herdr server` + Pi)
    - Herdr manages workspaces → tabs → panes (PTYs).
-   - The entrypoint writes Pi's `models.json`/`settings.json` (including `"skills": ["/data/skills"]`),
-     configures `XDG_*` directories under `/data/herdr` for persistence, installs Herdr's Pi
-     integration extension, and starts the server.
+   - The entrypoint writes Pi's `models.json`/`settings.json`, configures `XDG_*` directories under
+     `/data/herdr` for persistence, installs Herdr's Pi integration plus the team and skill-tool
+     policy extensions, and starts the server.
    - Each chat corresponds to one pane with a Pi process (`agent.start` kind `pi`).
    - Per-chat environment (including proxy credentials) is passed to `workspace.create` /
      `tab.create` so the shell and subsequent Pi process inherit it.
@@ -56,32 +58,56 @@
    `/workspace` (the bind-mounted workspace).
 3. Metadata is stored and `policies.json` is written (chat token → policy).
 4. `agent.start` launches `pi --name ... --provider ... --model ... --no-skills --skill <path>...`
-   in the pane, with the skills selected at creation.
+   in the pane, with `--skill` pointing at per-agent runtime copies under
+   `/data/agent-skills/<agent-name>/`.
 5. The poller calls `agent.get` while `launch_pending` is true so Herdr reconciles readiness and the
    UI transitions from `Starting` to `Ready`.
 6. Rollback closes the tab and removes metadata if `agent.start` fails.
 
 ## Skills
 
-- `./skills` is bind-mounted read-write at `/data/skills` in `app` (read-only in `herdr`). Each skill
-  is a directory with a `SKILL.md` file containing YAML frontmatter (`name`, `description`) and
-  instructions. The repo ships `herdr`, `code-review`, `systematic-debugging`, and `plan-first`.
+- `./skills` is bind-mounted read-write at `/data/skills` in `app` only. Each skill is a directory
+  with a `SKILL.md` file containing YAML frontmatter (`name`, `description`) and supporting
+  files/scripts/binaries. The repo ships `herdr`, `code-review`, `systematic-debugging`, and
+  `plan-first`. `herdr` does not mount `/data/skills` or `/data/session-skills`; it only sees the
+  `agent-skills` volume at `/data/agent-skills` read-only.
 - `scan_skills` recursively parses `SKILL.md` frontmatter and returns `{id, name, description, path}`.
-- Pi's generated `settings.json` lists `/data/skills`, enabling discovery by default. For each
-  launched agent the app passes `--no-skills` plus one `--skill <path>` per selected skill, so Pi's
-  advertised `<available_skills>` block contains exactly the chosen skills (Pi's Agent Skills
-  behavior: only name/description/location are in the prompt until the model reads `SKILL.md`).
+- Pi is always launched with `--no-skills` plus one `--skill /data/agent-skills/<agent-name>/<skill>`
+  path per selected skill, so its advertised `<available_skills>` block contains exactly the chosen
+  skills and points at the agent's runtime copy (Pi's Agent Skills behavior: only
+  name/description/location are in the prompt until the model reads `SKILL.md`).
 - Uploads: `POST /api/skills/upload?save=...` extracts a `.zip`, `.tar`, or `.tar.gz` archive into a
-  temporary staging directory with path-traversal/link/size checks, finds all `SKILL.md` folders,
-  validates frontmatter, then copies each skill either into `/data/skills/<folder>` (`save=true`,
-  available to future sessions) or `/data/session-skills/<upload_id>/<folder>` (`save=false`, current
-  creation only; id `<upload_id>/<folder>`). The `session-skills` named volume is mounted read-only
-  into `herdr`, so the launched Pi agent can read the uploaded `SKILL.md` at the same path. The
-  upload modal shows session-only choices with a **session only** badge, and an unchecked **Save to
-  library for future sessions** checkbox (tick it to persist into `/data/skills`). `GET /api/skills/template` serves a starter zip.
+  temporary staging directory with path-traversal/link/size checks, preserves executable mode bits,
+  finds all `SKILL.md` folders, validates frontmatter, then copies each skill either into
+  `/data/skills/<folder>` (`save=true`, available to future sessions) or
+  `/data/session-skills/<upload_id>/<folder>` (`save=false`, current creation only; id
+  `<upload_id>/<folder>`). The upload modal shows session-only choices with a **session only**
+  badge, and an unchecked **Save to library for future sessions** checkbox (tick it to persist into
+  `/data/skills`). `GET /api/skills/template` serves a starter zip whose `scripts/example.sh` is
+  executable.
+- Per-agent runtime copy and tool policy: before creating tabs for a chat/team, the app copies every
+  selected skill to `/data/agent-skills/<agent-name>/<skill>/` (`src/skill_tools.rs`). Regular files
+  are normalized to `0644`, directories to `0755`; symlinks/special files are skipped. If
+  `allow_skill_tools` is true, files with archive execute bits or ELF/`#!` signatures become `0755`;
+  if false, all regular files stay `0644` (no execute/setuid/setgid/sticky bits). The runtime volume
+  is mounted read-only into `herdr`, so agents cannot chmod these files. The app injects
+  `HERDR_SKILL_TOOLS_ALLOWED` and `HERDR_BLOCKED_SKILL_DIRS`; the
+  `docker/herdr-chat-skill-tools.ts` Pi extension appends a policy note and blocks bash commands
+  referencing `/data/agent-skills`, `/data/skills`, or `/data/session-skills` when tools are
+  disabled. Runtime directories are removed on creation rollback and chat/workspace deletion.
 - API semantics: omitted `skills` → all library skills; `[]` → none; `[ids]` → exactly those (library
-  or session-upload ids); unknown ids → 400. Selected ids are persisted in `ChatMeta.skills` and
-  shown on chat/team headers (displayed by basename for session uploads).
+  or session-upload ids); unknown ids → 400. `allow_skill_tools` defaults to `false` per agent (for
+  teams: top-level value, optionally overridden per agent). Selected ids and policy are persisted in
+  `ChatMeta.skills` / `ChatMeta.allow_skill_tools` and shown on chat/team headers (skills displayed
+  by basename for session uploads).
+- **Why not SELinux / limits:** SELinux/AppArmor/Landlock are host/kernel MAC mechanisms, not a good
+  fit for dynamic per-chat policy inside a single shared root container in Docker Compose (and
+  SELinux is typically absent on Docker Desktop). The implemented controls block direct execution,
+  prevent chmod via read-only mounts, remove original skill mounts from `herdr`, and guard Pi's bash
+  tool. They are not a full untrusted-code sandbox: a root agent could copy a binary to `/workspace`
+  and chmod it, or inspect another agent's runtime dir. For hostile skills, run each agent in its own
+  container/VM or use a policy sandbox such as OpenShell/Docker Sandboxes, Landlock/seccomp wrappers,
+  or `noexec` mounts on writable locations.
 
 ## Workspace actions
 

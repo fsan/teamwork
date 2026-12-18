@@ -17,6 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::config::{normalize_policy_mode, Config};
 use crate::herdr::HerdrError;
 use crate::pi_session::SessionSummary;
+use crate::skill_tools::{remove_agent_skills, PreparedAgentSkills};
 use crate::skill_upload::{build_template_zip, store_uploaded_skills};
 use crate::skills::{scan_skills, SkillInfo};
 use crate::state::{
@@ -546,6 +547,10 @@ fn render_markdown_transcript(chat: &ChatView, messages: &[crate::pi_session::Ch
     }
     if !chat.skills.is_empty() {
         out.push_str(&format!("- Skills: {}\n", chat.skills.join(", ")));
+        out.push_str(&format!(
+            "- Skill tool execution: {}\n",
+            if chat.allow_skill_tools { "allowed" } else { "blocked" }
+        ));
     }
     out.push_str(&format!(
         "- Network: {} (allow: {})\n",
@@ -798,6 +803,11 @@ async fn delete_workspace(
             }
         }
     };
+    for chat in &chats {
+        if let Some(name) = chat.agent_name.as_deref() {
+            remove_agent_skills(&shared.cfg.agent_skills_dir, name);
+        }
+    }
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         let mut touched_teams: HashSet<String> = HashSet::new();
@@ -993,6 +1003,8 @@ struct CreateChatRequest {
     #[serde(default)]
     skills: Option<Vec<String>>,
     #[serde(default)]
+    allow_skill_tools: Option<bool>,
+    #[serde(default)]
     network: Option<NetworkPolicy>,
     #[serde(default)]
     network_policy: Option<String>,
@@ -1061,6 +1073,14 @@ async fn create_chat(
     };
     let selected_skills = resolve_skill_selection(&cfg, req.skills.clone())?;
     let skill_ids: Vec<String> = selected_skills.iter().map(|s| s.id.clone()).collect();
+    let allow_skill_tools = req.allow_skill_tools.unwrap_or(false);
+    let mut prepared_skills = PreparedAgentSkills::prepare(
+        &cfg.agent_skills_dir,
+        &agent_name,
+        &selected_skills,
+        allow_skill_tools,
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     let proxy_url = cfg.proxy_url_for_token(&token);
 
@@ -1078,6 +1098,13 @@ async fn create_chat(
     for key in ["NO_PROXY", "no_proxy"] {
         set_env(key, no_proxy);
     }
+    set_env("HERDR_SKILL_TOOLS_ALLOWED", if allow_skill_tools { "1" } else { "0" });
+    let blocked_skill_dirs = if allow_skill_tools {
+        Vec::new()
+    } else {
+        prepared_skills.blocked_dirs()
+    };
+    set_env("HERDR_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
 
     let provider = req
         .provider
@@ -1173,6 +1200,7 @@ async fn create_chat(
                 team_id: None,
                 team_role: None,
                 skills: skill_ids.clone(),
+                allow_skill_tools,
             },
         );
         store.save(&shared.cfg.data_dir.join("state.json"));
@@ -1210,24 +1238,28 @@ async fn create_chat(
             args.push(prompt);
         }
     }
-    apply_skill_args(&mut args, &selected_skills);
+    apply_skill_args(&mut args, prepared_skills.skills());
 
     match shared
         .herdr
         .start_agent(&agent_name, "pi", &pane_id, args)
         .await
     {
-        Ok(_) => Ok(Json(json!({
-            "ok": true,
-            "chat_id": pane_id,
-            "workspace_id": workspace_id,
-            "tab_id": tab_id,
-            "agent_name": agent_name,
-            "title": title,
-            "created_workspace": created_new_workspace,
-            "network": network,
-            "skills": skill_ids,
-        }))),
+        Ok(_) => {
+            prepared_skills.disarm();
+            Ok(Json(json!({
+                "ok": true,
+                "chat_id": pane_id,
+                "workspace_id": workspace_id,
+                "tab_id": tab_id,
+                "agent_name": agent_name,
+                "title": title,
+                "created_workspace": created_new_workspace,
+                "network": network,
+                "skills": skill_ids,
+                "allow_skill_tools": allow_skill_tools,
+            })))
+        }
         Err(err) => {
             let _ = shared.herdr.close_tab(&tab_id).await;
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -1259,6 +1291,8 @@ struct TeamAgentRequest {
     model: Option<String>,
     #[serde(default)]
     skills: Option<Vec<String>>,
+    #[serde(default)]
+    allow_skill_tools: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1286,6 +1320,8 @@ struct CreateTeamRequest {
     #[serde(default)]
     skills: Option<Vec<String>>,
     #[serde(default)]
+    allow_skill_tools: Option<bool>,
+    #[serde(default)]
     agents: Vec<TeamAgentRequest>,
 }
 
@@ -1298,6 +1334,7 @@ struct PlannedTeamAgent {
     model: String,
     system_prompt: String,
     skills: Vec<SkillInfo>,
+    allow_skill_tools: bool,
     token: String,
     network: NetworkPolicy,
 }
@@ -1342,6 +1379,7 @@ fn build_team_agent_env(
     team_token: &str,
     master_name: &str,
     context: &str,
+    blocked_skill_dirs: &[String],
 ) -> Value {
     let proxy_url = cfg.proxy_url_for_token(&agent.token);
     let mut env_map = serde_json::Map::new();
@@ -1371,6 +1409,11 @@ fn build_team_agent_env(
     set_env("HERDR_AGENT_NAME", &agent.agent_name);
     set_env("HERDR_MASTER_AGENT", master_name);
     set_env("HERDR_TEAM_CONTEXT", context);
+    set_env(
+        "HERDR_SKILL_TOOLS_ALLOWED",
+        if agent.allow_skill_tools { "1" } else { "0" },
+    );
+    set_env("HERDR_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
     Value::Object(env_map)
 }
 
@@ -1496,6 +1539,9 @@ async fn create_team(
             .unwrap_or_default();
         let selection = a.skills.clone().or_else(|| req.skills.clone());
         let skills = resolve_skill_selection(&cfg, selection)?;
+        let allow_skill_tools = a
+            .allow_skill_tools
+            .unwrap_or_else(|| req.allow_skill_tools.unwrap_or(false));
         planned.push(PlannedTeamAgent {
             title,
             agent_name,
@@ -1504,9 +1550,21 @@ async fn create_team(
             model,
             system_prompt,
             skills,
+            allow_skill_tools,
             token: uuid::Uuid::new_v4().simple().to_string(),
             network: network.clone(),
         });
+    }
+    let mut prepared_agents: Vec<PreparedAgentSkills> = Vec::new();
+    for agent in &planned {
+        let prepared = PreparedAgentSkills::prepare(
+            &cfg.agent_skills_dir,
+            &agent.agent_name,
+            &agent.skills,
+            agent.allow_skill_tools,
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
+        prepared_agents.push(prepared);
     }
     let master_name = planned[master_idx].agent_name.clone();
     let roster = planned
@@ -1548,25 +1606,33 @@ async fn create_team(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| team_name.clone());
 
-    let env_for = |idx: usize| -> Value {
-        let agent = &planned[idx];
-        let ctx = build_team_context(
-            &team_name,
-            &agent.agent_name,
-            &agent.title,
-            &agent.role,
-            &master_name,
-            &roster,
-        );
-        build_team_agent_env(
-            &cfg,
-            agent,
-            &team_id,
-            &team_token,
-            &master_name,
-            &ctx,
-        )
-    };
+    let agent_envs: Vec<Value> = (0..planned.len())
+        .map(|idx| {
+            let agent = &planned[idx];
+            let ctx = build_team_context(
+                &team_name,
+                &agent.agent_name,
+                &agent.title,
+                &agent.role,
+                &master_name,
+                &roster,
+            );
+            let blocked = if agent.allow_skill_tools {
+                Vec::new()
+            } else {
+                prepared_agents[idx].blocked_dirs()
+            };
+            build_team_agent_env(
+                &cfg,
+                agent,
+                &team_id,
+                &team_token,
+                &master_name,
+                &ctx,
+                &blocked,
+            )
+        })
+        .collect();
 
     let mut created_tabs: Vec<(String, String)> = Vec::new(); // (pane_id, tab_id)
     let mut created_workspace = false;
@@ -1576,7 +1642,7 @@ async fn create_team(
         if let Some(ws) = existing_ws {
             workspace_id = ws.id.clone();
             for idx in 0..planned.len() {
-                let env = env_for(idx);
+                let env = agent_envs[idx].clone();
                 let result = shared
                     .herdr
                     .create_tab(&workspace_id, &cwd, &planned[idx].title, env)
@@ -1586,7 +1652,7 @@ async fn create_team(
             }
         } else {
             created_workspace = true;
-            let env0 = env_for(0);
+            let env0 = agent_envs[0].clone();
             let result = shared
                 .herdr
                 .create_workspace(&cwd, &workspace_label, env0)
@@ -1597,7 +1663,7 @@ async fn create_team(
             let _ = shared.herdr.rename_tab(&tab_id, &planned[0].title).await;
             created_tabs.push((pane_id, tab_id));
             for idx in 1..planned.len() {
-                let env = env_for(idx);
+                let env = agent_envs[idx].clone();
                 let result = shared
                     .herdr
                     .create_tab(&workspace_id, &cwd, &planned[idx].title, env)
@@ -1641,6 +1707,7 @@ async fn create_team(
                     team_id: Some(team_id.clone()),
                     team_role: Some(agent.role.clone()),
                     skills: agent.skills.iter().map(|s| s.id.clone()).collect(),
+                    allow_skill_tools: agent.allow_skill_tools,
                 },
             );
         }
@@ -1668,7 +1735,7 @@ async fn create_team(
             args.push("--append-system-prompt".into());
             args.push(agent.system_prompt.clone());
         }
-        apply_skill_args(&mut args, &agent.skills);
+        apply_skill_args(&mut args, prepared_agents[idx].skills());
         match shared.herdr.start_agent(&agent.agent_name, "pi", pane_id, args).await {
             Ok(_) => {
                 started.push(json!({
@@ -1680,6 +1747,7 @@ async fn create_team(
                     "role": agent.role,
                     "is_master": agent.role == "master",
                     "skills": agent.skills.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+                    "allow_skill_tools": agent.allow_skill_tools,
                 }));
             }
             Err(err) => {
@@ -1696,6 +1764,10 @@ async fn create_team(
                 return Err(ApiError::from(err));
             }
         }
+    }
+
+    for prepared in &mut prepared_agents {
+        prepared.disarm();
     }
 
     Ok(Json(json!({
@@ -1938,6 +2010,9 @@ async fn delete_chat(
             }
         }
     };
+    if let Some(name) = chat.agent_name.as_deref() {
+        remove_agent_skills(&shared.cfg.agent_skills_dir, name);
+    }
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         let removed_team = store.chats.remove(&id).and_then(|m| m.team_id);

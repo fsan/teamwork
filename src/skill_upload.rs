@@ -56,8 +56,9 @@ pub fn build_template_zip() -> Result<Vec<u8>, String> {
         writer
             .write_all(SKILL_TEMPLATE.as_bytes())
             .map_err(|e| format!("failed to build template: {e}"))?;
+        let script_options = options.unix_permissions(0o755);
         writer
-            .start_file("my-skill/scripts/example.sh", options)
+            .start_file("my-skill/scripts/example.sh", script_options)
             .map_err(|e| format!("failed to build template: {e}"))?;
         writer
             .write_all(TEMPLATE_SCRIPT.as_bytes())

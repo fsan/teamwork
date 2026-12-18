@@ -48,6 +48,7 @@
     ntSkillUpload: $('ntSkillUpload'),
     ntSkillSave: $('ntSkillSave'),
     ntSkillUploadStatus: $('ntSkillUploadStatus'),
+    ntAllowSkillTools: $('ntAllowSkillTools'),
     ntAddAgent: $('ntAddAgent'),
     ntAddCount: $('ntAddCount'),
     ntMemberCount: $('ntMemberCount'),
@@ -70,6 +71,7 @@
     ncSkillUpload: $('ncSkillUpload'),
     ncSkillSave: $('ncSkillSave'),
     ncSkillUploadStatus: $('ncSkillUploadStatus'),
+    ncAllowSkillTools: $('ncAllowSkillTools'),
     ncAgentName: $('ncAgentName'),
     ncSystemPrompt: $('ncSystemPrompt'),
     ncSubmit: $('ncSubmit'),
@@ -679,6 +681,7 @@
       chat.cwd,
       chat.model,
       chat.skills?.length ? `🧩 ${chat.skills.map(skillLabel).join(', ')}` : null,
+      chat.skills?.length ? `🔧 Skill tools ${chat.allow_skill_tools ? 'allowed' : 'blocked'}` : null,
     ].filter(Boolean);
     els.chatMeta.textContent = metaParts.join(' · ');
     els.chatMeta.title = metaParts.join(' · ');
@@ -884,6 +887,7 @@
             <span class="team-pane-name">${escapeHtml(m.title)}</span>
             <span class="role-badge ${isMaster ? 'master' : ''}">${isMaster ? 'MASTER' : 'member'}</span>
             ${m.skills?.length ? `<span class="skill-badge" title="Skills: ${escapeHtml(m.skills.join(', '))}">🧩 ${escapeHtml(m.skills.map(skillLabel).join(', '))}</span>` : ''}
+            ${m.skills?.length ? `<span class="tool-policy-badge ${m.allow_skill_tools ? 'allowed' : ''}" title="Skill tool execution ${m.allow_skill_tools ? 'allowed' : 'blocked'} for this agent">🔧 ${m.allow_skill_tools ? 'tools allowed' : 'tools blocked'}</span>` : ''}
           </div>
           <div class="team-pane-meta">
             <span class="status-pill small ${escapeHtml(m.status || 'unknown')}">${escapeHtml(status)}</span>
@@ -1573,6 +1577,7 @@
       agent_name: els.ncAgentName.value.trim() || null,
       system_prompt: els.ncSystemPrompt.value.trim() || null,
       skills: selectedSkillIds(els.ncSkills),
+      allow_skill_tools: Boolean(els.ncAllowSkillTools?.checked),
       network: {
         mode: els.ncNetworkPolicy.value,
         allow,
@@ -1807,6 +1812,7 @@
         allow,
       },
       skills: selectedSkillIds(els.ntSkills),
+      allow_skill_tools: Boolean(els.ntAllowSkillTools?.checked),
       agents,
     };
     els.ntSubmit.disabled = true;

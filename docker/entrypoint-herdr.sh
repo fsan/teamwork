@@ -75,6 +75,7 @@ herdr integration install pi >/dev/null 2>&1 || true
 # tools and appends team context when HERDR_TEAM_TOKEN is present).
 mkdir -p "$PI_CODING_AGENT_DIR/extensions"
 cp /usr/local/share/herdr-chat-team.ts "$PI_CODING_AGENT_DIR/extensions/herdr-chat-team.ts"
+cp /usr/local/share/herdr-chat-skill-tools.ts "$PI_CODING_AGENT_DIR/extensions/herdr-chat-skill-tools.ts"
 
 # Pi runs inside Herdr's PTY panes. The server stays in the foreground.
 exec herdr server

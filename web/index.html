@@ -179,6 +179,12 @@
             <label class="skill-save-check"><input id="ntSkillSave" type="checkbox"> Save to library for future sessions</label>
             <span id="ntSkillUploadStatus" class="muted skill-upload-status"></span>
           </div>
+          <div class="skill-tools-row">
+            <label class="skill-save-check skill-tools-check" title="When off, skill binaries and scripts are copied read-only with execute permissions removed and bash access to skill dirs is blocked.">
+              <input id="ntAllowSkillTools" type="checkbox"> Allow executing binaries/scripts bundled in skills (applies to all agents)
+            </label>
+            <span class="muted skill-tools-hint">Off by default: skill files get a read-only runtime copy with execute bits stripped.</span>
+          </div>
         </div>
         <div class="section-title-row team-agents-head">
           <h4>Agents <span class="muted" id="ntMemberCount">(2/16 · mark one as master / main agent)</span></h4>
@@ -263,6 +269,12 @@
             </label>
             <label class="skill-save-check"><input id="ncSkillSave" type="checkbox"> Save to library for future sessions</label>
             <span id="ncSkillUploadStatus" class="muted skill-upload-status"></span>
+          </div>
+          <div class="skill-tools-row">
+            <label class="skill-save-check skill-tools-check" title="When off, skill binaries and scripts are copied read-only with execute permissions removed and bash access to skill dirs is blocked.">
+              <input id="ncAllowSkillTools" type="checkbox"> Allow executing binaries/scripts bundled in skills
+            </label>
+            <span class="muted skill-tools-hint">Off by default: skill files get a read-only runtime copy with execute bits stripped.</span>
           </div>
         </div>
         <details class="advanced">

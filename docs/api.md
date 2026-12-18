@@ -58,18 +58,20 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
 
 ### Skill template and upload
 
-- `GET /api/skills/template` → downloads `skill-template.zip` containing `my-skill/SKILL.md` and
-  `my-skill/scripts/example.sh`.
+- `GET /api/skills/template` → downloads `skill-template.zip` containing `my-skill/SKILL.md`
+  (`0644`) and `my-skill/scripts/example.sh` (`0755`).
 - `POST /api/skills/upload?save=true|false` with `multipart/form-data` field `file` containing a
   `.zip`, `.tar`, or `.tar.gz` archive. Archives may contain one or more skill folders with
   `SKILL.md`, or a root `SKILL.md` (folder name taken from frontmatter `name`). Unsafe paths,
-  symlinks, oversized archives, missing `description`, and unknown formats return `400`.
+  symlinks, oversized archives, missing `description`, and unknown formats return `400`. Executable
+  mode bits from the archive are preserved in the stored copy.
   - `save=true` extracts each skill into `SKILLS_DIR/<folder>` (replacing an existing folder of the
     same name), making it available to future sessions and `GET /api/skills`.
   - `save=false` extracts each skill into `SESSION_SKILLS_DIR/<upload_id>/<folder>` for the current
     creation only. It is **not** returned by `GET /api/skills`; its id is `<upload_id>/<folder>` and
     is passed in `skills` to `POST /api/chats` or `POST /api/teams` (top-level or per-agent). The
-    folder stays readable to Herdr at the same path for the agent's lifetime.
+    agent reads it through its per-agent runtime copy under `/data/agent-skills/` (Herdr does not
+    mount the session or library directories).
   - Response: `{ok:true, saved:bool, filename, skills:[{id, name, description, path, saved}]}`.
 
 ### `GET /api/workspaces/{id}/export?format=md|json`
@@ -110,6 +112,7 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
   "model": "deepseek-v4.1-flash:1214-cloud",
   "system_prompt": "You are terse.",
   "skills": ["code-review", "plan-first"],
+  "allow_skill_tools": false,
   "network": { "mode": "allowlist", "allow": ["github.com"] }
 }
 ```
@@ -122,10 +125,17 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
 - `skills`: omit to load **all** discovered library skills; `[]` disables skills (`--no-skills`); a
   non-empty list of library ids/names or uploaded session skill ids (`<upload_id>/<folder>`)
   restricts the agent to exactly those skills. Unknown ids return `400`.
+- `allow_skill_tools` (boolean, default `false`): controls whether binaries/scripts bundled in the
+  selected skills may execute. The app prepares per-agent runtime copies under
+  `/data/agent-skills/<agent-name>/<skill>/` and passes those paths to Pi via `--skill`. When
+  `false`, execute/setuid bits are stripped from all regular files and `bash` commands referencing
+  skill directories are blocked by the `herdr-chat-skill-tools` Pi extension. When `true`,
+  executable bits are kept (and applied to ELF/`#!` files when the archive lacked modes). See
+  [Skill tool execution policy](#skill-tool-execution-policy).
 - `network` may be omitted; then `network_policy`/`network_allow` or server defaults are used.
 - Returns `{ok, chat_id, workspace_id, tab_id, agent_name, title, created_workspace, network,
-  skills}`. `chat_id` is the Herdr pane id. Chat objects from `/api/state` also include `skills`
-  (selected skill ids).
+  skills, allow_skill_tools}`. `chat_id` is the Herdr pane id. Chat objects from `/api/state` also
+  include `skills` (selected skill ids) and `allow_skill_tools`.
 
 ### `POST /api/teams`
 
@@ -141,12 +151,14 @@ Create a multi-agent session in one workspace. Body:
   "model": "deepseek-v4.1-flash:1214-cloud",
   "network": {"mode": "allowlist", "allow": ["github.com"]},
   "skills": ["code-review", "plan-first"],
+  "allow_skill_tools": false,
   "agents": [
     {"title": "Lead", "agent_name": "lead", "is_master": true,
      "system_prompt": "Coordinate the team and own final delivery."},
     {"title": "Frontend", "agent_name": "frontend",
      "system_prompt": "Own UI files and report results to the master.",
-     "skills": ["code-review"]}
+     "skills": ["code-review"],
+     "allow_skill_tools": true}
   ]
 }
 ```
@@ -156,6 +168,10 @@ Create a multi-agent session in one workspace. Body:
 - Each agent can override `provider`/`model`; otherwise team defaults are used.
 - `skills` at the top level applies to all agents (same semantics as `POST /api/chats`); an agent's
   own `skills` array overrides it for that agent. The response includes `skills` per agent.
+- `allow_skill_tools` at the top level applies to all agents (default `false`); an agent's own
+  `allow_skill_tools` overrides it for that agent. Each agent gets its own runtime skill copy under
+  `/data/agent-skills/<agent-name>/` with that agent's execution policy. The response includes
+  `allow_skill_tools` per agent.
 - Agents get the same network policy (unique proxy token per chat), per-agent `system_prompt`, and
   team env vars. The response returns `{ok, team_id, name, workspace_id, created_workspace,
   master_agent, agents:[{chat_id, pane_id, tab_id, agent_name, title, role, is_master}]}`.
@@ -174,6 +190,27 @@ These endpoints use the shared team token injected as `HERDR_TEAM_TOKEN`; client
   - Delivers `[Team message from <from>]\n<text>` via Herdr `agent.prompt` to each target.
   - Returns `{ok, team_id, team_name, from, to, delivered:[{to, pane_id, ok, error?, code?}]}`.
     401 for missing/unknown token, 403 for unknown sender, 404 for unknown target.
+
+### Skill tool execution policy
+
+- Runtime skill copies are stored under `AGENT_SKILLS_DIR/<agent-name>/<skill>/`
+  (`/data/agent-skills/...`), mounted read-only in the `herdr` container. The library (`./skills` ->
+  `/data/skills`) and session volume (`session-skills` -> `/data/session-skills`) are only mounted in
+  `app`, so agents cannot reach original files with execute bits.
+- `allow_skill_tools=false`: regular files in the runtime copy are `0644` (no execute, setuid,
+  setgid, or sticky bits); directories remain `0755` for traversal/reading `SKILL.md`. The
+  `herdr-chat-skill-tools.ts` extension adds a system-policy note and blocks `bash` tool calls whose
+  command references `/data/agent-skills`, `/data/skills`, or `/data/session-skills`.
+- `allow_skill_tools=true`: executable files are `0755`; non-executable data stays `0644`; ELF
+  binaries and `#!` scripts are made executable even if the uploaded archive lost Unix mode bits.
+- Deleting a chat/workspace removes its `/data/agent-skills/<agent-name>/` runtime directory.
+- **SELinux / stronger isolation:** SELinux is not used here: it is a host-level MAC system,
+  unavailable/unsupported in typical Docker Desktop setups, and labels cannot be chosen dynamically
+  per chat inside a single shared `herdr` container. The permission stripping, read-only mount,
+  hidden originals, and Pi bash guard are practical app-level controls, but a determined root agent
+  could still copy a binary to `/workspace` and chmod it, or inspect another agent's runtime copy.
+  For untrusted/hostile skills use a real execution boundary (per-agent container/VM such as
+  OpenShell or Docker Sandboxes, Landlock/seccomp wrappers, or noexec writable mounts).
 
 ### Other chat actions
 

@@ -11,6 +11,7 @@ src/
   state.rs      persisted chat metadata, policy file writer, snapshot → AppView projection
   skills.rs     SKILL.md discovery/frontmatter parser and skill metadata
 skill_upload.rs  skill archive extraction (zip/tar/tar.gz), template zip, session/library install
+skill_tools.rs   per-agent runtime skill copies, execute-bit policy, cleanup
   usage.rs      Pi JSONL token-usage extraction + ISO8601 timestamp helpers
   config.rs     environment configuration and allowlist normalization
 web/
@@ -45,6 +46,9 @@ Then rebuild the app image: `docker compose build app && docker compose up -d ap
 make serve
 curl -s localhost:3000/api/health
 curl -s localhost:3000/api/skills
+# Create an agent with skill tool execution blocked (default) or allowed:
+curl -s -X POST localhost:3000/api/chats -H 'content-type: application/json' \
+  -d '{"title":"Tool policy test","skills":["code-review"],"allow_skill_tools":false,"network":{"mode":"none"}}'
 # Template + upload smoke test:
 curl -sS -o /tmp/skill-template.zip localhost:3000/api/skills/template
 # session-only upload (not listed by GET /api/skills):
@@ -84,12 +88,17 @@ docker compose exec herdr sh -lc 'curl -sS -m 5 https://example.com'
 - Pi is preconfigured with the Herdr extension and provider `models.json` under
   `/data/pi-agent`, persisted in the `pi-agent` volume. `PI_OFFLINE=1` stops automatic pi.dev
   catalogue/version network calls; the `fd` binary is preinstalled for Pi's find tool.
-- Skills are bind-mounted from `./skills` to `/data/skills` (writable by `app`, read-only in `herdr`);
-  session-only uploads use the `session-skills` volume at `/data/session-skills`. `settings.json`
-  includes `/data/skills` and each agent is started with `--no-skills --skill <selected path>`.
-  Startup pane output lists the loaded skills under `[Skills]`; add `./skills/<name>/SKILL.md` or
-  upload a `.zip`/`.tar`/`.tar.gz` from the creation modal (tick **Save to library for future
-  sessions** to persist it in `./skills`; leave it unchecked for a session-only skill).
+- Skills live in `./skills` (`/data/skills` in `app` only) and, for session-only uploads, in the
+  `session-skills` volume (`/data/session-skills`, `app` only). At creation the app copies selected
+  skills into `agent-skills:/data/agent-skills/<agent-name>/` (read-only in `herdr`) with permissions
+  determined by `allow_skill_tools`; Pi is launched with `--no-skills --skill
+  /data/agent-skills/<agent-name>/<skill>`. Startup pane output lists the loaded skills under
+  `[Skills]` and extensions including `herdr-chat-skill-tools.ts`. Check permissions with
+  `docker exec herdr-chat-herdr-1 find /data/agent-skills -maxdepth 4 -printf '%m %p\n'`; direct
+  execution in `herdr` should fail (`Permission denied`) when tools are blocked and succeed when
+  allowed. Add `./skills/<name>/SKILL.md` or upload a `.zip`/`.tar`/`.tar.gz` from the creation modal
+  (tick **Save to library for future sessions** to persist it in `./skills`; leave it unchecked for
+  a session-only skill).
 
 ## Workspace menu debugging
 

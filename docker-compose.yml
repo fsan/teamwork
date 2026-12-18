@@ -66,13 +66,11 @@ services:
       PI_SKIP_VERSION_CHECK: "1"
       PI_OFFLINE: "1"
       NODE_USE_ENV_PROXY: "1"
-      SKILLS_DIR: /data/skills
-      SESSION_SKILLS_DIR: /data/session-skills
+      AGENT_SKILLS_DIR: /data/agent-skills
       HOME: /root
     volumes:
       - ./workspace:/workspace
-      - ./skills:/data/skills:ro
-      - session-skills:/data/session-skills:ro
+      - agent-skills:/data/agent-skills:ro
       - pi-agent:/data/pi-agent
       - herdr-run:/run/herdr
       - herdr-data:/data/herdr
@@ -94,6 +92,7 @@ services:
       PI_AGENT_DIR: /data/pi-agent
       SKILLS_DIR: /data/skills
       SESSION_SKILLS_DIR: /data/session-skills
+      AGENT_SKILLS_DIR: /data/agent-skills
       DATA_DIR: /data/app
       POLICY_FILE: /data/policy/policies.json
       DEFAULT_CWD: /workspace
@@ -111,6 +110,7 @@ services:
       - pi-agent:/data/pi-agent:ro
       - ./skills:/data/skills
       - session-skills:/data/session-skills
+      - agent-skills:/data/agent-skills
       - policy-data:/data/policy
       - app-data:/data/app
     networks:
@@ -136,3 +136,4 @@ volumes:
   policy-data: {}
   app-data: {}
   session-skills: {}
+  agent-skills: {}

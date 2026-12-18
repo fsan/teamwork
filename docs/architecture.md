@@ -141,6 +141,13 @@
   selects the composer target, double-click or the ⤢ button toggles focus (showing only that pane),
   **Restore layout** clears `maximized`, visibility chips toggle `hidden`, and HTML5 drag-and-drop on
   pane headers rewrites `order`. `Show all panes` clears `hidden`.
+- **Team sidebar grouping and avatars:** `workspaceItems` groups chats sharing a `team_id` under one
+  team parent row (`data-team-id`) with nested member rows (`data-chat-id`, indented in
+  `.team-children`); collapse state is stored in `herdr-chat-collapsed-teams`. Clicking the parent
+  calls `selectTeam`, clearing `hidden`/`maximized` so all panes display. Agent avatar SVGs are
+  generated deterministically from `agent_name` (hash-seeded colors/accessories; team master always
+  gets a tie) and cached in `herdr-chat-avatar-cache-v1` + a memory map; team parent rows use a
+  composite three-bot avatar.
 
 ## Workspace actions
 

@@ -1147,3 +1147,134 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
 }
 .pane-btn:hover { color: var(--text); border-color: rgba(78, 161, 255, 0.5); }
 .team-layout-btn { margin-left: 4px; }
+
+/* ---------- Team sub-items + generated SVG agent avatars ---------- */
+.avatar > svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  border-radius: 50%;
+  pointer-events: none;
+}
+.avatar .status-dot { z-index: 2; }
+
+.team-entry { margin-bottom: 3px; }
+.chat-row.team-row { padding-left: 4px; gap: 8px; }
+.chat-row.team-row .avatar { width: 38px; height: 38px; }
+.chat-row.team-row.team-selected { background: rgba(43, 82, 120, 0.20); }
+.chat-row.team-row.team-selected::before {
+  content: "";
+  position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px;
+  background: rgba(78, 161, 255, 0.58); border-radius: 0 3px 3px 0;
+}
+.team-collapse-btn {
+  width: 18px; height: 30px; padding: 0;
+  border: 0; border-radius: 6px;
+  background: transparent; color: var(--dim);
+  display: grid; place-items: center;
+  cursor: pointer; flex: none;
+}
+.team-collapse-btn:hover { background: var(--panel-3); color: var(--text); }
+.team-collapse-btn .chev { display: inline-block; font-size: 10px; transition: transform 0.15s; }
+.chat-row.team-row.collapsed .team-collapse-btn .chev { transform: rotate(-90deg); }
+.team-title-tag {
+  font-size: 9px; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase;
+  padding: 1px 5px; border-radius: 999px;
+  background: rgba(78, 161, 255, 0.14); color: #9ecbff;
+  flex: none;
+}
+.team-children {
+  display: flex; flex-direction: column; gap: 2px;
+  margin: 0 0 6px 22px;
+  padding-left: 11px;
+  border-left: 1px solid var(--line-soft);
+}
+.chat-row.team-child {
+  padding: 6px 7px;
+  margin-bottom: 0;
+  gap: 8px;
+  border-radius: 10px;
+}
+.chat-row.team-child .avatar { width: 28px; height: 28px; }
+.chat-row.team-child .avatar .status-dot { width: 9px; height: 9px; border-width: 2px; }
+.chat-row.team-child .chat-row-title { font-size: 13px; font-weight: 600; }
+.chat-row.team-child .chat-row-preview { font-size: 11.5px; }
+.chat-row.team-child .chat-row-time { font-size: 10px; }
+.chat-row.team-child .badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: 9.5px; }
+.chat-row.team-child.active::before { top: 7px; bottom: 7px; }
+.role-tag {
+  font-size: 9px; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase;
+  padding: 1px 5px; border-radius: 999px;
+  background: var(--amber-soft); color: #ffd28c;
+  flex: none;
+}
+.team-toggle-avatar { width: 22px; height: 22px; }
+.team-toggle-avatar .status-dot { width: 8px; height: 8px; border-width: 2px; }
+
+/* ---------- Skill picker layout fix (checkbox width + wider description) ---------- */
+.skills-picker {
+  max-height: 360px;
+  overflow-x: hidden;
+}
+.skills-picker-head { flex-wrap: wrap; }
+.skills-tree { gap: 7px; }
+.skill-folder-head { cursor: pointer; }
+.skill-folder-body { padding: 6px 8px 8px 10px; }
+.skill-option {
+  display: grid;
+  grid-template-columns: 15px 15px minmax(0, 1fr);
+  align-items: start;
+  gap: 9px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+.skill-option:hover { background: rgba(255, 255, 255, 0.035); border-color: var(--line); }
+.skill-option input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  min-width: 15px;
+  margin: 2px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  box-shadow: none;
+  transition: none;
+  accent-color: var(--accent);
+  flex: none;
+  cursor: pointer;
+}
+.skill-option input[type="checkbox"]:focus { box-shadow: none; outline: 2px solid var(--accent-soft); outline-offset: 2px; }
+.skill-option-icon { margin-top: 1px; line-height: 1.1; }
+.skill-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  min-width: 0;
+  flex: 1;
+}
+.skill-option-text strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.skill-option-text small {
+  display: block;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.skills-picker .skills-search-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 30px 0 28px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+  font-size: 12px;
+}

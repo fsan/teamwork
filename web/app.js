@@ -148,6 +148,7 @@
   let blockedTerminalFetchedFor = null;
   let searchQuery = '';
   const collapsedWorkspaces = new Set(JSON.parse(localStorage.getItem('herdr-chat-collapsed') || '[]'));
+  const collapsedTeams = new Set(JSON.parse(localStorage.getItem('herdr-chat-collapsed-teams') || '[]'));
   let networkModalChatId = null;
   let terminalModalChatId = null;
   const teamMessages = new Map();
@@ -196,6 +197,8 @@
   let contextMenuWorkspaceId = null;
   let usageWorkspaceId = null;
   let usageData = null;
+  const avatarMemCache = new Map();
+  let avatarDiskCache = null;
 
   // ---------- Utilities ----------
   function escapeHtml(value) {
@@ -377,6 +380,307 @@
     const words = clean.split(/\s+/).filter(Boolean);
     if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
     return (words[0][0] + words[1][0]).toUpperCase();
+  }
+
+  // ---------- Agent avatars ----------
+  const AVATAR_CACHE_KEY = 'herdr-chat-avatar-cache-v1';
+  const AVATAR_CACHE_LIMIT = 300;
+
+  function hashString(value) {
+    const str = String(value ?? '');
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  function seededRandom(seed) {
+    let a = hashString(seed) || 0x9e3779b9;
+    return () => {
+      a ^= a << 13; a >>>= 0;
+      a ^= a >>> 17;
+      a ^= a << 5; a >>>= 0;
+      return a / 4294967296;
+    };
+  }
+
+  function hslColor(h, s, l) {
+    const hue = ((Number(h) % 360) + 360) % 360;
+    return `hsl(${Math.round(hue)}, ${Math.round(s)}%, ${Math.round(l)}%)`;
+  }
+
+  function loadAvatarDiskCache() {
+    if (avatarDiskCache) return avatarDiskCache;
+    avatarDiskCache = {};
+    try {
+      const raw = localStorage.getItem(AVATAR_CACHE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      if (parsed && typeof parsed === 'object') {
+        for (const [key, value] of Object.entries(parsed)) {
+          if (typeof value === 'string' && value.startsWith('<svg')) {
+            avatarDiskCache[key] = value;
+            if (avatarMemCache.size < AVATAR_CACHE_LIMIT) avatarMemCache.set(key, value);
+          }
+        }
+      }
+    } catch {
+      avatarDiskCache = {};
+    }
+    return avatarDiskCache;
+  }
+
+  function persistAvatarCache() {
+    if (!avatarDiskCache) return;
+    try {
+      const keys = Object.keys(avatarDiskCache);
+      if (keys.length > AVATAR_CACHE_LIMIT) {
+        for (const key of keys.slice(0, keys.length - AVATAR_CACHE_LIMIT)) {
+          delete avatarDiskCache[key];
+        }
+      }
+      localStorage.setItem(AVATAR_CACHE_KEY, JSON.stringify(avatarDiskCache));
+    } catch {
+      // localStorage may be unavailable or full; memory cache still works.
+    }
+  }
+
+  function avatarSeedForChat(chat) {
+    return String(chat?.agent_name || chat?.id || chat?.title || 'pi-agent');
+  }
+
+  function agentAvatarCacheKey(chat, master) {
+    return `agent|${avatarSeedForChat(chat)}|${master ? 'lead' : 'member'}`;
+  }
+
+  function avatarSvgFromCache(key, generate) {
+    const memory = avatarMemCache.get(key);
+    if (memory) return memory;
+    const disk = loadAvatarDiskCache();
+    if (typeof disk[key] === 'string') {
+      avatarMemCache.set(key, disk[key]);
+      return disk[key];
+    }
+    const svg = generate();
+    avatarMemCache.set(key, svg);
+    disk[key] = svg;
+    persistAvatarCache();
+    return svg;
+  }
+
+  function generateAgentAvatarSvg(seed, master) {
+    const rand = seededRandom(seed);
+    const h1 = Math.floor(rand() * 360);
+    const h2 = (h1 + 35 + Math.floor(rand() * 95)) % 360;
+    const h3 = (h1 + 170 + Math.floor(rand() * 70)) % 360;
+    const bgA = hslColor(h1, 46, 22);
+    const bgB = hslColor((h1 + 24) % 360, 58, 36);
+    const head = hslColor(h2, 70, 62);
+    const headShade = hslColor(h2, 62, 46);
+    const accent = hslColor(h3, 86, 68);
+    const dark = hslColor(h1, 48, 16);
+    const white = '#f6fbff';
+    const shirt = hslColor((h1 + 12) % 360, 44, 28);
+    const parts = [];
+    parts.push(`<circle cx="32" cy="32" r="32" fill="${bgA}"/>`);
+    parts.push(`<circle cx="32" cy="32" r="30" fill="none" stroke="${bgB}" stroke-width="2.5" opacity="0.8"/>`);
+    const dots = 3 + Math.floor(rand() * 4);
+    for (let i = 0; i < dots; i += 1) {
+      const a = rand() * Math.PI * 2;
+      const r = 21 + rand() * 8;
+      parts.push(`<circle cx="${(32 + Math.cos(a) * r).toFixed(1)}" cy="${(32 + Math.sin(a) * r).toFixed(1)}" r="${(1.2 + rand() * 1.6).toFixed(1)}" fill="${accent}" opacity="0.22"/>`);
+    }
+    // Antenna(s) sit behind the head.
+    const antennaStyle = Math.floor(rand() * 4);
+    if (antennaStyle === 0) {
+      parts.push(`<path d="M32 13 L32 6" stroke="${dark}" stroke-width="2.4" stroke-linecap="round"/><circle cx="32" cy="5" r="3" fill="${accent}"/>`);
+    } else if (antennaStyle === 1) {
+      parts.push(`<path d="M26 13 L21 5 M38 13 L43 5" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/><circle cx="20" cy="4.5" r="2.6" fill="${accent}"/><circle cx="44" cy="4.5" r="2.6" fill="${accent}"/>`);
+    } else if (antennaStyle === 2) {
+      parts.push(`<path d="M32 13 C24 9 40 6 32 3" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/><circle cx="32" cy="2.8" r="2.4" fill="${accent}"/>`);
+    } else {
+      parts.push(`<path d="M32 13 L29.5 8 L34.5 8 L32 3" fill="none" stroke="${accent}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>`);
+    }
+    // Little shoulders / shirt.
+    parts.push(`<path d="M7 64 C9 49 18 44 32 44 C46 44 55 49 57 64 Z" fill="${shirt}"/>`);
+    // Ears / side bolts.
+    parts.push(`<circle cx="12" cy="27" r="4.2" fill="${accent}" stroke="${headShade}" stroke-width="1.4"/><circle cx="52" cy="27" r="4.2" fill="${accent}" stroke="${headShade}" stroke-width="1.4"/>`);
+    // Head: round or rounded-square.
+    const squareHead = rand() < 0.38;
+    if (squareHead) {
+      parts.push(`<rect x="14" y="11" width="36" height="32" rx="13" fill="${head}" stroke="${headShade}" stroke-width="1.8"/>`);
+    } else {
+      parts.push(`<ellipse cx="32" cy="27" rx="19" ry="17" fill="${head}" stroke="${headShade}" stroke-width="1.8"/>`);
+    }
+    parts.push(`<path d="M17 17 Q22 13 28 13" fill="none" stroke="${white}" stroke-width="2" stroke-linecap="round" opacity="0.35"/>`);
+    // Eyes.
+    const eyeStyle = Math.floor(rand() * 6);
+    const eyeY = 25.5;
+    for (const ex of [24.5, 39.5]) {
+      if (eyeStyle === 0) {
+        parts.push(`<circle cx="${ex}" cy="${eyeY}" r="5" fill="${white}"/><circle cx="${(ex + 0.8).toFixed(1)}" cy="${(eyeY + 0.6).toFixed(1)}" r="2.4" fill="${dark}"/><circle cx="${(ex - 1).toFixed(1)}" cy="${(eyeY - 1.2).toFixed(1)}" r="0.9" fill="${white}"/>`);
+      } else if (eyeStyle === 1) {
+        parts.push(`<circle cx="${ex}" cy="${eyeY}" r="3" fill="${dark}"/><circle cx="${(ex - 0.8).toFixed(1)}" cy="${(eyeY - 0.9).toFixed(1)}" r="0.9" fill="${white}"/>`);
+      } else if (eyeStyle === 2) {
+        parts.push(`<path d="M${(ex - 4).toFixed(1)} ${(eyeY + 1).toFixed(1)} Q${ex} ${(eyeY - 3).toFixed(1)} ${(ex + 4).toFixed(1)} ${(eyeY + 1).toFixed(1)}" fill="none" stroke="${dark}" stroke-width="2.4" stroke-linecap="round"/>`);
+      } else if (eyeStyle === 3) {
+        parts.push(`<rect x="${(ex - 3).toFixed(1)}" y="${(eyeY - 3).toFixed(1)}" width="6" height="6" rx="1.2" fill="${dark}"/><rect x="${(ex - 1.8).toFixed(1)}" y="${(eyeY - 2).toFixed(1)}" width="2" height="2" fill="${white}"/>`);
+      } else if (eyeStyle === 4) {
+        parts.push(`<path d="M${(ex - 4).toFixed(1)} ${(eyeY + 1).toFixed(1)} Q${ex} ${(eyeY - 4).toFixed(1)} ${(ex + 4).toFixed(1)} ${(eyeY + 1).toFixed(1)}" fill="none" stroke="${dark}" stroke-width="2.6" stroke-linecap="round"/>`);
+      } else {
+        parts.push(`<circle cx="${ex}" cy="${eyeY}" r="4.2" fill="${white}" stroke="${dark}" stroke-width="1.2"/><circle cx="${ex}" cy="${eyeY}" r="1.8" fill="${dark}"/>`);
+      }
+    }
+    // Eyebrows.
+    if (rand() < 0.55) {
+      const browLift = (rand() - 0.5) * 2.5;
+      parts.push(`<path d="M20 ${(20.5 + browLift).toFixed(1)} L28 ${(20.5 - browLift).toFixed(1)} M36 ${(20.5 - browLift).toFixed(1)} L44 ${(20.5 + browLift).toFixed(1)}" stroke="${dark}" stroke-width="2" stroke-linecap="round"/>`);
+    }
+    // Accessories: glasses, monocle, mustache, freckles.
+    const hasHat = rand() < 0.36;
+    const useMonocle = !hasHat && rand() < 0.18;
+    const glassesRoll = rand();
+    if (!useMonocle && glassesRoll < 0.4) {
+      const style = Math.floor(rand() * 3);
+      if (style === 0) {
+        parts.push(`<g fill="none" stroke="${dark}" stroke-width="2"><circle cx="24.5" cy="25.5" r="6.2"/><circle cx="39.5" cy="25.5" r="6.2"/><path d="M30.7 25.5 L33.3 25.5 M18.3 25.5 L14 24 M45.7 25.5 L50 24"/></g>`);
+      } else if (style === 1) {
+        parts.push(`<g fill="none" stroke="${dark}" stroke-width="2"><rect x="17.5" y="20.5" width="14" height="10" rx="2.4"/><rect x="32.5" y="20.5" width="14" height="10" rx="2.4"/><path d="M31.5 25.5 L32.5 25.5 M17.5 24 L14 23 M46.5 24 L50 23"/></g>`);
+      } else {
+        parts.push(`<g fill="${dark}" opacity="0.92"><rect x="17" y="21" width="15" height="9.5" rx="3"/><rect x="32" y="21" width="15" height="9.5" rx="3"/><path d="M31 25 L32 25" stroke="${dark}" stroke-width="2.5"/></g><path d="M20 23.5 L25 22.5 M35 23.5 L40 22.5" stroke="${white}" stroke-width="1.2" opacity="0.5"/>`);
+      }
+    }
+    if (useMonocle) {
+      parts.push(`<circle cx="39.5" cy="25.5" r="6.5" fill="none" stroke="${accent}" stroke-width="2.2"/><path d="M46 28 Q50 36 43 43" fill="none" stroke="${accent}" stroke-width="1.4" opacity="0.85"/><path d="M22 23.5 L27 22.5" stroke="${dark}" stroke-width="1.8" stroke-linecap="round"/>`);
+    }
+    if (rand() < 0.26) {
+      parts.push(`<path d="M32 31.5 C28 29 23 30 21 33 C25 34 29 33 32 32 C35 33 39 34 43 33 C41 30 36 29 32 31.5 Z" fill="${dark}" opacity="0.9"/>`);
+    }
+    if (rand() < 0.32) {
+      parts.push(`<g fill="${accent}" opacity="0.45"><circle cx="18" cy="33" r="1.1"/><circle cx="21" cy="34.5" r="1"/><circle cx="43" cy="34.5" r="1"/><circle cx="46" cy="33" r="1.1"/></g>`);
+    }
+    // Mouth.
+    const mouthStyle = Math.floor(rand() * 7);
+    const mouthY = 35;
+    if (mouthStyle === 0) {
+      parts.push(`<path d="M26 ${mouthY} Q32 ${mouthY + 5} 38 ${mouthY}" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/>`);
+    } else if (mouthStyle === 1) {
+      parts.push(`<path d="M26 ${mouthY} Q29 ${mouthY + 3.5} 32 ${mouthY} Q35 ${mouthY + 3.5} 38 ${mouthY}" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/>`);
+    } else if (mouthStyle === 2) {
+      parts.push(`<path d="M27 ${mouthY + 1} L37 ${mouthY + 1}" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/>`);
+    } else if (mouthStyle === 3) {
+      parts.push(`<ellipse cx="32" cy="${mouthY + 1.5}" rx="2.6" ry="3.3" fill="${dark}"/>`);
+    } else if (mouthStyle === 4) {
+      parts.push(`<path d="M26 ${mouthY} Q32 ${mouthY + 5} 38 ${mouthY} Z" fill="${dark}"/><path d="M27.5 ${mouthY + 1.2} L36.5 ${mouthY + 1.2} L35 ${mouthY + 2.8} L29 ${mouthY + 2.8} Z" fill="${white}" opacity="0.9"/>`);
+    } else if (mouthStyle === 5) {
+      parts.push(`<path d="M26 ${mouthY} Q32 ${mouthY + 5} 38 ${mouthY}" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/><path d="M30 ${mouthY + 3} Q32 ${mouthY + 6} 34 ${mouthY + 3} Z" fill="#ef6b7a"/>`);
+    } else {
+      parts.push(`<path d="M26 ${mouthY + 1} Q29 ${mouthY - 1.5} 32 ${mouthY + 0.6} Q35 ${mouthY + 2.5} 38 ${mouthY + 0.5}" fill="none" stroke="${dark}" stroke-width="2.2" stroke-linecap="round"/>`);
+    }
+    // Headwear or headphones.
+    if (!hasHat && rand() < 0.24) {
+      parts.push(`<path d="M15 22 Q32 -1 49 22" fill="none" stroke="${dark}" stroke-width="3.5" stroke-linecap="round"/><rect x="9" y="20" width="8" height="13" rx="3" fill="${accent}" stroke="${dark}" stroke-width="1.4"/><rect x="47" y="20" width="8" height="13" rx="3" fill="${accent}" stroke="${dark}" stroke-width="1.4"/>`);
+    } else if (hasHat) {
+      const hatStyle = Math.floor(rand() * 5);
+      if (hatStyle === 0) {
+        parts.push(`<path d="M32 2 L22 15 L42 15 Z" fill="${accent}" stroke="${dark}" stroke-width="1.4" stroke-linejoin="round"/><path d="M28 9 L35 9 M26 12 L39 12" stroke="${white}" stroke-width="1.4" opacity="0.65"/><circle cx="32" cy="2" r="2.4" fill="${white}"/>`);
+      } else if (hatStyle === 1) {
+        parts.push(`<rect x="21" y="1.5" width="22" height="11" rx="2.5" fill="${dark}"/><rect x="16" y="11" width="32" height="3.2" rx="1.6" fill="${dark}"/><rect x="21" y="8.5" width="22" height="3" fill="${accent}"/>`);
+      } else if (hatStyle === 2) {
+        parts.push(`<path d="M17 15 Q32 0 47 15 Z" fill="${accent}" stroke="${dark}" stroke-width="1.4"/><rect x="17" y="13" width="30" height="4" rx="2" fill="${dark}" opacity="0.75"/><circle cx="32" cy="2.5" r="2.6" fill="${white}"/>`);
+      } else if (hatStyle === 3) {
+        parts.push(`<path d="M18 15 Q18 4 33 3 Q44 3 46 13 L52 14 L46 17 L18 16 Z" fill="${accent}" stroke="${dark}" stroke-width="1.4" stroke-linejoin="round"/><circle cx="33" cy="3.5" r="2.2" fill="${dark}"/>`);
+      } else {
+        parts.push(`<path d="M17 15 Q32 1 47 15 Z" fill="${accent}" stroke="${dark}" stroke-width="1.4"/><rect x="17" y="13" width="30" height="4" rx="2" fill="${dark}" opacity="0.75"/><path d="M32 2 L32 -0.5" stroke="${dark}" stroke-width="1.6"/><path d="M22 0 Q32 -4 42 0" fill="none" stroke="${white}" stroke-width="2" stroke-linecap="round"/>`);
+      }
+    }
+    // Lead tie is always visible on the team master.
+    if (master) {
+      parts.push(`<path d="M25 44 L32 49 L39 44 L36 42 L28 42 Z" fill="${white}" opacity="0.95"/>`);
+      parts.push(`<path d="M32 47 L28.5 49 L26.5 57 L32 61 L37.5 57 L35.5 49 Z" fill="${accent}" stroke="${dark}" stroke-width="1.2" stroke-linejoin="round"/>`);
+      parts.push(`<path d="M28 51 L36 51 M27.5 54.5 L36.5 54.5" stroke="${dark}" stroke-width="1.2" opacity="0.55"/>`);
+    } else if (rand() < 0.22) {
+      parts.push(`<path d="M32 47 L25 43 L25 51 Z M32 47 L39 43 L39 51 Z" fill="${accent}" stroke="${dark}" stroke-width="1.2" stroke-linejoin="round"/><circle cx="32" cy="47" r="2.1" fill="${dark}"/>`);
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false">${parts.join('')}</svg>`;
+  }
+
+  function agentAvatarSvg(chat, opts = {}) {
+    const master = Boolean(opts.master ?? (chat?.team_role === 'master'));
+    const key = agentAvatarCacheKey(chat, master);
+    return avatarSvgFromCache(key, () => generateAgentAvatarSvg(key, master));
+  }
+
+  function generateTeamAvatarSvg(seed, memberSeeds, hasLead) {
+    const rand = seededRandom(seed);
+    const h1 = Math.floor(rand() * 360);
+    const bgA = hslColor(h1, 44, 20);
+    const bgB = hslColor((h1 + 28) % 360, 58, 36);
+    const dark = hslColor(h1, 48, 14);
+    const white = '#f6fbff';
+    const hueFor = (value) => hashString(value) % 360;
+    const centerSeed = memberSeeds[0] || seed;
+    const leftSeed = memberSeeds[1] || `${seed}-left`;
+    const rightSeed = memberSeeds[2] || `${seed}-right`;
+    const centerHue = hueFor(centerSeed);
+    const leftHue = hueFor(leftSeed);
+    const rightHue = hueFor(rightSeed);
+    const parts = [];
+    parts.push(`<circle cx="32" cy="32" r="32" fill="${bgA}"/>`);
+    parts.push(`<circle cx="32" cy="32" r="30" fill="none" stroke="${bgB}" stroke-width="2.5" opacity="0.8"/>`);
+    for (let i = 0; i < 5; i += 1) {
+      const a = rand() * Math.PI * 2;
+      const r = 21 + rand() * 8;
+      parts.push(`<circle cx="${(32 + Math.cos(a) * r).toFixed(1)}" cy="${(32 + Math.sin(a) * r).toFixed(1)}" r="${(1.2 + rand() * 1.4).toFixed(1)}" fill="${hslColor(centerHue, 70, 65)}" opacity="0.25"/>`);
+    }
+    const miniBot = (cx, cy, r, hue, front = false) => {
+      const head = hslColor(hue, 70, 62);
+      const shade = hslColor(hue, 62, 44);
+      const accent = hslColor((hue + 160) % 360, 86, 68);
+      const eyeR = Math.max(1.3, r * 0.13);
+      const eyeDx = r * 0.34;
+      const bot = [];
+      bot.push(`<path d="M${cx} ${(cy - r + 1).toFixed(1)} L${cx} ${(cy - r - 4).toFixed(1)}" stroke="${dark}" stroke-width="2" stroke-linecap="round"/><circle cx="${cx}" cy="${(cy - r - 4.5).toFixed(1)}" r="${Math.max(1.6, r * 0.15).toFixed(1)}" fill="${accent}"/>`);
+      if (front && hasLead) {
+        bot.push(`<path d="M${(cx - 8).toFixed(1)} 64 Q${(cx - 4).toFixed(1)} 51 ${cx} 51 Q${(cx + 4).toFixed(1)} 51 ${(cx + 8).toFixed(1)} 64 Z" fill="${hslColor(h1, 44, 28)}"/>`);
+      }
+      bot.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="${head}" stroke="${shade}" stroke-width="1.4"/>`);
+      bot.push(`<circle cx="${(cx - r * 1.08).toFixed(1)}" cy="${cy}" r="${Math.max(1.6, r * 0.18).toFixed(1)}" fill="${accent}"/><circle cx="${(cx + r * 1.08).toFixed(1)}" cy="${cy}" r="${Math.max(1.6, r * 0.18).toFixed(1)}" fill="${accent}"/>`);
+      bot.push(`<circle cx="${(cx - eyeDx).toFixed(1)}" cy="${(cy - r * 0.08).toFixed(1)}" r="${eyeR.toFixed(1)}" fill="${dark}"/><circle cx="${(cx + eyeDx).toFixed(1)}" cy="${(cy - r * 0.08).toFixed(1)}" r="${eyeR.toFixed(1)}" fill="${dark}"/>`);
+      bot.push(`<path d="M${(cx - r * 0.28).toFixed(1)} ${(cy + r * 0.32).toFixed(1)} Q${cx} ${(cy + r * 0.58).toFixed(1)} ${(cx + r * 0.28).toFixed(1)} ${(cy + r * 0.32).toFixed(1)}" fill="none" stroke="${dark}" stroke-width="${Math.max(1, r * 0.1).toFixed(1)}" stroke-linecap="round"/>`);
+      if (!front && rand() < 0.35) {
+        bot.push(`<g fill="none" stroke="${dark}" stroke-width="1.2"><circle cx="${(cx - eyeDx).toFixed(1)}" cy="${(cy - r * 0.08).toFixed(1)}" r="${(eyeR * 1.7).toFixed(1)}"/><circle cx="${(cx + eyeDx).toFixed(1)}" cy="${(cy - r * 0.08).toFixed(1)}" r="${(eyeR * 1.7).toFixed(1)}"/><path d="M${(cx - eyeDx * 0.5).toFixed(1)} ${(cy - r * 0.08).toFixed(1)} L${(cx + eyeDx * 0.5).toFixed(1)} ${(cy - r * 0.08).toFixed(1)}"/></g>`);
+      }
+      return `<g>${bot.join('')}</g>`;
+    };
+    parts.push(miniBot(16, 25, 10.5, leftHue, false));
+    parts.push(miniBot(48, 25, 10.5, rightHue, false));
+    parts.push(miniBot(32, 33, 14.5, centerHue, true));
+    if (hasLead) {
+      parts.push(`<path d="M25 47 L32 52 L39 47 L36 45 L28 45 Z" fill="${white}" opacity="0.95"/>`);
+      parts.push(`<path d="M32 50 L28.8 52 L27 59 L32 62 L37 59 L35.2 52 Z" fill="${hslColor((centerHue + 160) % 360, 86, 64)}" stroke="${dark}" stroke-width="1.1" stroke-linejoin="round"/>`);
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false">${parts.join('')}</svg>`;
+  }
+
+  function teamAvatarSvg(teamId, teamName, members = []) {
+    const master = members.find((m) => m.team_role === 'master');
+    const ordered = [...(master ? [master] : []), ...members.filter((m) => m !== master)];
+    const seeds = ordered.map((m) => avatarSeedForChat(m));
+    if (!seeds.length) seeds.push(String(teamId || teamName || 'team'));
+    const key = `team|${teamId || teamName || ''}|${teamName || ''}|${seeds.slice(0, 3).join(',')}`;
+    return avatarSvgFromCache(key, () => generateTeamAvatarSvg(key, seeds, Boolean(master)));
+  }
+
+  function avatarHtmlForChat(chat, opts = {}) {
+    const tag = opts.tag || 'div';
+    const classes = ['avatar'];
+    if (opts.small) classes.push('small');
+    if (opts.large) classes.push('large');
+    const svg = agentAvatarSvg(chat, { master: chat?.team_role === 'master' });
+    const dot = opts.dot === false ? '' : `<span class="status-dot ${escapeHtml(chat?.status || 'unknown')}"></span>`;
+    return `<${tag} class="${classes.join(' ')}">${svg}${dot}</${tag}>`;
   }
 
   function selectedChat() {
@@ -620,7 +924,7 @@
         const sessionOnly = skill.saved === false;
         const checked = selected.has(skill.id);
         const leaf = skillLabel(skill.id);
-        return `<label class="skill-option" title="${escapeHtml(desc)}">
+        return `<label class="skill-option">
           <input type="checkbox" value="${escapeHtml(skill.id)}" ${checked ? 'checked' : ''}>
           <span class="skill-option-icon">📄</span>
           <span class="skill-option-text">
@@ -832,9 +1136,89 @@
     return groups;
   }
 
+  function chatBadgeHtml(chat) {
+    if (chat.status === 'blocked') return '<span class="badge blocked">!</span>';
+    if (chat.status === 'done') return '<span class="badge done">✓</span>';
+    if (chat.status === 'working' || chat.status === 'starting') return '<span class="spinner small"></span>';
+    if (chat.status === 'idle') return '<span class="badge">π</span>';
+    return '';
+  }
+
+  function aggregateTeamStatus(members) {
+    if (!members || !members.length) return 'unknown';
+    const statuses = members.map((m) => m.status || 'unknown');
+    if (statuses.includes('blocked')) return 'blocked';
+    if (statuses.includes('working') || statuses.includes('starting')) return 'working';
+    if (statuses.includes('done')) return 'done';
+    if (statuses.includes('idle')) return 'idle';
+    return statuses[0];
+  }
+
+  function teamBadgeHtml(status, count) {
+    if (status === 'blocked') return '<span class="badge blocked">!</span>';
+    if (status === 'done') return '<span class="badge done">✓</span>';
+    if (status === 'working' || status === 'starting') return '<span class="spinner small"></span>';
+    return `<span class="badge" title="${count} agent${count === 1 ? '' : 's'} in this team">${count}</span>`;
+  }
+
+  function workspaceItems(chats) {
+    const items = [];
+    const teamMap = new Map();
+    for (const chat of chats) {
+      if (chat.team_id) {
+        let entry = teamMap.get(chat.team_id);
+        if (!entry) {
+          entry = {
+            type: 'team',
+            teamId: chat.team_id,
+            name: chat.team_name || 'Agent team',
+            members: [],
+          };
+          teamMap.set(chat.team_id, entry);
+          items.push(entry);
+        }
+        entry.members.push(chat);
+      } else {
+        items.push({ type: 'chat', chat });
+      }
+    }
+    return items;
+  }
+
+  function chatRowHtml(chat, opts = {}) {
+    const child = Boolean(opts.child);
+    const active = chat.id === selectedId ? 'active' : '';
+    const lastMs = chat.last_activity_ms || chat.created_at;
+    const preview = chat.preview || (chat.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet');
+    const badge = chatBadgeHtml(chat);
+    const roleTag = child && chat.team_role === 'master'
+      ? '<span class="role-tag lead" title="Team lead (master)">lead</span>'
+      : '';
+    const teamTag = !child && chat.team_id
+      ? `<span class="team-tag" title="${chat.team_role === 'master' ? 'Team master' : 'Team member'} · ${escapeHtml(chat.team_name || 'Team')}">${chat.team_role === 'master' ? '👑' : '👥'}</span>`
+      : '';
+    return `<div class="chat-row ${child ? 'team-child' : ''} ${active}" data-chat-id="${escapeHtml(chat.id)}" role="listitem" tabindex="0">
+      ${avatarHtmlForChat(chat, { small: child })}
+      <div class="chat-row-main">
+        <div class="chat-row-top">
+          <span class="chat-row-title">${escapeHtml(chat.title)}</span>
+          ${roleTag}
+          <span class="chat-row-time">${escapeHtml(relativeTime(lastMs))}</span>
+        </div>
+        <div class="chat-row-bottom">
+          <span class="chat-row-preview ${chat.status === 'done' ? 'unread' : ''}">${escapeHtml(preview)}</span>
+          ${badge}
+          ${teamTag}
+          <span class="net-tag" title="${escapeHtml(networkLabel(chat.network))}">${networkIcon(chat.network)}</span>
+        </div>
+      </div>
+    </div>`;
+  }
+
   function workspaceGroupHtml(group) {
     const collapsed = collapsedWorkspaces.has(group.id);
     const archived = Boolean(group.archived);
+    const current = selectedChat();
     const chunks = [];
     chunks.push(`<div class="workspace-group ${collapsed ? 'collapsed' : ''} ${archived ? 'archived' : ''}" data-ws="${escapeHtml(group.id)}">`);
     chunks.push(`<div class="workspace-head" data-ws-toggle="${escapeHtml(group.id)}" title="Right-click for workspace actions">
@@ -844,32 +1228,48 @@
       <button type="button" class="ws-menu-btn" data-ws-menu="${escapeHtml(group.id)}" title="Workspace actions" aria-label="Workspace actions">⋯</button>
     </div>`);
     chunks.push('<div class="workspace-chats">');
-    for (const chat of group.chats) {
-      const active = chat.id === selectedId ? 'active' : '';
-      const lastMs = chat.last_activity_ms || chat.created_at;
-      const preview = chat.preview || (chat.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet');
-      let badge = '';
-      if (chat.status === 'blocked') badge = '<span class="badge blocked">!</span>';
-      else if (chat.status === 'done') badge = '<span class="badge done">✓</span>';
-      else if (chat.status === 'working' || chat.status === 'starting') badge = '<span class="spinner small"></span>';
-      else if (chat.status === 'idle') badge = '<span class="badge">π</span>';
-      chunks.push(`<div class="chat-row ${active}" data-chat-id="${escapeHtml(chat.id)}" role="listitem" tabindex="0">
-        <div class="avatar">${escapeHtml(initials(chat.title))}
-          <span class="status-dot ${escapeHtml(chat.status || 'unknown')}"></span>
-        </div>
-        <div class="chat-row-main">
-          <div class="chat-row-top">
-            <span class="chat-row-title">${escapeHtml(chat.title)}</span>
-            <span class="chat-row-time">${escapeHtml(relativeTime(lastMs))}</span>
+    for (const item of workspaceItems(group.chats)) {
+      if (item.type === 'chat') {
+        chunks.push(chatRowHtml(item.chat));
+        continue;
+      }
+      const members = item.members;
+      const isCollapsed = collapsedTeams.has(item.teamId);
+      const selectedTeam = Boolean(current && current.team_id === item.teamId);
+      const master = members.find((m) => m.team_role === 'master') || members[0] || null;
+      const lastMs = Math.max(...members.map((m) => Number(m.last_activity_ms || m.created_at || 0)), 0);
+      const agg = aggregateTeamStatus(members);
+      const workingCount = members.filter((m) => m.status === 'working' || m.status === 'starting').length;
+      const blockedCount = members.filter((m) => m.status === 'blocked').length;
+      const doneCount = members.filter((m) => m.status === 'done').length;
+      let activity = 'all idle';
+      if (blockedCount) activity = `${blockedCount} blocked`;
+      else if (workingCount) activity = `${workingCount} working`;
+      else if (doneCount) activity = `${doneCount} done`;
+      else if (!members.some((m) => (m.status || 'unknown') === 'idle')) activity = statusText(master || members[0] || {});
+      const leadPart = master ? ` · lead: ${master.title}` : '';
+      const preview = `${members.length} agent${members.length === 1 ? '' : 's'}${leadPart} · ${activity}`;
+      chunks.push(`<div class="team-entry" data-team-entry="${escapeHtml(item.teamId)}">
+        <div class="chat-row team-row ${selectedTeam ? 'team-selected' : ''} ${isCollapsed ? 'collapsed' : ''}" data-team-id="${escapeHtml(item.teamId)}" role="listitem" tabindex="0">
+          <button type="button" class="team-collapse-btn" data-team-collapse="${escapeHtml(item.teamId)}" title="${isCollapsed ? 'Expand team members' : 'Collapse team members'}" aria-expanded="${isCollapsed ? 'false' : 'true'}" aria-label="${isCollapsed ? 'Expand' : 'Collapse'} team members"><span class="chev">▾</span></button>
+          <div class="avatar team-avatar">${teamAvatarSvg(item.teamId, item.name, members)}<span class="status-dot ${escapeHtml(agg)}"></span></div>
+          <div class="chat-row-main">
+            <div class="chat-row-top">
+              <span class="chat-row-title">${escapeHtml(item.name)}</span>
+              <span class="team-title-tag">team</span>
+              <span class="chat-row-time">${escapeHtml(relativeTime(lastMs))}</span>
+            </div>
+            <div class="chat-row-bottom">
+              <span class="chat-row-preview">${escapeHtml(preview)}</span>
+              ${teamBadgeHtml(agg, members.length)}
+              <span class="net-tag" title="${escapeHtml(networkLabel(master?.network))}">${networkIcon(master?.network)}</span>
+            </div>
           </div>
-          <div class="chat-row-bottom">
-            <span class="chat-row-preview ${chat.status === 'done' ? 'unread' : ''}">${escapeHtml(preview)}</span>
-            ${badge}
-            ${chat.team_id ? `<span class="team-tag" title="${chat.team_role === 'master' ? 'Team master' : 'Team member'} · ${escapeHtml(chat.team_name || 'Team')}">${chat.team_role === 'master' ? '👑' : '👥'}</span>` : ''}
-            <span class="net-tag" title="${escapeHtml(networkLabel(chat.network))}">${networkIcon(chat.network)}</span>
-          </div>
-        </div>
-      </div>`);
+        </div>`);
+      if (!isCollapsed) {
+        chunks.push(`<div class="team-children" role="group" aria-label="${escapeHtml(item.name)} members">${members.map((m) => chatRowHtml(m, { child: true })).join('')}</div>`);
+      }
+      chunks.push('</div>');
     }
     chunks.push('</div></div>');
     return chunks.join('');
@@ -936,6 +1336,23 @@
     }
   }
 
+  function selectTeam(teamId) {
+    const members = state.chats.filter((c) => c.team_id === teamId);
+    if (!members.length) return;
+    const layout = teamLayout(teamId, members);
+    layout.hidden = [];
+    layout.maximized = null;
+    saveTeamLayout(teamId, layout);
+    if (collapsedTeams.delete(teamId)) {
+      localStorage.setItem('herdr-chat-collapsed-teams', JSON.stringify([...collapsedTeams]));
+    }
+    const current = selectedChat();
+    const target = current && current.team_id === teamId
+      ? current
+      : (members.find((m) => m.team_role === 'master') || members[0]);
+    selectChat(target.id);
+  }
+
   // ---------- Main chat view ----------
   function renderMain() {
     const chat = selectedChat();
@@ -949,7 +1366,8 @@
     els.chatView.classList.remove('hidden');
 
     els.chatTitle.textContent = chat.title;
-    els.chatAvatar.textContent = initials(chat.title);
+    els.chatAvatar.innerHTML = agentAvatarSvg(chat, { master: chat.team_role === 'master' });
+    els.chatAvatar.title = chat.team_role === 'master' ? 'Team lead avatar' : 'Agent avatar';
     els.statusPill.className = `status-pill ${chat.status}`;
     els.statusPill.textContent = statusText(chat);
     const metaParts = [
@@ -1189,8 +1607,8 @@
           const isHidden = hidden.has(m.id);
           const isMaster = m.team_role === 'master';
           return `<button type="button" class="team-toggle ${isHidden ? 'off' : 'on'} ${m.id === chat.id ? 'active' : ''}" data-team-toggle="${escapeHtml(m.id)}" title="${isHidden ? 'Show' : 'Hide'} ${escapeHtml(m.title)} pane">
-            <span class="dot ${escapeHtml(m.status || 'unknown')}"></span>
-            ${isMaster ? '👑' : '👥'} ${escapeHtml(m.title)}
+            <span class="avatar team-toggle-avatar">${agentAvatarSvg(m, { master: isMaster })}<span class="status-dot ${escapeHtml(m.status || 'unknown')}"></span></span>
+            ${escapeHtml(m.title)}
             <span class="team-toggle-eye">${isHidden ? 'show' : 'hide'}</span>
           </button>`;
         }).join('')}
@@ -1215,7 +1633,7 @@
         <header class="team-pane-head">
           <div class="team-pane-title">
             <span class="team-drag-handle" data-team-drag-handle title="${isMaximized ? 'Restore the layout to drag panes' : 'Drag to reorder panes'}">⋮⋮</span>
-            <span class="avatar small">${escapeHtml(initials(m.title))}<span class="status-dot ${escapeHtml(m.status || 'unknown')}"></span></span>
+            ${avatarHtmlForChat(m, { tag: 'span', small: true })}
             <span class="team-pane-name">${escapeHtml(m.title)}</span>
             <span class="role-badge ${isMaster ? 'master' : ''}">${isMaster ? 'MASTER' : 'member'}</span>
             ${m.skills?.length ? `<span class="skill-badge" title="Skills: ${escapeHtml(m.skills.join(', '))}">🧩 ${escapeHtml(m.skills.map(skillLabel).join(', '))}</span>` : ''}
@@ -2732,6 +3150,22 @@
         renderSidebar();
         return;
       }
+      const collapseBtn = event.target.closest('[data-team-collapse]');
+      if (collapseBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const teamId = collapseBtn.getAttribute('data-team-collapse');
+        if (collapsedTeams.has(teamId)) collapsedTeams.delete(teamId);
+        else collapsedTeams.add(teamId);
+        localStorage.setItem('herdr-chat-collapsed-teams', JSON.stringify([...collapsedTeams]));
+        renderSidebar();
+        return;
+      }
+      const teamRow = event.target.closest('[data-team-id]');
+      if (teamRow) {
+        selectTeam(teamRow.getAttribute('data-team-id'));
+        return;
+      }
       const row = event.target.closest('[data-chat-id]');
       if (row) {
         selectChat(row.getAttribute('data-chat-id'));
@@ -2739,6 +3173,12 @@
     });
     els.chatList.addEventListener('keydown', (event) => {
       if (event.key !== 'Enter' && event.key !== ' ') return;
+      const teamRow = event.target.closest('[data-team-id]');
+      if (teamRow && !event.target.closest('button')) {
+        event.preventDefault();
+        selectTeam(teamRow.getAttribute('data-team-id'));
+        return;
+      }
       const row = event.target.closest('[data-chat-id]');
       if (row) {
         event.preventDefault();

@@ -10,9 +10,13 @@ control **each agent's internet access independently** through an allowlist-enfo
 
 You can also create **multi-agent teams**: one session with several Pi agents in togglable panes,
 per-agent system prompts, a designated **master/main agent**, and built-in `team_message` /
-`team_roster` tools so agents can coordinate with each other. Team panes can be shown/hidden,
-double-clicked to focus one pane, restored to the original layout, and reordered by drag-and-drop;
-the layout is remembered per team in the browser.
+`team_roster` tools so agents can coordinate with each other. In the sidebar, each team is a parent
+item with its agents nested underneath; clicking the team item shows all panes and expands the team,
+while clicking a nested agent targets that member. Team panes can be shown/hidden, double-clicked to
+focus one pane, restored to the original layout, and reordered by drag-and-drop; the layout is
+remembered per team in the browser. Agents get deterministic, cached SVG robot avatars with
+per-agent colors and funny accessories (glasses, hats, mustaches, monocles, headphones, bowties,
+and a tie for the team lead).
 
 Creation modals support **saved agent and team templates**, **settings** (defaults for new agents
 and skill-library management), and **image attachments** (PNG, JPEG, GIF, WebP, BMP, AVIF) that
@@ -291,6 +295,12 @@ so coordination uses the same supported Herdr path as user chat messages.
   (`herdr-chat-team-layout`, migrating the older `herdr-chat-team-hidden`). Double-click/⤢ toggles
   the focused pane, drag-and-drop reorders `order` using HTML5 drag events, visibility chips update
   `hidden`, and **Restore layout** clears `maximized` while preserving hidden panes and order.
+  Collapsed team groups in the sidebar are stored under `herdr-chat-collapsed-teams`. Clicking a team
+  row clears hidden/maximized state for that team and selects a member so all panes are visible.
+- **Agent avatars:** inline SVGs are generated deterministically from the agent name (team lead role
+  forces a tie; other accessories and colors vary by hash), cached in memory and in localStorage
+  under `herdr-chat-avatar-cache-v1` (capped at 300 entries). Team parent rows use a composite
+  three-bot avatar seeded by the team and its members.
 
 ### Internet access control
 

@@ -3,11 +3,19 @@ SHELL := /bin/bash
 
 .PHONY: help build serve down logs ps restart clean clear test check
 
+# Build/start options:
+#   make CACHE=0 build            # disable Docker build cache
+#   make RECREATE=1 serve         # force-recreate containers on start
+CACHE ?= 1
+RECREATE ?= 0
+BUILD_FLAGS := $(if $(filter 0,$(CACHE)),--no-cache,)
+RECREATE_FLAGS := $(if $(filter 1,$(RECREATE)),--force-recreate,)
+
 help:
 	@echo "Stormo — web UI for Pi agents running inside Herdr"
 	@echo ""
 	@echo "  make build    Build all Docker images"
-	@echo "  make serve    Start the stack (builds if needed) in the background"
+	@echo "  make serve    Build and start the stack in the background"
 	@echo "  make down     Stop and remove the stack"
 	@echo "  make logs     Follow logs from all services"
 	@echo "  make ps       Show service status"
@@ -15,13 +23,16 @@ help:
 	@echo "  make clear    Stop stack, delete all volumes and built images (fresh start)"
 	@echo "  make clean    Alias for make clear"
 	@echo ""
+	@echo "  make CACHE=0 build    Rebuild images without Docker build cache"
+	@echo "  make RECREATE=1 serve Force-recreate containers when starting"
+	@echo ""
 	@echo "Open http://localhost:$${PORT:-3000} after make serve."
 
 build:
-	docker compose build
+	docker compose build $(BUILD_FLAGS)
 
-serve:
-	docker compose up -d --build
+serve: build
+	docker compose up -d $(RECREATE_FLAGS)
 	@echo ""
 	@echo "Stormo is starting at http://localhost:$${PORT:-3000}"
 	@echo "Run 'make logs' to follow startup, or 'make ps' to check health."

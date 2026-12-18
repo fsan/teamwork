@@ -20,7 +20,10 @@ and a tie for the team lead).
 
 Creation modals support **saved agent and team templates**, **settings** (defaults for new agents
 and skill-library management), and **image attachments** (PNG, JPEG, GIF, WebP, BMP, AVIF) that
-both the user and agents can view in the conversation. Pi's **skills** are supported out of the box:
+both the user and agents can view in the conversation. Each agent chat can switch between properly
+rendered **Markdown** (headings, lists, task lists, code blocks, blockquotes, tables, links, inline
+images, bold/italic/strikethrough) and **plain text**; the toggle is in the chat header and in each
+team pane header, and the choice is remembered per agent in browser localStorage. Pi's **skills** are supported out of the box:
 skills live in `./skills/` (mounted at `/data/skills` in the app), can be downloaded as a template or
 uploaded as `.zip`/`.tar`/`.tar.gz`, and the creation UI offers a fuzzy-searchable, folder-style
 picker that starts with **no skills selected**. Each agent/team also has a flag controlling whether
@@ -301,6 +304,12 @@ so coordination uses the same supported Herdr path as user chat messages.
   forces a tie; other accessories and colors vary by hash), cached in memory and in localStorage
   under `herdr-chat-avatar-cache-v1` (capped at 300 entries). Team parent rows use a composite
   three-bot avatar seeded by the team and its members.
+- **Message rendering:** `renderMarkdown` parses headings, nested/task lists, fenced code blocks,
+  blockquotes, horizontal rules, tables with alignment, inline code, links, images, autolinks, bare
+  URLs, emphasis, and strikethrough; raw HTML is escaped and `javascript:`/`data:` link targets are
+  rejected. `renderChatText` wraps output in `.md-body` (markdown) or `.msg-plain` (escaped plain
+  text). Per-agent modes live in localStorage under `herdr-chat-render-modes`; default is markdown.
+  The chat header `renderModeBtn` and each team pane's `data-render-toggle` button switch modes.
 
 ### Internet access control
 

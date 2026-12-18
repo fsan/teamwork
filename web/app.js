@@ -15,6 +15,7 @@
     chatView: $('chatView'),
     backBtn: $('backBtn'),
     chatAvatar: $('chatAvatar'),
+    renderModeBtn: $('renderModeBtn'),
     chatTitle: $('chatTitle'),
     statusPill: $('statusPill'),
     chatMeta: $('chatMeta'),
@@ -194,6 +195,14 @@
   const MAX_TEAM_MEMBERS = 16;
   const DEFAULT_MEMBER_PROMPT = 'You are a team member. Work on the tasks assigned by the master, report concrete results and blockers using team_message, and ask when unsure.';
   let archivedExpanded = localStorage.getItem('herdr-chat-archived-open') === '1';
+  const CHAT_RENDER_MODES_KEY = 'herdr-chat-render-modes';
+  let chatRenderModes = {};
+  try {
+    const storedModes = JSON.parse(localStorage.getItem(CHAT_RENDER_MODES_KEY) || '{}');
+    if (storedModes && typeof storedModes === 'object' && !Array.isArray(storedModes)) chatRenderModes = storedModes;
+  } catch {
+    chatRenderModes = {};
+  }
   let contextMenuWorkspaceId = null;
   let usageWorkspaceId = null;
   let usageData = null;
@@ -241,52 +250,326 @@
   }
 
   function renderInline(raw, chatId) {
-    const codeSpans = [];
-    const images = [];
-    let text = String(raw ?? '').replace(/`([^`\n]+)`/g, (_, code) => {
-      codeSpans.push(code);
-      return `\u0000CODE${codeSpans.length - 1}\u0000`;
-    });
-    text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, alt, src) => {
+    const tokens = [];
+    const protect = (html) => {
+      const index = tokens.length;
+      tokens.push(html);
+      return `\u0000T${index}\u0000`;
+    };
+    let text = String(raw ?? '');
+    // Backslash escapes.
+    text = text.replace(/\\([\\`*_{}\[\]()#+\-.!|~>])/g, (_, ch) => protect(escapeHtml(ch)));
+    // Inline code spans.
+    text = text.replace(/`([^`\n]+)`/g, (_, code) => protect(`<code>${escapeHtml(code)}</code>`));
+    // Images before links so ![alt](url) isn't parsed as a link.
+    text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/g, (match, alt, src, title) => {
       const resolved = resolveImageSrc(src, chatId);
-      if (!resolved) return m;
-      images.push({ alt, src: resolved });
-      return `\u0000IMG${images.length - 1}\u0000`;
+      if (!resolved) return match;
+      return protect(renderMarkdownImage(resolved, alt, title));
+    });
+    // Inline links.
+    text = text.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+["']([^"']*)["'])?\)/g, (match, label, href, title) => {
+      const safe = sanitizeLinkUrl(href);
+      if (!safe) return match;
+      const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+      return protect(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${formatInlineFragment(label)}</a>`);
+    });
+    // Angle-bracket autolinks.
+    text = text.replace(/<((?:https?:\/\/|mailto:)[^>\s]+)>/gi, (match, url) => {
+      const safe = sanitizeLinkUrl(url);
+      if (!safe) return match;
+      return protect(`<a href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`);
     });
     text = escapeHtml(text);
-    text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    text = text.replace(/(^|\s)(https?:\/\/[^\s<]+)/g, (m, pre, url) => {
-      const clean = url.replace(/[),.;]+$/, '');
-      const trail = url.slice(clean.length);
-      return `${pre}<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${trail}`;
-    });
-    text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => `<code>${escapeHtml(codeSpans[Number(i)])}</code>`);
-    text = text.replace(/\u0000IMG(\d+)\u0000/g, (_, i) => {
-      const img = images[Number(i)];
-      return `<a class="msg-image-link" href="${escapeHtml(img.src)}" target="_blank" rel="noopener"><img class="md-image" src="${escapeHtml(img.src)}" alt="${escapeHtml(img.alt)}" loading="lazy"></a>`;
-    });
+    text = applyInlineFormatting(text);
+    text = linkifyBareUrls(text);
+    // Restore protected tokens. Link labels can themselves contain nested tokens.
+    for (let pass = 0; pass < 5 && /\u0000T\d+\u0000/.test(text); pass += 1) {
+      text = text.replace(/\u0000T(\d+)\u0000/g, (match, index) => {
+        const value = tokens[Number(index)];
+        return value === undefined ? match : value;
+      });
+    }
     return text;
   }
 
+  function sanitizeLinkUrl(raw) {
+    const url = String(raw || '').trim().replace(/^<|>$/g, '');
+    if (!url) return '';
+    if (/^\s*(?:javascript|vbscript|data):/i.test(url)) return '';
+    if (/^(?:https?:|mailto:|tel:|#)/i.test(url)) return url;
+    if (url.startsWith('/') && !url.startsWith('//')) return url;
+    if (url.startsWith('./') || url.startsWith('../')) return url;
+    return '';
+  }
+
+  function renderMarkdownImage(src, alt, title) {
+    const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+    return `<a class="msg-image-link" href="${escapeHtml(src)}" target="_blank" rel="noopener"><img class="md-image" src="${escapeHtml(src)}" alt="${escapeHtml(alt || '')}"${titleAttr} loading="lazy"></a>`;
+  }
+
+  function applyInlineFormatting(text) {
+    text = text.replace(/\*\*\*([^*\n]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+    text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    text = text.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+    text = text.replace(/(^|[^A-Za-z0-9_])_([^_\n]+)_(?=[^A-Za-z0-9_]|$)/g, '$1<em>$2</em>');
+    text = text.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+    text = text.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    return text;
+  }
+
+  function formatInlineFragment(raw) {
+    return applyInlineFormatting(escapeHtml(String(raw ?? '')));
+  }
+
+  function linkifyBareUrls(text) {
+    return text.replace(/(^|[\s(])((?:https?:\/\/|www\.)[^\s<]+)/g, (match, prefix, rawUrl) => {
+      let url = rawUrl;
+      let trail = '';
+      while (url.length && /[.,;:!?]$/.test(url)) {
+        trail = url.slice(-1) + trail;
+        url = url.slice(0, -1);
+      }
+      while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) {
+        trail = ')' + trail;
+        url = url.slice(0, -1);
+      }
+      if (!url) return match;
+      const href = /^www\./i.test(url) ? `https://${url}` : url;
+      return `${prefix}<a href="${href}" target="_blank" rel="noopener noreferrer">${url}</a>${trail}`;
+    });
+  }
+
+  function leadingIndent(line) {
+    let count = 0;
+    for (const ch of String(line)) {
+      if (ch === ' ') count += 1;
+      else if (ch === '\t') count += 4;
+      else break;
+    }
+    return count;
+  }
+
+  function matchListItem(line) {
+    const match = String(line).match(/^(\s*)([-+*]|\d+[.)])\s+(.*)$/);
+    if (!match) return null;
+    return {
+      indent: match[1].replace(/\t/g, '    ').length,
+      ordered: /\d/.test(match[2]),
+      text: match[3],
+    };
+  }
+
+  function splitTableRow(line) {
+    let s = String(line).trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    const cells = [];
+    let current = '';
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (ch === '\\' && s[i + 1] === '|') {
+        current += '|';
+        i += 1;
+        continue;
+      }
+      if (ch === '|') {
+        cells.push(current.trim());
+        current = '';
+        continue;
+      }
+      current += ch;
+    }
+    cells.push(current.trim());
+    return cells;
+  }
+
+  function isTableSeparator(line) {
+    if (!line || !line.includes('-')) return false;
+    const cells = splitTableRow(line);
+    return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+  }
+
+  function consumeList(lines, start, chatId) {
+    const first = matchListItem(lines[start]);
+    const baseIndent = first.indent;
+    const ordered = first.ordered;
+    let html = ordered ? '<ol>' : '<ul>';
+    let i = start;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) break;
+      const item = matchListItem(line);
+      if (!item) break;
+      if (item.indent !== baseIndent || item.ordered !== ordered) break;
+      let text = item.text;
+      i += 1;
+      let nested = '';
+      while (i < lines.length) {
+        const nextLine = lines[i];
+        if (!nextLine.trim()) break;
+        const nextItem = matchListItem(nextLine);
+        if (nextItem) {
+          if (nextItem.indent > baseIndent) {
+            const child = consumeList(lines, i, chatId);
+            nested += child.html;
+            i = child.next;
+            continue;
+          }
+          break;
+        }
+        if (leadingIndent(nextLine) > baseIndent) {
+          text += '\n' + nextLine.trim();
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      let prefix = '';
+      const task = text.match(/^\[([ xX])\]\s+(.*)$/s);
+      if (task) {
+        const checked = task[1].toLowerCase() === 'x' ? ' checked' : '';
+        prefix = `<input type="checkbox" class="md-task-checkbox" disabled${checked}> `;
+        text = task[2];
+      }
+      const rendered = renderInline(text, chatId).replace(/\n/g, '<br>');
+      html += `<li>${prefix}${rendered}${nested}</li>`;
+    }
+    html += ordered ? '</ol>' : '</ul>';
+    return { html, next: i };
+  }
+
+  function isMarkdownBlockStart(lines, index) {
+    const line = lines[index];
+    if (!line || !line.trim()) return true;
+    if (/^\s{0,3}(`{3,}|~{3,})\s*/.test(line)) return true;
+    if (/^\s{0,3}(#{1,6})\s+/.test(line)) return true;
+    if (/^\s{0,3}(?:([-*_])(?:\s*\1){2,})\s*$/.test(line)) return true;
+    if (/^\s{0,3}>\s?/.test(line)) return true;
+    if (matchListItem(line)) return true;
+    if (line.includes('|') && index + 1 < lines.length && isTableSeparator(lines[index + 1])) return true;
+    return false;
+  }
+
+  function parseMarkdownBlocks(lines, chatId) {
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) {
+        i += 1;
+        continue;
+      }
+      const fence = line.match(/^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)/);
+      if (fence) {
+        const marker = fence[1];
+        const lang = fence[2] || '';
+        const code = [];
+        i += 1;
+        const closeRe = new RegExp(`^\\s{0,3}${marker[0]}{${marker.length},}\\s*$`);
+        while (i < lines.length && !closeRe.test(lines[i])) {
+          code.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        const langClass = /^[a-zA-Z0-9_+-]+$/.test(lang) ? ` class="language-${escapeHtml(lang)}"` : '';
+        out.push(`<pre><code${langClass}>${escapeHtml(code.join('\n'))}</code></pre>`);
+        continue;
+      }
+      const heading = line.match(/^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/);
+      if (heading) {
+        const level = heading[1].length;
+        out.push(`<h${level}>${renderInline(heading[2], chatId)}</h${level}>`);
+        i += 1;
+        continue;
+      }
+      if (/^\s{0,3}(?:([-*_])(?:\s*\1){2,})\s*$/.test(line)) {
+        out.push('<hr>');
+        i += 1;
+        continue;
+      }
+      if (i + 1 < lines.length && line.includes('|') && isTableSeparator(lines[i + 1])) {
+        const header = splitTableRow(line);
+        const aligns = splitTableRow(lines[i + 1]).map((cell) => {
+          const trimmed = cell.trim();
+          if (trimmed.startsWith(':') && trimmed.endsWith(':')) return 'center';
+          if (trimmed.endsWith(':')) return 'right';
+          return 'left';
+        });
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+          rows.push(splitTableRow(lines[i]));
+          i += 1;
+        }
+        const cellHtml = (tag, content, index) => `<${tag} style="text-align:${aligns[index] || 'left'}">${renderInline(content, chatId)}</${tag}>`;
+        const headHtml = `<tr>${header.map((cell, index) => cellHtml('th', cell, index)).join('')}</tr>`;
+        const bodyHtml = rows.map((row) => `<tr>${header.map((_, index) => cellHtml('td', row[index] ?? '', index)).join('')}</tr>`).join('');
+        out.push(`<div class="md-table-wrap"><table><thead>${headHtml}</thead>${bodyHtml ? `<tbody>${bodyHtml}</tbody>` : ''}</table></div>`);
+        continue;
+      }
+      if (/^\s{0,3}>\s?/.test(line)) {
+        const quote = [];
+        while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+          quote.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
+          i += 1;
+        }
+        out.push(`<blockquote>${parseMarkdownBlocks(quote, chatId)}</blockquote>`);
+        continue;
+      }
+      if (matchListItem(line)) {
+        const list = consumeList(lines, i, chatId);
+        out.push(list.html);
+        i = list.next;
+        continue;
+      }
+      const paragraph = [line];
+      i += 1;
+      while (i < lines.length && lines[i].trim() && !isMarkdownBlockStart(lines, i)) {
+        paragraph.push(lines[i]);
+        i += 1;
+      }
+      out.push(`<p>${paragraph.map((p) => renderInline(p, chatId)).join('<br>')}</p>`);
+    }
+    return out.join('');
+  }
+
   function renderMarkdown(raw, chatId) {
+    const text = String(raw ?? '').replace(/\r\n?/g, '\n');
+    if (!text.trim()) return '';
+    return parseMarkdownBlocks(text.split('\n'), chatId);
+  }
+
+  function renderModeFor(chatId) {
+    return chatRenderModes[chatId] === 'text' ? 'text' : 'markdown';
+  }
+
+  function setChatRenderMode(chatId, mode) {
+    if (!chatId) return;
+    if (mode === 'text') chatRenderModes[chatId] = 'text';
+    else delete chatRenderModes[chatId];
+    try {
+      localStorage.setItem(CHAT_RENDER_MODES_KEY, JSON.stringify(chatRenderModes));
+    } catch {
+      // Ignore storage failures; the in-memory mode still applies.
+    }
+  }
+
+  function toggleChatRenderMode(chatId) {
+    if (!chatId) return;
+    const next = renderModeFor(chatId) === 'text' ? 'markdown' : 'text';
+    setChatRenderMode(chatId, next);
+    const chat = selectedChat();
+    if (!chat) return;
+    renderMain();
+    if (!isTeamView(chat)) renderMessages();
+  }
+
+  function renderChatText(raw, chatId, mode) {
     const text = String(raw ?? '');
     if (!text) return '';
-    const parts = text.split('```');
-    let out = '';
-    parts.forEach((part, idx) => {
-      if (idx % 2 === 1) {
-        let code = part;
-        const newline = code.indexOf('\n');
-        if (newline >= 0 && /^[a-zA-Z0-9_+-]*\s*$/.test(code.slice(0, newline))) {
-          code = code.slice(newline + 1);
-        }
-        out += `<pre><code>${escapeHtml(code.replace(/\n$/, ''))}</code></pre>`;
-      } else if (part.trim()) {
-        const paragraphs = part.split(/\n{2,}/);
-        out += paragraphs.map((p) => `<p>${renderInline(p.trim(), chatId).replace(/\n/g, '<br>')}</p>`).join('');
-      }
-    });
-    return out;
+    if (mode === 'text') return `<div class="msg-plain">${escapeHtml(text)}</div>`;
+    return `<div class="md-body">${renderMarkdown(text, chatId)}</div>`;
   }
 
   async function api(path, options = {}) {
@@ -1387,6 +1670,13 @@
       renderTeamView(chat);
     }
 
+    const renderMode = renderModeFor(chat.id);
+    els.renderModeBtn.textContent = renderMode === 'text' ? 'Aa Text' : 'Aa Markdown';
+    els.renderModeBtn.title = renderMode === 'text'
+      ? 'Showing plain text · click for properly rendered markdown'
+      : 'Showing rendered markdown · click for plain text';
+    els.renderModeBtn.classList.toggle('render-mode-on', renderMode === 'markdown');
+
     const netBtn = $('networkBtn');
     netBtn.textContent = `${networkIcon(chat.network)} Network`;
     netBtn.title = `Internet access: ${networkLabel(chat.network)} (click to configure)`;
@@ -1421,6 +1711,7 @@
 
   function buildMessagesHtml(chat, messages, opts = {}) {
     const compact = Boolean(opts.compact);
+    const renderMode = renderModeFor(chat.id);
     if (!messages.length) {
       if (compact) return '';
       const quick = [
@@ -1450,7 +1741,7 @@
       const time = ms ? formatTime(ms) : '';
       if (msg.role === 'user') {
         chunks.push(`<div class="msg user" data-msg-id="${escapeHtml(msg.id)}">
-          <div class="bubble">${renderMarkdown(msg.text, chat.id)}${renderImagesHtml(msg.images)}</div>
+          <div class="bubble">${renderChatText(msg.text, chat.id, renderMode)}${renderImagesHtml(msg.images)}</div>
           <div class="msg-meta">${escapeHtml(time)} <span class="ticks">✓</span></div>
         </div>`);
       } else if (msg.role === 'assistant') {
@@ -1467,13 +1758,13 @@
           parts.push(renderImagesHtml(msg.images));
         }
         if (msg.text) {
-          parts.push(`<div class="msg-text">${renderMarkdown(msg.text, chat.id)}</div>`);
+          parts.push(renderChatText(msg.text, chat.id, renderMode));
         }
         if (msg.error_message) {
           parts.push(`<div class="msg-aborted"><strong>${msg.stop_reason === 'aborted' ? 'Interrupted' : 'Model error'}:</strong> ${escapeHtml(msg.error_message)}</div>`);
         }
         if (!parts.length) {
-          parts.push(`<div class="msg-text"><p class="muted">${msg.stop_reason === 'aborted' ? 'Run cancelled.' : 'No text content.'}</p></div>`);
+          parts.push(`<div class="md-body"><p class="muted">${msg.stop_reason === 'aborted' ? 'Run cancelled.' : 'No text content.'}</p></div>`);
         }
         const aborted = msg.stop_reason === 'aborted' || msg.stop_reason === 'error';
         if (aborted) {
@@ -1642,6 +1933,7 @@
           <div class="team-pane-meta">
             <span class="status-pill small ${escapeHtml(m.status || 'unknown')}">${escapeHtml(status)}</span>
             <span class="muted team-agent-name">${escapeHtml(m.agent_name || '')}</span>
+            <button type="button" class="pane-btn render-mode-btn ${renderModeFor(m.id) === 'text' ? 'text-mode' : 'markdown-mode'}" data-render-toggle="${escapeHtml(m.id)}" title="Rendering ${renderModeFor(m.id) === 'text' ? 'plain text' : 'rendered markdown'} for this agent · click to toggle">${renderModeFor(m.id) === 'text' ? 'TXT' : 'MD'}</button>
             <button type="button" class="pane-btn" data-team-maximize="${escapeHtml(m.id)}" title="${isPaneMaximized ? 'Restore layout' : 'Focus this pane'}">${isPaneMaximized ? '⤡' : '⤢'}</button>
             <button type="button" class="pane-btn" data-team-hide="${escapeHtml(m.id)}" title="Hide this pane">×</button>
           </div>
@@ -3248,6 +3540,10 @@
     });
     $('keyBarTerminal').addEventListener('click', openTerminalModal);
 
+    els.renderModeBtn.addEventListener('click', () => {
+      const chat = selectedChat();
+      if (chat) toggleChatRenderMode(chat.id);
+    });
     $('networkBtn').addEventListener('click', openNetworkModal);
     $('terminalBtn').addEventListener('click', openTerminalModal);
     $('renameBtn').addEventListener('click', openRenameModal);
@@ -3338,6 +3634,12 @@
     els.teamPanes.addEventListener('click', (event) => {
       const chat = selectedChat();
       if (!chat?.team_id) return;
+      const renderBtn = event.target.closest('[data-render-toggle]');
+      if (renderBtn) {
+        const id = renderBtn.getAttribute('data-render-toggle');
+        if (id) toggleChatRenderMode(id);
+        return;
+      }
       const maxBtn = event.target.closest('[data-team-maximize]');
       if (maxBtn) {
         const id = maxBtn.getAttribute('data-team-maximize');

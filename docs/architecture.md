@@ -141,6 +141,12 @@
   selects the composer target, double-click or the ⤢ button toggles focus (showing only that pane),
   **Restore layout** clears `maximized`, visibility chips toggle `hidden`, and HTML5 drag-and-drop on
   pane headers rewrites `order`. `Show all panes` clears `hidden`.
+- **Message rendering:** `renderMarkdown` is a small safe block/inline parser (headings, nested and
+  task lists, fenced code, blockquotes, HR, aligned tables, links, images, autolinks, bare URLs,
+  emphasis, strikethrough; raw HTML escaped; unsafe link schemes rejected). `renderChatText` chooses
+  between `.md-body` and escaped `.msg-plain`. Per-agent render modes are stored in localStorage
+  (`herdr-chat-render-modes`, default markdown) and toggled via the chat header button
+  `#renderModeBtn` or each team pane's `[data-render-toggle]`.
 - **Team sidebar grouping and avatars:** `workspaceItems` groups chats sharing a `team_id` under one
   team parent row (`data-team-id`) with nested member rows (`data-chat-id`, indented in
   `.team-children`); collapse state is stored in `herdr-chat-collapsed-teams`. Clicking the parent

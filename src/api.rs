@@ -22,7 +22,10 @@ use crate::pi_session::{
     extension_for_image_mime, mime_from_image_extension, normalize_image_mime, ImageAttachmentView,
     SessionSummary,
 };
-use crate::skill_tools::{remove_agent_skills, PreparedAgentSkills};
+use crate::skill_tools::{
+    agent_resume_script_path, remove_agent_skills, set_restore_state, write_resume_script,
+    PreparedAgentSkills,
+};
 use crate::skill_upload::{build_template_zip, create_library_skill, store_uploaded_skills};
 use crate::skills::{scan_skills, search_skills, SkillInfo};
 use crate::state::{
@@ -1511,6 +1514,55 @@ fn apply_skill_args(args: &mut Vec<String>, skills: &[SkillInfo]) {
     }
 }
 
+fn build_pi_args(
+    title: &str,
+    provider: &str,
+    model: &str,
+    system_prompt: &str,
+    skills: &[SkillInfo],
+    session_id: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if !title.is_empty() {
+        args.push("--name".into());
+        args.push(title.to_string());
+    }
+    if !model.trim().is_empty() {
+        if !provider.trim().is_empty() {
+            args.push("--provider".into());
+            args.push(provider.trim().to_string());
+        }
+        args.push("--model".into());
+        args.push(model.trim().to_string());
+    }
+    if !system_prompt.is_empty() {
+        args.push("--append-system-prompt".into());
+        args.push(system_prompt.to_string());
+    }
+    apply_skill_args(&mut args, skills);
+    if !session_id.trim().is_empty() {
+        args.push("--session-id".into());
+        args.push(session_id.trim().to_string());
+    }
+    args
+}
+
+fn set_chat_restore_state(shared: &Shared, chat_id: &str, state: &str) {
+    let agent_name = {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut name = None;
+        if let Some(meta) = store.chats.get_mut(chat_id) {
+            meta.restore_state = Some(state.to_string());
+            name = meta.agent_name.clone();
+            store.save(&shared.cfg.data_dir.join("state.json"));
+        }
+        name
+    };
+    if let Some(name) = agent_name {
+        let _ = set_restore_state(&shared.cfg.agent_skills_dir, &name, state);
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct CreateChatRequest {
     #[serde(default)]
@@ -1657,7 +1709,35 @@ async fn create_chat(
     if !model.trim().is_empty() {
         set_env("PI_MODEL", model.trim());
     }
+
+    let safe_title: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
+    let system_prompt = req
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|prompt| {
+            // Keep the typed shell command comfortably below terminal line limits.
+            let prompt: String = prompt
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                .take(2000)
+                .collect();
+            prompt
+        })
+        .unwrap_or_default();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let resume_script = agent_resume_script_path(&cfg.agent_skills_dir, &agent_name);
+    set_env("STORMO_RESUME_SCRIPT", &resume_script.to_string_lossy());
     let env_json = Value::Object(env_map);
+    let args = build_pi_args(
+        &safe_title,
+        &provider,
+        &model,
+        &system_prompt,
+        prepared_skills.skills(),
+        &session_id,
+    );
 
     let cwd_req = req.cwd.clone().unwrap_or_default().trim().to_string();
     let tab_label = title.clone();
@@ -1667,8 +1747,7 @@ async fn create_chat(
         .map(str::trim)
         .filter(|id| !id.is_empty() && *id != "__new__")
         .and_then(|id| view.workspaces.iter().find(|w| w.id == id).cloned());
-
-    let (pane_id, workspace_id, tab_id, created_new_workspace) = if let Some(ws) = existing_ws {
+    let chat_cwd = if let Some(ws) = &existing_ws {
         let cwd = if !cwd_req.is_empty() {
             cwd_req
         } else {
@@ -1677,10 +1756,29 @@ async fn create_chat(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| defaults.cwd.clone())
         };
-        let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
+        ensure_absolute_cwd(&cwd, &defaults.cwd)
+    } else {
+        let cwd = if !cwd_req.is_empty() {
+            cwd_req
+        } else {
+            defaults.cwd.clone()
+        };
+        ensure_absolute_cwd(&cwd, &defaults.cwd)
+    };
+
+    write_resume_script(
+        &cfg.agent_skills_dir,
+        &agent_name,
+        &chat_cwd,
+        &env_json,
+        &args,
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "resume_script_error", e))?;
+
+    let (pane_id, workspace_id, tab_id, created_new_workspace) = if let Some(ws) = existing_ws {
         let result = shared
             .herdr
-            .create_tab(&ws.id, &cwd, &tab_label, env_json)
+            .create_tab(&ws.id, &chat_cwd, &tab_label, env_json)
             .await?;
         let pane_id = extract_string(&result, &["root_pane", "pane_id"])
             .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "tab.create returned no pane id"))?;
@@ -1688,19 +1786,13 @@ async fn create_chat(
             .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "tab.create returned no tab id"))?;
         (pane_id, ws.id, tab_id, false)
     } else {
-        let cwd = if !cwd_req.is_empty() {
-            cwd_req
-        } else {
-            defaults.cwd.clone()
-        };
-        let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
         let workspace_label = req
             .workspace_label
             .clone()
             .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(80).collect::<String>())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                PathBuf::from(&cwd)
+                PathBuf::from(&chat_cwd)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.is_empty())
@@ -1709,7 +1801,7 @@ async fn create_chat(
             });
         let result = shared
             .herdr
-            .create_workspace(&cwd, &workspace_label, env_json)
+            .create_workspace(&chat_cwd, &workspace_label, env_json)
             .await?;
         let pane_id = extract_string(&result, &["root_pane", "pane_id"])
             .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "workspace.create returned no pane id"))?;
@@ -1737,44 +1829,12 @@ async fn create_chat(
                 skills: skill_ids.clone(),
                 allow_skill_tools,
                 attachment_groups: Vec::new(),
+                restore_state: Some("active".into()),
             },
         );
         store.save(&shared.cfg.data_dir.join("state.json"));
         write_policy_file(&shared.cfg, &store);
     }
-
-    let mut args: Vec<String> = Vec::new();
-    let safe_title: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
-    if !safe_title.is_empty() {
-        args.push("--name".into());
-        args.push(safe_title);
-    }
-    if !model.trim().is_empty() {
-        if !provider.trim().is_empty() {
-            args.push("--provider".into());
-            args.push(provider.trim().to_string());
-        }
-        args.push("--model".into());
-        args.push(model.trim().to_string());
-    }
-    if let Some(prompt) = req
-        .system_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        // Keep the typed shell command comfortably below terminal line limits.
-        let prompt: String = prompt
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-            .take(2000)
-            .collect();
-        if !prompt.is_empty() {
-            args.push("--append-system-prompt".into());
-            args.push(prompt);
-        }
-    }
-    apply_skill_args(&mut args, prepared_skills.skills());
 
     match shared
         .herdr
@@ -2270,6 +2330,7 @@ struct PlannedTeamAgent {
     allow_skill_tools: bool,
     token: String,
     network: NetworkPolicy,
+    session_id: String,
 }
 
 fn sanitize_team_text(raw: &str, max_chars: usize, keep_newlines: bool) -> String {
@@ -2347,6 +2408,8 @@ fn build_team_agent_env(
         if agent.allow_skill_tools { "1" } else { "0" },
     );
     set_env("STORMO_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
+    let resume_script = agent_resume_script_path(&cfg.agent_skills_dir, &agent.agent_name);
+    set_env("STORMO_RESUME_SCRIPT", &resume_script.to_string_lossy());
     Value::Object(env_map)
 }
 
@@ -2570,6 +2633,7 @@ async fn create_team(
             allow_skill_tools,
             token: uuid::Uuid::new_v4().simple().to_string(),
             network: network.clone(),
+            session_id: uuid::Uuid::new_v4().to_string(),
         });
     }
     let mut prepared_agents: Vec<PreparedAgentSkills> = Vec::new();
@@ -2651,6 +2715,30 @@ async fn create_team(
         })
         .collect();
 
+    let agent_args: Vec<Vec<String>> = planned
+        .iter()
+        .map(|agent| {
+            build_pi_args(
+                &agent.title,
+                &agent.provider,
+                &agent.model,
+                &agent.system_prompt,
+                agent.skills.as_slice(),
+                &agent.session_id,
+            )
+        })
+        .collect();
+    for idx in 0..planned.len() {
+        write_resume_script(
+            &cfg.agent_skills_dir,
+            &planned[idx].agent_name,
+            &cwd,
+            &agent_envs[idx],
+            &agent_args[idx],
+        )
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "resume_script_error", e))?;
+    }
+
     let mut created_tabs: Vec<(String, String)> = Vec::new(); // (pane_id, tab_id)
     let mut created_workspace = false;
     let mut workspace_id = String::new();
@@ -2726,6 +2814,7 @@ async fn create_team(
                     skills: agent.skills.iter().map(|s| s.id.clone()).collect(),
                     allow_skill_tools: agent.allow_skill_tools,
                     attachment_groups: Vec::new(),
+                    restore_state: Some("active".into()),
                 },
             );
         }
@@ -2736,24 +2825,7 @@ async fn create_team(
     let mut started: Vec<Value> = Vec::new();
     for (idx, (pane_id, tab_id)) in created_tabs.iter().enumerate() {
         let agent = &planned[idx];
-        let mut args: Vec<String> = Vec::new();
-        if !agent.title.is_empty() {
-            args.push("--name".into());
-            args.push(agent.title.clone());
-        }
-        if !agent.model.trim().is_empty() {
-            if !agent.provider.trim().is_empty() {
-                args.push("--provider".into());
-                args.push(agent.provider.trim().to_string());
-            }
-            args.push("--model".into());
-            args.push(agent.model.trim().to_string());
-        }
-        if !agent.system_prompt.is_empty() {
-            args.push("--append-system-prompt".into());
-            args.push(agent.system_prompt.clone());
-        }
-        apply_skill_args(&mut args, prepared_agents[idx].skills());
+        let args = agent_args[idx].clone();
         match shared.herdr.start_agent(&agent.agent_name, "pi", pane_id, args).await {
             Ok(_) => {
                 started.push(json!({
@@ -2930,6 +3002,7 @@ async fn add_team_agent(
         allow_skill_tools,
         token: uuid::Uuid::new_v4().simple().to_string(),
         network,
+        session_id: uuid::Uuid::new_v4().to_string(),
     };
 
     let mut prepared = PreparedAgentSkills::prepare(
@@ -2985,6 +3058,22 @@ async fn add_team_agent(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| defaults.cwd.clone());
     let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
+    let args = build_pi_args(
+        &planned.title,
+        &planned.provider,
+        &planned.model,
+        &planned.system_prompt,
+        prepared.skills(),
+        &planned.session_id,
+    );
+    write_resume_script(
+        &cfg.agent_skills_dir,
+        &planned.agent_name,
+        &cwd,
+        &env,
+        &args,
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "resume_script_error", e))?;
 
     let result = shared
         .herdr
@@ -3007,30 +3096,12 @@ async fn add_team_agent(
                 skills: planned.skills.iter().map(|s| s.id.clone()).collect(),
                 allow_skill_tools: planned.allow_skill_tools,
                 attachment_groups: Vec::new(),
+                restore_state: Some("active".into()),
             },
         );
         store.save(&shared.cfg.data_dir.join("state.json"));
         write_policy_file(&shared.cfg, &store);
     }
-
-    let mut args: Vec<String> = Vec::new();
-    if !planned.title.is_empty() {
-        args.push("--name".into());
-        args.push(planned.title.clone());
-    }
-    if !planned.model.trim().is_empty() {
-        if !planned.provider.trim().is_empty() {
-            args.push("--provider".into());
-            args.push(planned.provider.trim().to_string());
-        }
-        args.push("--model".into());
-        args.push(planned.model.trim().to_string());
-    }
-    if !planned.system_prompt.is_empty() {
-        args.push("--append-system-prompt".into());
-        args.push(planned.system_prompt.clone());
-    }
-    apply_skill_args(&mut args, prepared.skills());
 
     match shared
         .herdr
@@ -3889,6 +3960,7 @@ async fn send_message(
         }
         store.save(&cfg.data_dir.join("state.json"));
     }
+    set_chat_restore_state(&shared, &id, "active");
     Ok(Json(json!({
         "ok": true,
         "result": result,
@@ -3988,6 +4060,7 @@ async fn pause_chat(
         .herdr
         .send_keys(&chat.pane_id, vec!["esc".into()])
         .await?;
+    set_chat_restore_state(&shared, &id, "interrupted");
     Ok(Json(json!({"ok": true, "action": "pause", "result": result})))
 }
 
@@ -4006,6 +4079,7 @@ async fn cancel_chat(
         .send_keys(&chat.pane_id, vec!["ctrl+c".into()])
         .await
         .unwrap_or(Value::Null);
+    set_chat_restore_state(&shared, &id, "canceled");
     Ok(Json(json!({
         "ok": true,
         "action": "cancel",
@@ -4266,6 +4340,7 @@ mod tests {
             skills: Vec::new(),
             allow_skill_tools: false,
             attachment_groups: Vec::new(),
+            restore_state: None,
         }
     }
 

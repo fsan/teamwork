@@ -114,6 +114,10 @@ pub struct ChatMeta {
     pub allow_skill_tools: bool,
     #[serde(default)]
     pub attachment_groups: Vec<AttachmentGroup>,
+    /// Persistent restore intent for Herdr agent restoration: "active",
+    /// "interrupted" (restore) or "canceled" (do not restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +182,7 @@ impl Store {
             skills: Vec::new(),
             allow_skill_tools: false,
             attachment_groups: Vec::new(),
+            restore_state: None,
         };
         self.chats.insert(pane_id.to_string(), meta);
         true
@@ -232,6 +237,7 @@ pub struct ChatView {
     pub team_role: Option<String>,
     pub skills: Vec<String>,
     pub allow_skill_tools: bool,
+    pub restore_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -401,6 +407,7 @@ pub fn build_view(
                 skills: Vec::new(),
                 allow_skill_tools: false,
                 attachment_groups: Vec::new(),
+                restore_state: None,
             });
         let team = meta
             .team_id
@@ -511,6 +518,7 @@ pub fn build_view(
             team_role: meta.team_role.clone(),
             skills: meta.skills.clone(),
             allow_skill_tools: meta.allow_skill_tools,
+            restore_state: meta.restore_state.clone(),
         };
         let tab_number = tab.map(|t| t.number).unwrap_or(usize::MAX);
         let pane_order = pane_order_key(&agent.pane_id);

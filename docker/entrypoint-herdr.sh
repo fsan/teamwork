@@ -79,5 +79,142 @@ mkdir -p "$PI_CODING_AGENT_DIR/extensions"
 cp /usr/local/share/stormo-team.ts "$PI_CODING_AGENT_DIR/extensions/stormo-team.ts"
 cp /usr/local/share/stormo-skill-tools.ts "$PI_CODING_AGENT_DIR/extensions/stormo-skill-tools.ts"
 
+# Teach Herdr's Pi integration to report Stormo's per-chat resume command so a
+# Herdr restart restores each interrupted chat with its proxy/team/skill env,
+# model, system prompt, skills, and exact Pi session. Canceled chats have a
+# resume script that exits without starting Pi, so they are not restored.
+python3 - <<'PY'
+from pathlib import Path
+
+path = Path("/data/pi-agent/extensions/herdr-agent-state.ts")
+if not path.is_file():
+    raise SystemExit(0)
+text = path.read_text(encoding="utf-8")
+if "STORMO_RESUME_SCRIPT" not in text:
+    old_send_request = """async function sendRequest(request: unknown): Promise<void> {
+  if (await sendRequestAttempt(request, 500)) {
+    return;
+  }
+  await sendRequestAttempt(request, 1500);
+}"""
+    new_send_request = """async function sendRequest(request: unknown): Promise<boolean> {
+  if (await sendRequestAttempt(request, 500)) {
+    return true;
+  }
+  return await sendRequestAttempt(request, 1500);
+}
+
+let paneHeld = false;
+
+function resumeArgvField(): Record<string, unknown> {
+  if (!paneHeld) {
+    return {};
+  }
+  const script = process.env.STORMO_RESUME_SCRIPT;
+  if (!script) {
+    return {};
+  }
+  return { resume_argv: ["sh", script] };
+}"""
+    old_session_ref = """function withSessionRef(params: Record<string, unknown>): Record<string, unknown> {
+  if (currentAgentSessionPath) {
+    return { ...params, agent_session_path: currentAgentSessionPath };
+  }
+  if (currentAgentSessionId) {
+    return { ...params, agent_session_id: currentAgentSessionId };
+  }
+  return params;
+}"""
+    new_session_ref = """function withSessionRef(params: Record<string, unknown>): Record<string, unknown> {
+  const resume = resumeArgvField();
+  if (currentAgentSessionPath) {
+    return { ...params, agent_session_path: currentAgentSessionPath, ...resume };
+  }
+  if (currentAgentSessionId) {
+    return { ...params, agent_session_id: currentAgentSessionId, ...resume };
+  }
+  return { ...params, ...resume };
+}"""
+    old_report = """      session_start_source: sessionStartSource,
+      ...sessionRef,
+    },"""
+    new_report = """      session_start_source: sessionStartSource,
+      ...sessionRef,
+      ...resumeArgvField(),
+    },"""
+    old_session_start = """    agentActive = ctx?.isIdle?.() === false;
+    publishState(true);
+  });"""
+    new_session_start = """    agentActive = ctx?.isIdle?.() === false;
+    publishState(true);
+    // Process detection can overwrite early reports; refresh once it settles.
+    for (const delay of [1200, 3500]) {
+      setTimeout(() => {
+        if (paneHeld) {
+          publishState(true);
+        }
+      }, delay);
+    }
+  });"""
+    old_send_state = """function sendState(state: AgentState, message?: string, seq = nextReportSeq()): Promise<void> {
+  return sendRequest({
+    id: `${source}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
+    method: "pane.report_agent",
+    params: withSessionRef({
+      pane_id: paneId,
+      source,
+      agent: "pi",
+      state,
+      message,
+      seq,
+    }),
+  });
+}"""
+    new_send_state = """async function sendState(state: AgentState, message?: string, seq = nextReportSeq()): Promise<void> {
+  const params = {
+    pane_id: paneId,
+    source,
+    agent: "pi",
+    state,
+    message,
+    seq,
+  };
+  const delivered = await sendRequest({
+    id: `${source}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
+    method: "pane.report_agent",
+    params: withSessionRef(params),
+  });
+  if (!delivered) {
+    return;
+  }
+  // Herdr only accepts resume_argv from a reporter that already holds the
+  // pane. The first state report establishes that ownership; immediately
+  // follow it with the resume command so a server restart restores the chat.
+  if (!paneHeld) {
+    paneHeld = true;
+    if (process.env.STORMO_RESUME_SCRIPT) {
+      await sendRequest({
+        id: `${source}:resume:${Date.now()}:${Math.random().toString(36).slice(2)}`,
+        method: "pane.report_agent",
+        params: withSessionRef({ ...params, seq: nextReportSeq() }),
+      });
+    }
+  }
+}"""
+    replacements = [
+        (old_send_request, new_send_request),
+        (old_session_ref, new_session_ref),
+        (old_report, new_report),
+        (old_session_start, new_session_start),
+        (old_send_state, new_send_state),
+    ]
+    if all(old in text for old, _ in replacements):
+        for old, new in replacements:
+            text = text.replace(old, new, 1)
+        path.write_text(text, encoding="utf-8")
+    else:
+        print("warning: could not patch Herdr Pi integration for Stormo resume args", flush=True)
+PY
+
 # Pi runs inside Herdr's PTY panes. The server stays in the foreground.
 exec herdr server

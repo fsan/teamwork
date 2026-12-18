@@ -907,6 +907,62 @@
     }, 3400);
   }
 
+  const copyTextCache = new Map();
+  const COPY_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+  const CHECK_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg>';
+
+  async function copyTextToClipboard(text) {
+    const value = String(text ?? '');
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch (err) {
+      // Fall through to the legacy fallback below.
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function copyButtonHtml(msg, label) {
+    const id = escapeHtml(msg.id);
+    copyTextCache.set(String(msg.id), String(msg.text ?? ''));
+    return `<button type="button" class="msg-copy-btn" data-copy-msg="${id}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}">${COPY_ICON_SVG}</button>`;
+  }
+
+  async function handleCopyMessage(event) {
+    const btn = event.target.closest('[data-copy-msg]');
+    if (!btn) return false;
+    const id = btn.getAttribute('data-copy-msg');
+    const text = copyTextCache.get(String(id)) ?? '';
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      btn.classList.add('copied');
+      btn.innerHTML = CHECK_ICON_SVG;
+      clearTimeout(btn._copyResetTimer);
+      btn._copyResetTimer = setTimeout(() => {
+        btn.classList.remove('copied');
+        btn.innerHTML = COPY_ICON_SVG;
+      }, 1400);
+    } else {
+      toast('Could not copy to clipboard', 'error');
+    }
+    return true;
+  }
+
   function formatTime(ms) {
     if (!ms) return '';
     const d = new Date(ms);
@@ -2185,9 +2241,10 @@
       }
       const time = ms ? formatTime(ms) : '';
       if (msg.role === 'user') {
+        const copyBtn = msg.text ? copyButtonHtml(msg, 'Copy message') : '';
         chunks.push(`<div class="msg user" data-msg-id="${escapeHtml(msg.id)}">
           <div class="bubble">${renderChatText(msg.text, chat.id, renderMode)}${renderImagesHtml(msg.images)}</div>
-          <div class="msg-meta">${escapeHtml(time)} <span class="ticks">✓</span></div>
+          <div class="msg-meta">${escapeHtml(time)} <span class="ticks">✓</span>${copyBtn}</div>
         </div>`);
       } else if (msg.role === 'assistant') {
         const parts = [];
@@ -2222,9 +2279,10 @@
         if (msg.model) metaBits.push(`<span class="model">${escapeHtml(msg.model)}</span>`);
         if (msg.usage) metaBits.push(`<span>${escapeHtml(msg.usage)}</span>`);
         if (time) metaBits.push(`<span>${escapeHtml(time)}</span>`);
+        const copyBtn = msg.text ? copyButtonHtml(msg, 'Copy answer') : '';
         chunks.push(`<div class="msg assistant" data-msg-id="${escapeHtml(msg.id)}">
           <div class="bubble ${aborted ? 'stopped' : ''}">${parts.join('')}</div>
-          <div class="msg-meta">${metaBits.join(' · ')}</div>
+          <div class="msg-meta">${metaBits.length ? `<span class="msg-meta-text">${metaBits.join(' · ')}</span>` : ''}${copyBtn}</div>
         </div>`);
       } else if (msg.role === 'tool') {
         const errClass = msg.is_error ? 'error' : '';
@@ -5659,6 +5717,10 @@
     els.cancelBtn.addEventListener('click', cancelChat);
 
     els.messages.addEventListener('click', (event) => {
+      if (event.target.closest('[data-copy-msg]')) {
+        handleCopyMessage(event);
+        return;
+      }
       const quick = event.target.closest('[data-quick]');
       if (quick) {
         sendMessage(quick.getAttribute('data-quick'));
@@ -5851,6 +5913,10 @@
       renderTeamView(chat);
     });
     els.teamPanes.addEventListener('click', (event) => {
+      if (event.target.closest('[data-copy-msg]')) {
+        handleCopyMessage(event);
+        return;
+      }
       const chat = selectedChat();
       if (!chat?.team_id) return;
       const removeBtn = event.target.closest('[data-team-remove]');

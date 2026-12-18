@@ -404,6 +404,7 @@ pub fn spec() -> Value {
                                     "model": "deepseek-v4.1-flash:1214-cloud",
                                     "system_prompt": "You are terse.",
                                     "skills": ["code-review", "plan-first"],
+                                    "skill_tools": [],
                                     "allow_skill_tools": false,
                                     "network": { "mode": "allowlist", "allow": ["github.com"] }
                                 }
@@ -436,7 +437,7 @@ pub fn spec() -> Value {
                 "patch": {
                     "tags": ["Chats"],
                     "summary": "Rename a chat or edit its settings",
-                    "description": "Updates any provided chat settings: title, agent_name, provider, model, cwd, system_prompt, skills, allow_skill_tools, network (or network_policy/network_allow), and limits. Title/network/limits apply live; other settings are stored for the chat metadata and future restores.",
+                    "description": "Updates any provided chat settings: title, agent_name, provider, model, cwd, system_prompt, skills, skill_tools, allow_skill_tools, network (or network_policy/network_allow), and limits. Title/network/limits apply live; other settings are stored for the chat metadata and future restores.",
                     "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
                     "requestBody": {
                         "required": true,
@@ -452,6 +453,7 @@ pub fn spec() -> Value {
                                         "cwd": { "type": "string" },
                                         "system_prompt": { "type": "string" },
                                         "skills": { "type": "array", "items": { "type": "string" } },
+                                        "skill_tools": { "type": "array", "items": { "type": "string" }, "description": "Subset of skills whose bundled binaries/scripts may execute" },
                                         "allow_skill_tools": { "type": "boolean" },
                                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },
                                         "network_policy": { "type": "string" },
@@ -813,6 +815,7 @@ pub fn spec() -> Value {
                                     "cwd": "/workspace",
                                     "network": { "mode": "allowlist", "allow": ["github.com"] },
                                     "skills": ["code-review"],
+                                    "skill_tools": [],
                                     "allow_skill_tools": false,
                                     "agents": [
                                         { "title": "Lead", "agent_name": "lead", "is_master": true, "system_prompt": "Coordinate the team." },
@@ -871,7 +874,7 @@ pub fn spec() -> Value {
                 "patch": {
                     "tags": ["Teams"],
                     "summary": "Edit team settings",
-                    "description": "Updates the team name, provider/model/cwd defaults, network policy, skills, skill-tool flag, execution limits, and existing member titles/prompts/master role. Member rows can be matched by chat_id (preferred), agent_name, or title.",
+                    "description": "Updates the team name, provider/model/cwd defaults, network policy, skills, per-skill tool execution ids, execution limits, and existing member titles/prompts/master role. Member rows can be matched by chat_id (preferred), agent_name, or title.",
                     "parameters": [
                         { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
@@ -889,6 +892,7 @@ pub fn spec() -> Value {
                                         "prompt": { "type": "string", "maxLength": 4000, "description": "Team-wizard task prompt; empty string clears it" },
                                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },
                                         "skills": { "type": "array", "items": { "type": "string" } },
+                                        "skill_tools": { "type": "array", "items": { "type": "string" } },
                                         "allow_skill_tools": { "type": "boolean" },
                                         "max_spawned_agents": { "type": "integer", "minimum": 0, "maximum": 16, "description": "0 disables leader agent management; >0 enables team-management skill for the master and caps live leader-spawned agents." },
                                         "limits": { "$ref": "#/components/schemas/ExecutionLimits" },
@@ -905,6 +909,7 @@ pub fn spec() -> Value {
                                                     "provider": { "type": "string" },
                                                     "model": { "type": "string" },
                                                     "skills": { "type": "array", "items": { "type": "string" } },
+                                                    "skill_tools": { "type": "array", "items": { "type": "string" } },
                                                     "allow_skill_tools": { "type": "boolean" }
                                                 }
                                             }
@@ -990,6 +995,7 @@ pub fn spec() -> Value {
                                         "provider": { "type": "string" },
                                         "model": { "type": "string" },
                                         "skills": { "type": "array", "items": { "type": "string" } },
+                                        "skill_tools": { "type": "array", "items": { "type": "string" } },
                                         "allow_skill_tools": { "type": "boolean", "default": false }
                                     }
                                 },
@@ -1097,6 +1103,7 @@ pub fn spec() -> Value {
                                         "model": { "type": "string" },
                                         "model_options": { "$ref": "#/components/schemas/ModelOptions" },
                                         "skills": { "type": "array", "items": { "type": "string" }, "description": "Omit to inherit team skills; [] means no skills" },
+                                        "skill_tools": { "type": "array", "items": { "type": "string" } },
                                         "allow_skill_tools": { "type": "boolean" }
                                     }
                                 }
@@ -1413,6 +1420,7 @@ pub fn spec() -> Value {
                         "model": { "type": "string" },
                         "system_prompt": { "type": "string" },
                         "skills": { "type": "array", "items": { "type": "string" }, "description": "Omitted/[] means no skills" },
+                        "skill_tools": { "type": "array", "items": { "type": "string" }, "description": "Selected skill ids whose bundled binaries/scripts may execute" },
                         "allow_skill_tools": { "type": "boolean", "default": false },
                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },
                         "network_policy": { "type": "string" },
@@ -1449,6 +1457,7 @@ pub fn spec() -> Value {
                         "network_policy": { "type": "string" },
                         "network_allow": { "type": "array", "items": { "type": "string" } },
                         "skills": { "type": "array", "items": { "type": "string" } },
+                        "skill_tools": { "type": "array", "items": { "type": "string" }, "description": "Selected skill ids whose bundled binaries/scripts may execute" },
                         "allow_skill_tools": { "type": "boolean", "default": false },
                         "max_spawned_agents": { "type": "integer", "minimum": 0, "maximum": 16, "default": 0, "description": "When > 0, enables the team-management skill for the master/leader and caps how many extra agents it may spawn and manage at once." },
                         "limits": { "$ref": "#/components/schemas/ExecutionLimits" },
@@ -1469,6 +1478,7 @@ pub fn spec() -> Value {
                                     "model": { "type": "string" },
                                     "model_options": { "$ref": "#/components/schemas/ModelOptions" },
                                     "skills": { "type": "array", "items": { "type": "string" } },
+                                    "skill_tools": { "type": "array", "items": { "type": "string" } },
                                     "allow_skill_tools": { "type": "boolean" }
                                 }
                             }
@@ -1492,6 +1502,7 @@ pub fn spec() -> Value {
                         "provider": { "type": "string", "nullable": true },
                         "system_prompt": { "type": "string", "nullable": true },
                         "skills": { "type": "array", "items": { "type": "string" } },
+                        "skill_tools": { "type": "array", "items": { "type": "string" } },
                         "allow_skill_tools": { "type": "boolean" },
                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },
                         "limits": { "$ref": "#/components/schemas/ExecutionLimits" },

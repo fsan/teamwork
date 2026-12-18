@@ -1409,13 +1409,53 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
 .skill-folder-head { cursor: pointer; }
 .skill-folder-body { padding: 6px 8px 8px 10px; }
 .skill-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+.skill-option-main {
   display: grid;
   grid-template-columns: 15px 15px minmax(0, 1fr);
   align-items: start;
   gap: 9px;
-  padding: 8px 10px;
+  flex: 1;
   min-width: 0;
+  cursor: pointer;
 }
+.skill-option.unselected { opacity: 0.78; }
+.skill-tool-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-top: -1px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.skill-tool-toggle:hover:not(:disabled) {
+  border-color: var(--line);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+.skill-tool-toggle.active,
+.skill-tool-toggle-all.active {
+  color: #9ef0c4;
+  border-color: rgba(69, 214, 144, 0.45);
+  background: rgba(69, 214, 144, 0.14);
+}
+.skill-tool-toggle:disabled { opacity: 0.35; cursor: not-allowed; }
+.skill-tool-toggle:focus-visible,
+.skill-tool-toggle-all:focus-visible { outline: 2px solid var(--accent-soft); outline-offset: 2px; }
 .skill-option:hover { background: rgba(255, 255, 255, 0.035); border-color: var(--line); }
 .skill-option input[type="checkbox"] {
   width: 15px;

@@ -207,8 +207,11 @@ planner; Settings overrides are stored in app state and take precedence.
   By default an uploaded skill goes to a session-only volume (`/data/session-skills`) and is
   selectable only by the agent/team being created; tick **Save to library for future sessions** (or
   upload from Settings) to save it in `./skills/<name>/` for future sessions.
-- **Skill tool execution flag** — both creation modals have **Allow executing binaries/scripts
-  bundled in skills** (off by default; team flag applies to all agents, and the API also accepts a
+- **Per-skill tool execution** — each skill row in the picker has a 🔧 toggle (off/read-only by
+  default) and the picker toolbar has icon buttons with tooltips to disable all tools (click again
+  to restore the previous per-skill selection), enable tools for all selected skills, select all
+  shown skills, or clear the selection. The API accepts `skill_tools: [skill-id]` and still accepts
+  the legacy `allow_skill_tools` boolean
   per-agent override). When off, the app creates a per-agent read-only runtime copy in
   `/data/agent-skills/<agent-name>/` with execute/setuid bits stripped from regular files; Herdr
   mounts only that runtime volume read-only (never the library or session volumes). A Pi extension
@@ -322,7 +325,7 @@ so coordination uses the same supported Herdr path as user chat messages.
   An omitted or empty `skills` field in the API adds **no** skills; list explicit ids to enable
   them; unknown ids return `400`.
 - Selected skill ids (library ids or session upload ids) are persisted per chat (`ChatMeta.skills`,
-  exposed as `skills` on each chat in `/api/state`), along with `allow_skill_tools` (exposed on
+  exposed as `skills` on each chat in `/api/state`), along with `skill_tools` and legacy `allow_skill_tools` (exposed on
   each chat in `/api/state`); per-agent overrides are supported for teams.
 
 ### Skill tool execution policy
@@ -338,7 +341,7 @@ so coordination uses the same supported Herdr path as user chat messages.
 - `true`: runtime copies keep executable bits (`0755` for executable files, `0644` for data), and
   Pi can run bundled binaries/scripts with bash.
 - The extension reads the live per-agent policy file written by the app on every turn/tool call, so
-  toggling `allow_skill_tools` (or changing skills) via **Edit settings** applies to an existing
+  toggling per-skill tools (`skill_tools`) or changing skills via **Edit settings** applies to an existing
   agent after **Resume execution** without recreating the chat.
 - **Why not SELinux / limits:** SELinux is a host-level mandatory access control system and is not
   a good fit for per-chat dynamic policy in Docker Compose (Docker Desktop/macOS has no SELinux;

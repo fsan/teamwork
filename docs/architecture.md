@@ -12,7 +12,7 @@
    - Scans `/data/skills` (library) and `/data/session-skills` (per-upload session skills,
      `src/skill_upload.rs`) for `SKILL.md` metadata and exposes library skills via `/api/skills`
      (with `?q=` search/filtering, `?include_session=true`, and JSON creation via `POST /api/skills`);
-     stores selected skill ids + `allow_skill_tools` per chat. Handles template download and
+     stores selected skill ids + per-skill `skill_tools` (and legacy `allow_skill_tools`) per chat. Handles template download and
      zip/tar/tar.gz uploads. Creates sanitized per-agent runtime skill copies in
      `/data/agent-skills/<agent-name>/` via `src/skill_tools.rs`.
    - Owns chat metadata and archived workspaces (`/data/app/state.json`) and generates
@@ -102,9 +102,9 @@
 - API semantics: omitted `skills` or `[]` → no skills; `[ids]` → exactly those (library or
   session-upload ids); unknown ids → 400. The UI picker starts with nothing selected and offers
   fuzzy search plus collapsible folder groups (Skill library folders and Session uploads); library
-  skills can be deleted from the Settings modal (`DELETE /api/skills?id=...`). `allow_skill_tools` defaults to `false` per agent (for
+  skills can be deleted from the Settings modal (`DELETE /api/skills?id=...`). `skill_tools` defaults to empty per agent (for
   teams: top-level value, optionally overridden per agent). Selected ids and policy are persisted in
-  `ChatMeta.skills` / `ChatMeta.allow_skill_tools` and shown on chat/team headers (skills displayed
+  `ChatMeta.skills` / `ChatMeta.skill_tools` (plus legacy `allow_skill_tools`) and shown on chat/team headers (skills displayed
   by basename for session uploads).
 - **Why not SELinux / limits:** SELinux/AppArmor/Landlock are host/kernel MAC mechanisms, not a good
   fit for dynamic per-chat policy inside a single shared root container in Docker Compose (and

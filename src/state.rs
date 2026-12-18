@@ -384,6 +384,11 @@ pub struct ChatMeta {
     pub team_role: Option<String>,
     #[serde(default)]
     pub skills: Vec<String>,
+    /// Subset of `skills` whose bundled binaries/scripts may execute. Kept in
+    /// sync with `allow_skill_tools` for older clients; when empty, all
+    /// selected skills are read-only.
+    #[serde(default)]
+    pub skill_tools: Vec<String>,
     #[serde(default)]
     pub allow_skill_tools: bool,
     /// Configured provider/model/cwd and system prompt (used to prefill and persist settings edits).
@@ -453,6 +458,8 @@ pub struct TeamMeta {
     #[serde(default)]
     pub skills: Vec<String>,
     #[serde(default)]
+    pub skill_tools: Vec<String>,
+    #[serde(default)]
     pub allow_skill_tools: bool,
     /// When the team-management skill is enabled this caps how many extra
     /// agents the master/leader may spawn and manage at the same time.
@@ -480,10 +487,26 @@ pub struct Store {
 
 impl Store {
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        let mut store: Self = match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
             Err(_) => Self::default(),
+        };
+        // Migrate legacy all-or-nothing skill-tool flags into per-skill ids.
+        for meta in store.chats.values_mut() {
+            if meta.allow_skill_tools && meta.skill_tools.is_empty() {
+                meta.skill_tools = meta.skills.clone();
+            }
+            meta.skill_tools
+                .retain(|id| meta.skills.iter().any(|skill| skill == id));
         }
+        for team in store.teams.values_mut() {
+            if team.allow_skill_tools && team.skill_tools.is_empty() {
+                team.skill_tools = team.skills.clone();
+            }
+            team.skill_tools
+                .retain(|id| team.skills.iter().any(|skill| skill == id));
+        }
+        store
     }
 
     pub fn save(&self, path: &Path) {
@@ -514,6 +537,7 @@ impl Store {
             team_id: None,
             team_role: None,
             skills: Vec::new(),
+            skill_tools: Vec::new(),
             allow_skill_tools: false,
             provider: None,
             model: None,
@@ -584,6 +608,7 @@ pub struct ChatView {
     pub team_name: Option<String>,
     pub team_role: Option<String>,
     pub skills: Vec<String>,
+    pub skill_tools: Vec<String>,
     pub allow_skill_tools: bool,
     pub restore_state: Option<String>,
     pub limits: ExecutionLimits,
@@ -776,6 +801,7 @@ pub fn build_view_observed(
                 team_id: None,
                 team_role: None,
                 skills: Vec::new(),
+                skill_tools: Vec::new(),
                 allow_skill_tools: false,
                 provider: None,
                 model: None,
@@ -967,6 +993,7 @@ pub fn build_view_observed(
             team_name,
             team_role: meta.team_role.clone(),
             skills: meta.skills.clone(),
+            skill_tools: meta.skill_tools.clone(),
             allow_skill_tools: meta.allow_skill_tools,
             restore_state: meta.restore_state.clone(),
             limits: meta.limits.clone().normalized(),

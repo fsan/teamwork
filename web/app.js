@@ -90,7 +90,6 @@
     ntSkillUpload: $('ntSkillUpload'),
     ntSkillSave: $('ntSkillSave'),
     ntSkillUploadStatus: $('ntSkillUploadStatus'),
-    ntAllowSkillTools: $('ntAllowSkillTools'),
     ntEnableTeamManagement: $('ntEnableTeamManagement'),
     ntMaxSpawnedAgents: $('ntMaxSpawnedAgents'),
     ntMaxExecutionSecs: $('ntMaxExecutionSecs'),
@@ -112,7 +111,6 @@
     daProvider: $('daProvider'),
     daModel: $('daModel'),
     daSkills: $('daSkills'),
-    daAllowSkillTools: $('daAllowSkillTools'),
     daSubmit: $('daSubmit'),
     addTeamAgentError: $('addTeamAgentError'),
     newChatModal: $('newChatModal'),
@@ -136,7 +134,6 @@
     ncSkillUpload: $('ncSkillUpload'),
     ncSkillSave: $('ncSkillSave'),
     ncSkillUploadStatus: $('ncSkillUploadStatus'),
-    ncAllowSkillTools: $('ncAllowSkillTools'),
     ncMaxExecutionSecs: $('ncMaxExecutionSecs'),
     ncMaxInputTokens: $('ncMaxInputTokens'),
     ncMaxOutputTokens: $('ncMaxOutputTokens'),
@@ -1635,11 +1632,23 @@
   function pickerStateFor(el) {
     let st = skillPickerStates.get(el);
     if (!st) {
-      st = { query: '', collapsed: new Set(), selected: new Set() };
+      st = { query: '', collapsed: new Set(), selected: new Set(), toolSelected: new Set(), toolRestore: null };
       skillPickerStates.set(el, st);
     }
     if (!(st.selected instanceof Set)) st.selected = new Set(Array.isArray(st.selected) ? st.selected : []);
+    if (!(st.toolSelected instanceof Set)) st.toolSelected = new Set(Array.isArray(st.toolSelected) ? st.toolSelected : []);
+    if (st.toolRestore === undefined) st.toolRestore = null;
+    else if (st.toolRestore && !(st.toolRestore instanceof Set)) {
+      st.toolRestore = new Set(Array.isArray(st.toolRestore) ? st.toolRestore : []);
+    }
     return st;
+  }
+
+  function skillToolButtonTitle(skillName, selected, toolOn) {
+    if (!selected) return `Select ${skillName} first to allow or block its bundled tools`;
+    return toolOn
+      ? `Bundled tools allowed for ${skillName} — click to block scripts/binaries`
+      : `Bundled tools blocked (read-only) for ${skillName} — click to allow scripts/binaries`;
   }
 
   function renderSkillsPicker(el, opts = {}) {
@@ -1651,9 +1660,20 @@
       if (!validIds.has(id)) st.selected.delete(id);
     }
     if (Array.isArray(opts.selectedIds)) {
-      st.selected = new Set(opts.selectedIds.filter((id) => validIds.has(id)));
+      st.selected = new Set(opts.selectedIds.map(String).filter((id) => validIds.has(id)));
     } else if (allSelected) {
       st.selected = new Set(skills.map((s) => s.id));
+    }
+    if (Array.isArray(opts.toolIds)) {
+      st.toolSelected = new Set(opts.toolIds.map(String).filter((id) => st.selected.has(id)));
+      st.toolRestore = null;
+    }
+    for (const id of [...st.toolSelected]) {
+      if (!st.selected.has(id)) st.toolSelected.delete(id);
+    }
+    if (st.toolRestore instanceof Set) {
+      st.toolRestore = new Set([...st.toolRestore].filter((id) => st.selected.has(id)));
+      if (!st.toolRestore.size) st.toolRestore = null;
     }
     const selected = st.selected;
     if (!skills.length) {
@@ -1680,7 +1700,12 @@
       groupsByKey.get(info.key).skills.push(entry.skill);
     }
     const groups = [...groupsByKey.values()].sort((a, b) => a.priority - b.priority || a.label.localeCompare(b.label));
-    const checkedCount = [...selected].filter((id) => skills.some((s) => s.id === id)).length;
+    const checkedCount = [...selected].filter((id) => validIds.has(id)).length;
+    const toolCount = [...st.toolSelected].filter((id) => selected.has(id) && validIds.has(id)).length;
+    const hasRestore = st.toolRestore instanceof Set && st.toolRestore.size > 0;
+    const toolToggleTitle = toolCount
+      ? 'Disable all skill tools (click again to restore the previous selection)'
+      : (hasRestore ? 'Restore the previously enabled skill tools' : 'No skill tools enabled');
     const folderHtml = groups.map((group) => {
       const collapsed = !query && st.collapsed.has(group.key);
       const rows = group.skills.map((skill) => {
@@ -1688,14 +1713,19 @@
         const sessionOnly = skill.saved === false;
         const checked = selected.has(skill.id);
         const leaf = skillLabel(skill.id);
-        return `<label class="skill-option">
-          <input type="checkbox" value="${escapeHtml(skill.id)}" ${checked ? 'checked' : ''}>
-          <span class="skill-option-icon">📄</span>
-          <span class="skill-option-text">
-            <strong>${escapeHtml(skill.name || leaf)}${sessionOnly ? '<span class="skill-option-tag">session only</span>' : ''} <span class="muted">· ${escapeHtml(skill.id)}</span></strong>
-            <small>${escapeHtml(desc)}</small>
-          </span>
-        </label>`;
+        const skillName = skill.name || leaf;
+        const toolOn = checked && st.toolSelected.has(skill.id);
+        return `<div class="skill-option ${checked ? '' : 'unselected'}">
+          <label class="skill-option-main">
+            <input type="checkbox" value="${escapeHtml(skill.id)}" ${checked ? 'checked' : ''}>
+            <span class="skill-option-icon">📄</span>
+            <span class="skill-option-text">
+              <strong>${escapeHtml(skillName)}${sessionOnly ? '<span class="skill-option-tag">session only</span>' : ''} <span class="muted">· ${escapeHtml(skill.id)}</span></strong>
+              <small>${escapeHtml(desc)}</small>
+            </span>
+          </label>
+          <button type="button" class="skill-tool-toggle ${toolOn ? 'active' : ''}" data-skill-tool="${escapeHtml(skill.id)}" aria-pressed="${toolOn ? 'true' : 'false'}" aria-label="${escapeHtml(skillToolButtonTitle(skillName, checked, toolOn))}" title="${escapeHtml(skillToolButtonTitle(skillName, checked, toolOn))}" ${checked ? '' : 'disabled'}>🔧</button>
+        </div>`;
       }).join('');
       return `<div class="skill-folder ${collapsed ? 'collapsed' : ''}" data-skill-group="${escapeHtml(group.key)}">
         <button type="button" class="skill-folder-head" data-skill-folder="${escapeHtml(group.key)}" title="Toggle folder">
@@ -1709,10 +1739,12 @@
     }).join('');
     el.innerHTML = `
       <div class="skills-picker-head">
-        <span class="muted">${scored.length} of ${skills.length} skill${skills.length === 1 ? '' : 's'} · <span data-skills-checked>${checkedCount} selected</span></span>
+        <span class="muted">${scored.length} of ${skills.length} skill${skills.length === 1 ? '' : 's'} · <span data-skills-checked>${checkedCount} selected · ${toolCount} tool${toolCount === 1 ? '' : 's'} allowed</span></span>
         <span class="skills-picker-actions">
-          <button type="button" class="btn ghost small" data-skills-all title="Select all skills currently shown">All shown</button>
-          <button type="button" class="btn ghost small" data-skills-none title="Clear all selections">Clear</button>
+          <button type="button" class="btn ghost small icon-btn skill-tool-toggle-all ${toolCount ? 'active' : ''}" data-skills-tool-off aria-label="${escapeHtml(toolToggleTitle)}" title="${escapeHtml(toolToggleTitle)}" ${toolCount || hasRestore ? '' : 'disabled'}>${hasRestore && !toolCount ? '↩' : '🔧'}</button>
+          <button type="button" class="btn ghost small icon-btn" data-skills-tool-all aria-label="Enable bundled tools for all selected skills" title="Enable bundled tools for all selected skills" ${checkedCount ? '' : 'disabled'}>🛠️</button>
+          <button type="button" class="btn ghost small icon-btn" data-skills-all aria-label="Enable all skills currently shown" title="Enable all skills currently shown">✅</button>
+          <button type="button" class="btn ghost small icon-btn" data-skills-none aria-label="Clear all skill selections" title="Clear all skill selections">🧹</button>
         </span>
       </div>
       <div class="skills-search-wrap">
@@ -1782,7 +1814,12 @@
   function selectedSkillIds(el) {
     const st = skillPickerStates.get(el);
     if (st && st.selected instanceof Set) return [...st.selected];
-    return [...el.querySelectorAll('input[type="checkbox"]:checked')].map((cb) => cb.value);
+    return [...el.querySelectorAll('.skill-option-main input[type="checkbox"]:checked')].map((cb) => cb.value);
+  }
+
+  function selectedSkillToolIds(el) {
+    const st = pickerStateFor(el);
+    return [...st.toolSelected].filter((id) => st.selected.has(id));
   }
 
   function updateSkillPickerCount(el) {
@@ -1791,18 +1828,30 @@
     if (!countEl) return;
     const ids = new Set(pickerSkills().map((s) => s.id));
     const count = [...st.selected].filter((id) => ids.has(id)).length;
-    countEl.textContent = `${count} selected`;
+    const toolCount = [...st.toolSelected].filter((id) => st.selected.has(id) && ids.has(id)).length;
+    countEl.textContent = `${count} selected · ${toolCount} tool${toolCount === 1 ? '' : 's'} allowed`;
   }
 
-  function applySkillSelectionToPicker(el, ids) {
+  function applySkillSelectionToPicker(el, ids, toolIds) {
     const wanted = Array.isArray(ids) ? ids.map(String) : [];
     const available = new Set(pickerSkills().map((s) => s.id));
     const valid = wanted.filter((id) => available.has(id));
     const missing = wanted.filter((id) => !available.has(id));
-    renderSkillsPicker(el, { selectedIds: valid });
+    const opts = { selectedIds: valid };
+    if (Array.isArray(toolIds)) opts.toolIds = toolIds.map(String);
+    renderSkillsPicker(el, opts);
     if (missing.length) {
       toast(`${missing.length} template skill${missing.length === 1 ? '' : 's'} not available: ${missing.join(', ')}`, 'error');
     }
+  }
+
+  function resolvedSkillToolIds(item) {
+    const skills = Array.isArray(item?.skills) ? item.skills.map(String) : [];
+    if (Array.isArray(item?.skill_tools)) {
+      const wanted = new Set(item.skill_tools.map(String));
+      return skills.filter((id) => wanted.has(id));
+    }
+    return item?.allow_skill_tools === true ? skills.slice() : [];
   }
 
   function updateTeamManagementControls() {
@@ -1822,8 +1871,12 @@
     const available = pickerSkills().some((s) => s.id === TEAM_MANAGEMENT_SKILL_ID);
     if (!available && selected) return;
     const st = pickerStateFor(els.ntSkills);
-    if (selected) st.selected.add(TEAM_MANAGEMENT_SKILL_ID);
-    else st.selected.delete(TEAM_MANAGEMENT_SKILL_ID);
+    if (selected) {
+      st.selected.add(TEAM_MANAGEMENT_SKILL_ID);
+    } else {
+      st.selected.delete(TEAM_MANAGEMENT_SKILL_ID);
+      st.toolSelected.delete(TEAM_MANAGEMENT_SKILL_ID);
+    }
     renderSkillsPicker(els.ntSkills, { preserveSelection: true });
   }
 
@@ -1857,24 +1910,57 @@
       renderSkillsPicker(el, { preserveSelection: true, focusSearch: true });
     });
     el.addEventListener('change', (event) => {
-      const cb = event.target.closest('input[type="checkbox"]');
+      const cb = event.target.closest('.skill-option-main input[type="checkbox"]');
       if (!cb) return;
       const st = pickerStateFor(el);
-      if (cb.checked) st.selected.add(cb.value);
-      else st.selected.delete(cb.value);
-      updateSkillPickerCount(el);
+      if (cb.checked) {
+        st.selected.add(cb.value);
+      } else {
+        st.selected.delete(cb.value);
+        st.toolSelected.delete(cb.value);
+        if (st.toolRestore instanceof Set) st.toolRestore.delete(cb.value);
+      }
+      renderSkillsPicker(el, { preserveSelection: true });
     });
     el.addEventListener('click', (event) => {
       const st = pickerStateFor(el);
-      if (event.target.closest('[data-skills-all]')) {
-        el.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      const toolBtn = event.target.closest('[data-skill-tool]');
+      if (toolBtn) {
+        event.preventDefault();
+        const id = toolBtn.getAttribute('data-skill-tool');
+        if (!id || !st.selected.has(id)) return;
+        if (st.toolSelected.has(id)) st.toolSelected.delete(id);
+        else st.toolSelected.add(id);
+        st.toolRestore = null;
+        renderSkillsPicker(el, { preserveSelection: true });
+        return;
+      }
+      if (event.target.closest('[data-skills-tool-off]')) {
+        const activeTools = [...st.toolSelected].filter((id) => st.selected.has(id));
+        if (activeTools.length) {
+          st.toolRestore = new Set(activeTools);
+          st.toolSelected.clear();
+        } else if (st.toolRestore instanceof Set && st.toolRestore.size) {
+          st.toolSelected = new Set([...st.toolRestore].filter((id) => st.selected.has(id)));
+          st.toolRestore = null;
+        }
+        renderSkillsPicker(el, { preserveSelection: true });
+      } else if (event.target.closest('[data-skills-tool-all]')) {
+        const valid = new Set(pickerSkills().map((s) => s.id));
+        st.toolSelected = new Set([...st.selected].filter((id) => valid.has(id)));
+        st.toolRestore = null;
+        renderSkillsPicker(el, { preserveSelection: true });
+      } else if (event.target.closest('[data-skills-all]')) {
+        el.querySelectorAll('.skill-option-main input[type="checkbox"]').forEach((cb) => {
           cb.checked = true;
           st.selected.add(cb.value);
         });
         renderSkillsPicker(el, { preserveSelection: true });
       } else if (event.target.closest('[data-skills-none]')) {
         st.selected.clear();
-        el.querySelectorAll('input[type="checkbox"]').forEach((cb) => { cb.checked = false; });
+        st.toolSelected.clear();
+        st.toolRestore = null;
+        el.querySelectorAll('.skill-option-main input[type="checkbox"]').forEach((cb) => { cb.checked = false; });
         renderSkillsPicker(el, { preserveSelection: true });
       } else if (event.target.closest('[data-skills-search-clear]')) {
         st.query = '';
@@ -2183,13 +2269,14 @@
     els.chatAvatar.title = chat.team_role === 'master' ? 'Team lead avatar' : 'Agent avatar';
     els.statusPill.className = `status-pill ${chat.status}`;
     els.statusPill.textContent = statusText(chat);
+    const chatSkillTools = resolvedSkillToolIds(chat);
     const metaParts = [
       chat.team_name ? `👥 Team: ${chat.team_name}${chat.team_role === 'master' ? ' (you are viewing the master)' : ''}` : null,
       chat.workspace_label,
       chat.cwd,
       chat.model,
       chat.skills?.length ? `🧩 ${chat.skills.map(skillLabel).join(', ')}` : null,
-      chat.skills?.length ? `🔧 Skill tools ${chat.allow_skill_tools ? 'allowed' : 'blocked'}` : null,
+      chat.skills?.length ? (chatSkillTools.length ? `🔧 Skill tools: ${chatSkillTools.map(skillLabel).join(', ')}` : '🔒 Skill tools blocked') : null,
       limitsLabel(chat.limits) || null,
     ].filter(Boolean);
     els.chatMeta.textContent = metaParts.join(' · ');
@@ -2537,6 +2624,7 @@
       const messages = teamMessages.get(m.id) || [];
       const body = buildMessagesHtml(m, messages, { compact: true });
       const status = m.status_label || m.status || 'unknown';
+      const memberSkillTools = resolvedSkillToolIds(m);
       return `<section class="team-pane ${isActive ? 'active' : ''} ${isPaneMaximized ? 'maximized' : ''}" data-team-pane="${escapeHtml(m.id)}" draggable="${isMaximized ? 'false' : 'true'}">
         <header class="team-pane-head">
           <div class="team-pane-title">
@@ -2545,7 +2633,7 @@
             <span class="team-pane-name">${escapeHtml(m.title)}</span>
             <span class="role-badge ${isMaster ? 'master' : ''}">${isMaster ? 'MASTER' : 'member'}</span>
             ${m.skills?.length ? `<span class="skill-badge" title="Skills: ${escapeHtml(m.skills.join(', '))}">🧩 ${escapeHtml(m.skills.map(skillLabel).join(', '))}</span>` : ''}
-            ${m.skills?.length ? `<span class="tool-policy-badge ${m.allow_skill_tools ? 'allowed' : ''}" title="Skill tool execution ${m.allow_skill_tools ? 'allowed' : 'blocked'} for this agent">🔧 ${m.allow_skill_tools ? 'tools allowed' : 'tools blocked'}</span>` : ''}
+            ${m.skills?.length ? `<span class="tool-policy-badge ${memberSkillTools.length ? 'allowed' : ''}" title="${escapeHtml(memberSkillTools.length ? `Bundled tools allowed for: ${memberSkillTools.join(', ')}` : 'Bundled skill tools blocked (read-only) for all selected skills')}">🔧 ${memberSkillTools.length ? `tools: ${escapeHtml(memberSkillTools.map(skillLabel).join(', '))}` : 'tools blocked'}</span>` : ''}
             ${m.limit_hit ? `<span class="limit-badge" title="${escapeHtml(limitHitText(m.limit_hit))}">limit reached</span>` : ''}
           </div>
           <div class="team-pane-meta">
@@ -3952,7 +4040,6 @@
     updateNewChatNetworkFields();
     els.ncWorkspaceLabelWrap.classList.toggle('hidden', Boolean(firstExisting));
     els.ncWorkspaceLabel.value = '';
-    els.ncAllowSkillTools.checked = false;
     applyLimitsToForm('nc', null);
     updateChatModalChrome();
     openModal(els.newChatModal);
@@ -3986,15 +4073,15 @@
     els.ncNetworkPolicy.value = net.mode || 'allowlist';
     els.ncAllow.value = (net.allow || []).join('\n');
     updateNewChatNetworkFields();
-    els.ncAllowSkillTools.checked = Boolean(chat.allow_skill_tools);
     applyLimitsToForm('nc', chat.limits || null);
     els.ncAgentName.value = chat.agent_name || '';
     els.ncSystemPrompt.value = chat.system_prompt || '';
     const initialSkills = Array.isArray(chat.skills) ? chat.skills.slice() : [];
-    renderSkillsPicker(els.ncSkills, { selectedIds: initialSkills });
+    const initialSkillTools = resolvedSkillToolIds(chat);
+    renderSkillsPicker(els.ncSkills, { selectedIds: initialSkills, toolIds: initialSkillTools });
     fetchSkills().then(() => {
       if (!els.newChatModal.classList.contains('hidden') && chatModalEditingId === chat.id) {
-        renderSkillsPicker(els.ncSkills, { selectedIds: initialSkills });
+        renderSkillsPicker(els.ncSkills, { selectedIds: initialSkills, toolIds: initialSkillTools });
       }
     });
     updateChatModalChrome();
@@ -4036,6 +4123,8 @@
       els.newChatError.classList.remove('hidden');
       return;
     }
+    const payloadSkills = selectedSkillIds(els.ncSkills);
+    const payloadSkillTools = selectedSkillToolIds(els.ncSkills).filter((id) => payloadSkills.includes(id));
     const payload = {
       title,
       workspace_id: workspaceId === '__new__' ? null : workspaceId,
@@ -4046,8 +4135,9 @@
       model_options: modelOptions || {},
       agent_name: els.ncAgentName.value.trim(),
       system_prompt: els.ncSystemPrompt.value.trim(),
-      skills: selectedSkillIds(els.ncSkills),
-      allow_skill_tools: Boolean(els.ncAllowSkillTools?.checked),
+      skills: payloadSkills,
+      skill_tools: payloadSkillTools,
+      allow_skill_tools: payloadSkillTools.length > 0,
       limits: collectLimits('nc'),
       network: {
         mode: els.ncNetworkPolicy.value,
@@ -4378,7 +4468,6 @@
     updateNewTeamNetworkFields();
     els.ntWorkspaceLabelWrap.classList.toggle('hidden', Boolean(firstExisting));
     els.ntWorkspaceLabel.value = '';
-    els.ntAllowSkillTools.checked = false;
     applyTeamManagementToForm(0);
     applyLimitsToForm('nt', null);
     addTeamAgentRow({
@@ -4416,6 +4505,7 @@
       cwd: master.cwd || ws?.cwd || '',
       network: master.network || { mode: 'allowlist', allow: [] },
       skills: master.skills || [],
+      skill_tools: resolvedSkillToolIds(master),
       allow_skill_tools: Boolean(master.allow_skill_tools),
       max_spawned_agents: 0,
       limits: master.limits || {},
@@ -4453,17 +4543,17 @@
     els.ntWorkspace.value = team.workspace_id || (ws ? ws.id : '__new__');
     els.ntWorkspaceLabelWrap.classList.add('hidden');
     els.ntWorkspaceLabel.value = '';
-    els.ntAllowSkillTools.checked = Boolean(team.allow_skill_tools);
     const managementEnabled = applyTeamManagementToForm(team.max_spawned_agents);
     applyLimitsToForm('nt', team.limits || null);
     const initialSkills = Array.isArray(team.skills) ? team.skills.slice() : [];
     if (managementEnabled && !initialSkills.includes(TEAM_MANAGEMENT_SKILL_ID)) {
       initialSkills.push(TEAM_MANAGEMENT_SKILL_ID);
     }
-    renderSkillsPicker(els.ntSkills, { selectedIds: initialSkills });
+    const initialSkillTools = resolvedSkillToolIds({ ...team, skills: initialSkills });
+    renderSkillsPicker(els.ntSkills, { selectedIds: initialSkills, toolIds: initialSkillTools });
     fetchSkills().then(() => {
       if (!els.newTeamModal.classList.contains('hidden')) {
-        renderSkillsPicker(els.ntSkills, { selectedIds: initialSkills });
+        renderSkillsPicker(els.ntSkills, { selectedIds: initialSkills, toolIds: initialSkillTools });
       }
     });
     const agents = Array.isArray(team.agents) ? team.agents.slice(0, MAX_TEAM_MEMBERS) : [];
@@ -4553,7 +4643,7 @@
     els.ntSubmit.textContent = teamSubmitDefaultLabel();
   }
 
-  function teamPlanPermissionChips(network, skillIds, allowSkillTools) {
+  function teamPlanPermissionChips(network, skillIds, skillToolIds) {
     const mode = network?.mode || 'allowlist';
     const allow = Array.isArray(network?.allow) ? network.allow : [];
     let networkLabel = 'No internet';
@@ -4565,9 +4655,12 @@
     const skills = Array.isArray(skillIds) && skillIds.length
       ? skillIds.map((id) => skillLabel(id)).join(', ')
       : 'none';
+    const toolSkills = Array.isArray(skillToolIds) && skillToolIds.length
+      ? skillToolIds.map((id) => skillLabel(id)).join(', ')
+      : '';
     return `<span class="team-wizard-chip">🌐 ${escapeHtml(networkLabel)}</span>
       <span class="team-wizard-chip">🧩 Skills: ${escapeHtml(skills)}</span>
-      <span class="team-wizard-chip">${allowSkillTools ? '⚙ Skill tools allowed' : '🔒 Skill tools blocked'}</span>`;
+      <span class="team-wizard-chip">${toolSkills ? `⚙ Skill tools: ${escapeHtml(toolSkills)}` : '🔒 Skill tools blocked'}</span>`;
   }
 
   function applyTeamProposal(proposal, meta = {}) {
@@ -4606,24 +4699,26 @@
       els.ntAllow.value = (Array.isArray(proposal.network.allow) ? proposal.network.allow : []).join('\n');
       updateNewTeamNetworkFields();
     }
-    if (typeof proposal.allow_skill_tools === 'boolean' && els.ntAllowSkillTools) {
-      els.ntAllowSkillTools.checked = proposal.allow_skill_tools;
-    }
-    if (Array.isArray(proposal.skills)) {
-      applySkillSelectionToPicker(els.ntSkills, proposal.skills);
+    if (Array.isArray(proposal.skills) || Array.isArray(proposal.skill_tools) || typeof proposal.allow_skill_tools === 'boolean') {
+      const nextSkills = Array.isArray(proposal.skills) ? proposal.skills : selectedSkillIds(els.ntSkills);
+      const nextTools = Array.isArray(proposal.skill_tools)
+        ? proposal.skill_tools
+        : (proposal.allow_skill_tools === true ? nextSkills : []);
+      applySkillSelectionToPicker(els.ntSkills, nextSkills, nextTools);
     }
 
     const network = (proposal.network && typeof proposal.network === 'object')
       ? proposal.network
       : { mode: els.ntNetworkPolicy.value, allow: splitListInput(els.ntAllow.value) };
     const chosenSkills = Array.isArray(proposal.skills) ? proposal.skills : selectedSkillIds(els.ntSkills);
+    const chosenSkillTools = selectedSkillToolIds(els.ntSkills);
     const summary = proposal.summary ? `<div class="team-wizard-summary">${escapeHtml(proposal.summary)}</div>` : '';
     const modelNote = meta.model ? `<span class="muted">Planned with ${escapeHtml(meta.model)}</span>` : '';
     els.ntWizardStatus.innerHTML = `<div class="team-wizard-status-head"><strong>Proposed team ready</strong>${modelNote}</div>
       ${summary}
       <div class="team-wizard-chips">
         <span class="team-wizard-chip">👥 ${agents.length} agent${agents.length === 1 ? '' : 's'}</span>
-        ${teamPlanPermissionChips(network, chosenSkills, Boolean(proposal.allow_skill_tools))}
+        ${teamPlanPermissionChips(network, chosenSkills, chosenSkillTools)}
       </div>
       <div class="muted">Review and adapt the name, agents, prompts, skills and permissions below. When you are happy, click <strong>Confirm &amp; create team</strong>.</div>`;
     els.ntWizardStatus.classList.remove('hidden');
@@ -4737,6 +4832,7 @@
     if (management.enabled && !payloadSkills.includes(TEAM_MANAGEMENT_SKILL_ID)) {
       payloadSkills.push(TEAM_MANAGEMENT_SKILL_ID);
     }
+    const payloadSkillTools = selectedSkillToolIds(els.ntSkills).filter((id) => payloadSkills.includes(id));
     const payload = {
       name,
       workspace_id: workspaceId === '__new__' ? null : workspaceId,
@@ -4751,7 +4847,8 @@
         allow,
       },
       skills: payloadSkills,
-      allow_skill_tools: Boolean(els.ntAllowSkillTools?.checked),
+      skill_tools: payloadSkillTools,
+      allow_skill_tools: payloadSkillTools.length > 0,
       max_spawned_agents: management.max_spawned_agents,
       limits: collectLimits('nt'),
       agents,
@@ -4821,7 +4918,6 @@
     fillModelOptions(document, 'da', (defaults.model_options && Object.keys(defaults.model_options).length)
       ? defaults.model_options
       : (daTplModel && daTplModel.options ? daTplModel.options : {}));
-    els.daAllowSkillTools.checked = false;
     populateModelInputs();
     sessionSkills = [];
     skillPickerStates.delete(els.daSkills);
@@ -4857,6 +4953,8 @@
       els.addTeamAgentError.classList.remove('hidden');
       return;
     }
+    const payloadSkills = selectedSkillIds(els.daSkills);
+    const payloadSkillTools = selectedSkillToolIds(els.daSkills).filter((id) => payloadSkills.includes(id));
     const payload = {
       title,
       agent_name: els.daAgentName.value.trim() || null,
@@ -4864,8 +4962,9 @@
       provider: els.daProvider.value.trim() || null,
       model: els.daModel.value.trim() || null,
       model_options: modelOptions,
-      skills: selectedSkillIds(els.daSkills),
-      allow_skill_tools: Boolean(els.daAllowSkillTools?.checked),
+      skills: payloadSkills,
+      skill_tools: payloadSkillTools,
+      allow_skill_tools: payloadSkillTools.length > 0,
     };
     els.daSubmit.disabled = true;
     els.daSubmit.textContent = 'Adding…';
@@ -5105,6 +5204,8 @@
   }
 
   function collectChatTemplateData() {
+    const skills = selectedSkillIds(els.ncSkills);
+    const skillTools = selectedSkillToolIds(els.ncSkills).filter((id) => skills.includes(id));
     return {
       title: els.ncTitle.value.trim(),
       cwd: els.ncCwd.value.trim() || null,
@@ -5113,8 +5214,9 @@
       model_options: collectModelOptions(document, 'nc') || {},
       agent_name: els.ncAgentName.value.trim() || null,
       system_prompt: els.ncSystemPrompt.value.trim() || null,
-      skills: selectedSkillIds(els.ncSkills),
-      allow_skill_tools: Boolean(els.ncAllowSkillTools?.checked),
+      skills,
+      skill_tools: skillTools,
+      allow_skill_tools: skillTools.length > 0,
       limits: collectLimits('nc'),
       network: {
         mode: els.ncNetworkPolicy.value || 'allowlist',
@@ -5132,17 +5234,24 @@
     if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nc', d.model_options);
     if (typeof d.agent_name === 'string') els.ncAgentName.value = d.agent_name;
     if (typeof d.system_prompt === 'string') els.ncSystemPrompt.value = d.system_prompt;
-    if (typeof d.allow_skill_tools === 'boolean' && els.ncAllowSkillTools) els.ncAllowSkillTools.checked = d.allow_skill_tools;
     applyLimitsToForm('nc', d.limits);
     if (d.network && typeof d.network === 'object') {
       els.ncNetworkPolicy.value = d.network.mode || 'allowlist';
       els.ncAllow.value = (Array.isArray(d.network.allow) ? d.network.allow : []).join('\n');
       updateNewChatNetworkFields();
     }
-    if (Array.isArray(d.skills)) applySkillSelectionToPicker(els.ncSkills, d.skills);
+    if (Array.isArray(d.skills) || Array.isArray(d.skill_tools) || typeof d.allow_skill_tools === 'boolean') {
+      const nextSkills = Array.isArray(d.skills) ? d.skills : selectedSkillIds(els.ncSkills);
+      const nextTools = Array.isArray(d.skill_tools)
+        ? d.skill_tools
+        : (d.allow_skill_tools === true ? nextSkills : []);
+      applySkillSelectionToPicker(els.ncSkills, nextSkills, nextTools);
+    }
   }
 
   function collectTeamTemplateData() {
+    const skills = selectedSkillIds(els.ntSkills);
+    const skillTools = selectedSkillToolIds(els.ntSkills).filter((id) => skills.includes(id));
     const agents = [...els.teamAgentRows.querySelectorAll('[data-team-agent]')].map((row) => ({
       title: row.querySelector('[data-field="title"]').value.trim(),
       agent_name: row.querySelector('[data-field="agent_name"]').value.trim() || null,
@@ -5163,8 +5272,9 @@
         mode: els.ntNetworkPolicy.value || 'allowlist',
         allow: splitListInput(els.ntAllow.value),
       },
-      skills: selectedSkillIds(els.ntSkills),
-      allow_skill_tools: Boolean(els.ntAllowSkillTools?.checked),
+      skills,
+      skill_tools: skillTools,
+      allow_skill_tools: skillTools.length > 0,
       max_spawned_agents: collectTeamManagementSettings().max_spawned_agents,
       limits: collectLimits('nt'),
       agents,
@@ -5179,7 +5289,6 @@
     if (typeof d.provider === 'string') fillProviderSelect(els.ntProvider, d.provider);
     if (typeof d.model === 'string') els.ntModel.value = d.model;
     if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nt', d.model_options);
-    if (typeof d.allow_skill_tools === 'boolean' && els.ntAllowSkillTools) els.ntAllowSkillTools.checked = d.allow_skill_tools;
     const templateManagement = applyTeamManagementToForm(d.max_spawned_agents || 0);
     applyLimitsToForm('nt', d.limits);
     if (d.network && typeof d.network === 'object') {
@@ -5210,12 +5319,15 @@
       }
       updateTeamMemberCount();
     }
-    if (Array.isArray(d.skills) || templateManagement) {
+    if (Array.isArray(d.skills) || Array.isArray(d.skill_tools) || typeof d.allow_skill_tools === 'boolean' || templateManagement) {
       const templateSkills = Array.isArray(d.skills) ? d.skills.slice() : selectedSkillIds(els.ntSkills);
       if (templateManagement && !templateSkills.includes(TEAM_MANAGEMENT_SKILL_ID)) {
         templateSkills.push(TEAM_MANAGEMENT_SKILL_ID);
       }
-      applySkillSelectionToPicker(els.ntSkills, templateSkills);
+      const templateTools = Array.isArray(d.skill_tools)
+        ? d.skill_tools.slice()
+        : (d.allow_skill_tools === true ? templateSkills.slice() : []);
+      applySkillSelectionToPicker(els.ntSkills, templateSkills, templateTools);
     }
   }
 

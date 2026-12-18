@@ -1104,7 +1104,11 @@ fn render_markdown_transcript(chat: &ChatView, messages: &[crate::pi_session::Ch
         out.push_str(&format!("- Skills: {}\n", chat.skills.join(", ")));
         out.push_str(&format!(
             "- Skill tool execution: {}\n",
-            if chat.allow_skill_tools { "allowed" } else { "blocked" }
+            if chat.skill_tools.is_empty() {
+                "blocked".to_string()
+            } else {
+                format!("allowed for {}", chat.skill_tools.join(", "))
+            }
         ));
     }
     out.push_str(&format!(
@@ -1972,6 +1976,50 @@ fn set_chat_restore_state(shared: &Shared, chat_id: &str, state: &str) {
     }
 }
 
+/// Keep only tool-enabled skill ids that are still selected, preserving the
+/// selected-skill order.
+fn filter_skill_tools(selected_skill_ids: &[String], tool_ids: &[String]) -> Vec<String> {
+    selected_skill_ids
+        .iter()
+        .filter(|id| {
+            tool_ids
+                .iter()
+                .any(|raw| raw.trim().eq_ignore_ascii_case(id))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Resolve requested per-skill tool ids/names against selected skills.
+fn resolve_skill_tools(selected: &[SkillInfo], tool_ids: &[String]) -> Vec<String> {
+    selected
+        .iter()
+        .filter(|skill| {
+            tool_ids.iter().any(|raw| {
+                let raw = raw.trim();
+                raw.eq_ignore_ascii_case(&skill.id) || raw.eq_ignore_ascii_case(&skill.name)
+            })
+        })
+        .map(|skill| skill.id.clone())
+        .collect()
+}
+
+/// Compute the per-skill tool allowlist for a creation request. `skill_tools`
+/// takes precedence; the legacy boolean enables tools for all selected skills.
+fn create_skill_tools(
+    selected: &[SkillInfo],
+    skill_tools: Option<&[String]>,
+    allow_skill_tools: Option<bool>,
+) -> Vec<String> {
+    if let Some(list) = skill_tools {
+        resolve_skill_tools(selected, list)
+    } else if allow_skill_tools == Some(true) {
+        selected.iter().map(|skill| skill.id.clone()).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct CreateChatRequest {
     #[serde(default)]
@@ -1996,6 +2044,8 @@ struct CreateChatRequest {
     system_prompt: Option<String>,
     #[serde(default)]
     skills: Option<Vec<String>>,
+    #[serde(default)]
+    skill_tools: Option<Vec<String>>,
     #[serde(default)]
     allow_skill_tools: Option<bool>,
     #[serde(default)]
@@ -2073,13 +2123,18 @@ async fn create_chat(
     };
     let selected_skills = resolve_skill_selection(&cfg, req.skills.clone())?;
     let skill_ids: Vec<String> = selected_skills.iter().map(|s| s.id.clone()).collect();
-    let allow_skill_tools = req.allow_skill_tools.unwrap_or(false);
+    let skill_tools = create_skill_tools(
+        &selected_skills,
+        req.skill_tools.as_deref(),
+        req.allow_skill_tools,
+    );
+    let allow_skill_tools = !skill_tools.is_empty();
     let limits = req.limits.unwrap_or_default().normalized();
     let mut prepared_skills = PreparedAgentSkills::prepare(
         &cfg.agent_skills_dir,
         &agent_name,
         &selected_skills,
-        allow_skill_tools,
+        &skill_tools,
     )
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
     let token = uuid::Uuid::new_v4().simple().to_string();
@@ -2125,11 +2180,7 @@ async fn create_chat(
         set_env(key, no_proxy);
     }
     set_env("STORMO_SKILL_TOOLS_ALLOWED", if allow_skill_tools { "1" } else { "0" });
-    let blocked_skill_dirs = if allow_skill_tools {
-        Vec::new()
-    } else {
-        prepared_skills.blocked_dirs()
-    };
+    let blocked_skill_dirs = prepared_skills.blocked_dirs();
     set_env("STORMO_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
     write_agent_skill_policy(
         &cfg.agent_skills_dir,
@@ -2264,6 +2315,7 @@ async fn create_chat(
                 team_id: None,
                 team_role: None,
                 skills: skill_ids.clone(),
+                skill_tools: skill_tools.clone(),
                 allow_skill_tools,
                 provider: if provider.trim().is_empty() { None } else { Some(provider.trim().to_string()) },
                 model: if model.trim().is_empty() { None } else { Some(model.trim().to_string()) },
@@ -2300,6 +2352,7 @@ async fn create_chat(
                 "created_workspace": created_new_workspace,
                 "network": network,
                 "skills": skill_ids,
+                "skill_tools": skill_tools,
                 "allow_skill_tools": allow_skill_tools,
                 "limits": limits,
             })))
@@ -2466,7 +2519,7 @@ Return ONLY one JSON object, with no markdown fences and no commentary. Use exac
   "summary": "one or two sentences explaining the team design",
   "network": {"mode": "allowlist", "allow": ["host.example.com"]},
   "skills": ["skill-id"],
-  "allow_skill_tools": false,
+  "skill_tools": ["skill-id"],
   "agents": [
     {
       "title": "short human title (max 80 chars)",
@@ -2483,7 +2536,7 @@ Rules:
 - Every agent needs a distinct title and distinct lowercase slug. Give each a focused, concrete system_prompt (what files/work they own, what to report, and boundaries).
 - Permissions must follow least privilege. "network.mode" is "none", "allowlist", or "unrestricted". Prefer "none" unless the task needs the internet; use "allowlist" with only the needed hostnames when possible. Never use "unrestricted" unless clearly required.
 - "skills" must contain only ids from the provided Available skills list (or be empty). Do not invent skill ids.
-- "allow_skill_tools" must stay false unless a selected skill clearly requires executing bundled binaries/scripts; if false, skills are read-only.
+- "skill_tools" must be a subset of the selected "skills" ids and lists only the skills whose bundled binaries/scripts must execute for this task. Leave it [] unless a selected skill clearly requires running its bundled tools; skills not listed are read-only. Never invent skill ids or include unselected skills.
 - Keep system_prompt instructions aligned with the chosen permissions (for example, tell agents not to rely on internet access when network mode is "none")."#;
 
 async fn plan_team(
@@ -2624,10 +2677,15 @@ async fn plan_team(
     };
     let network = plan_network(proposal.get("network"), &fallback_network);
     let skill_ids = plan_skill_ids(proposal.get("skills"), &catalog);
-    let allow_skill_tools = proposal
-        .get("allow_skill_tools")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let skill_tools = if proposal.get("skill_tools").is_some() {
+        let parsed = plan_skill_ids(proposal.get("skill_tools"), &catalog);
+        filter_skill_tools(&skill_ids, &parsed)
+    } else if proposal.get("allow_skill_tools").and_then(Value::as_bool) == Some(true) {
+        skill_ids.clone()
+    } else {
+        Vec::new()
+    };
+    let allow_skill_tools = !skill_tools.is_empty();
     let summary = sanitize_team_text(
         proposal.get("summary").and_then(Value::as_str).unwrap_or(""),
         600,
@@ -2731,6 +2789,7 @@ async fn plan_team(
             "summary": summary,
             "network": network,
             "skills": skill_ids,
+            "skill_tools": skill_tools,
             "allow_skill_tools": allow_skill_tools,
             "agents": agents,
         }
@@ -2761,6 +2820,8 @@ struct TeamAgentRequest {
     model_options: Option<ModelOptions>,
     #[serde(default)]
     skills: Option<Vec<String>>,
+    #[serde(default)]
+    skill_tools: Option<Vec<String>>,
     #[serde(default)]
     allow_skill_tools: Option<bool>,
 }
@@ -2829,6 +2890,8 @@ struct CreateTeamRequest {
     #[serde(default)]
     skills: Option<Vec<String>>,
     #[serde(default)]
+    skill_tools: Option<Vec<String>>,
+    #[serde(default)]
     allow_skill_tools: Option<bool>,
     #[serde(default)]
     limits: Option<ExecutionLimits>,
@@ -2850,6 +2913,7 @@ struct PlannedTeamAgent {
     env: BTreeMap<String, String>,
     system_prompt: String,
     skills: Vec<SkillInfo>,
+    skill_tools: Vec<String>,
     allow_skill_tools: bool,
     token: String,
     network: NetworkPolicy,
@@ -3153,6 +3217,13 @@ async fn create_team(
         }
         None => Vec::new(),
     };
+    let team_skill_tools = if let Some(list) = req.skill_tools.as_deref() {
+        filter_skill_tools(&team_skill_ids, list)
+    } else if req.allow_skill_tools == Some(true) {
+        team_skill_ids.clone()
+    } else {
+        Vec::new()
+    };
     let used_names: HashSet<String> = view
         .chats
         .iter()
@@ -3205,9 +3276,22 @@ async fn create_team(
         if idx == master_idx && max_spawned_agents > 0 {
             ensure_management_skill(&cfg, &mut skills)?;
         }
-        let allow_skill_tools = a
-            .allow_skill_tools
-            .unwrap_or_else(|| req.allow_skill_tools.unwrap_or(false));
+        let skill_tools = if let Some(list) = a.skill_tools.as_deref() {
+            resolve_skill_tools(&skills, list)
+        } else if let Some(flag) = a.allow_skill_tools {
+            if flag {
+                skills.iter().map(|s| s.id.clone()).collect()
+            } else {
+                Vec::new()
+            }
+        } else if let Some(list) = req.skill_tools.as_deref() {
+            resolve_skill_tools(&skills, list)
+        } else if req.allow_skill_tools == Some(true) {
+            skills.iter().map(|s| s.id.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let allow_skill_tools = !skill_tools.is_empty();
         planned.push(PlannedTeamAgent {
             title,
             agent_name,
@@ -3219,6 +3303,7 @@ async fn create_team(
             env: resolved.env,
             system_prompt,
             skills,
+            skill_tools,
             allow_skill_tools,
             token: uuid::Uuid::new_v4().simple().to_string(),
             network: network.clone(),
@@ -3231,7 +3316,7 @@ async fn create_team(
             &cfg.agent_skills_dir,
             &agent.agent_name,
             &agent.skills,
-            agent.allow_skill_tools,
+            &agent.skill_tools,
         )
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
         prepared_agents.push(prepared);
@@ -3287,11 +3372,7 @@ async fn create_team(
                 &master_name,
                 &roster,
             );
-            let blocked = if agent.allow_skill_tools {
-                Vec::new()
-            } else {
-                prepared_agents[idx].blocked_dirs()
-            };
+            let blocked = prepared_agents[idx].blocked_dirs();
             build_team_agent_env(
                 &cfg,
                 agent,
@@ -3306,11 +3387,7 @@ async fn create_team(
 
     for idx in 0..planned.len() {
         let agent = &planned[idx];
-        let blocked = if agent.allow_skill_tools {
-            Vec::new()
-        } else {
-            prepared_agents[idx].blocked_dirs()
-        };
+        let blocked = prepared_agents[idx].blocked_dirs();
         write_agent_skill_policy(
             &cfg.agent_skills_dir,
             &agent.agent_name,
@@ -3410,7 +3487,8 @@ async fn create_team(
                 prompt: team_prompt.clone(),
                 network: network.clone(),
                 skills: team_skill_ids.clone(),
-                allow_skill_tools: req.allow_skill_tools.unwrap_or(false),
+                skill_tools: team_skill_tools.clone(),
+                allow_skill_tools: !team_skill_tools.is_empty(),
                 max_spawned_agents,
             },
         );
@@ -3427,6 +3505,7 @@ async fn create_team(
                     team_id: Some(team_id.clone()),
                     team_role: Some(agent.role.clone()),
                     skills: agent.skills.iter().map(|s| s.id.clone()).collect(),
+                    skill_tools: agent.skill_tools.clone(),
                     allow_skill_tools: agent.allow_skill_tools,
                     provider: if agent.provider.trim().is_empty() { None } else { Some(agent.provider.trim().to_string()) },
                     model: if agent.model.trim().is_empty() { None } else { Some(agent.model.trim().to_string()) },
@@ -3462,6 +3541,7 @@ async fn create_team(
                     "role": agent.role,
                     "is_master": agent.role == "master",
                     "skills": agent.skills.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+                    "skill_tools": agent.skill_tools.clone(),
                     "allow_skill_tools": agent.allow_skill_tools,
                 }));
             }
@@ -3494,6 +3574,8 @@ async fn create_team(
         "agents": started,
         "prompt": team_prompt,
         "network": network,
+        "skills": team_skill_ids,
+        "skill_tools": team_skill_tools,
         "limits": limits,
         "max_spawned_agents": max_spawned_agents,
         "management": {
@@ -3510,10 +3592,11 @@ fn refresh_agent_skills_runtime(
     cfg: &Config,
     agent_name: &str,
     skill_ids: &[String],
-    allow_skill_tools: bool,
+    skill_tools: &[String],
 ) -> Result<(), String> {
     let resolved = resolve_skill_selection(cfg, Some(skill_ids.to_vec()))
         .map_err(|e| e.message)?;
+    let filtered_tools = resolve_skill_tools(&resolved, skill_tools);
     let dir = agent_runtime_dir(&cfg.agent_skills_dir, agent_name);
     let saved_resume = std::fs::read(dir.join("resume.sh")).ok();
     let saved_state = std::fs::read(dir.join(".stormo-restore")).ok();
@@ -3521,13 +3604,9 @@ fn refresh_agent_skills_runtime(
         &cfg.agent_skills_dir,
         agent_name,
         &resolved,
-        allow_skill_tools,
+        &filtered_tools,
     )?;
-    let blocked = if allow_skill_tools {
-        Vec::new()
-    } else {
-        prepared.blocked_dirs()
-    };
+    let blocked = prepared.blocked_dirs();
     prepared.disarm();
     let _ = std::fs::create_dir_all(&dir);
     if let Some(content) = saved_resume {
@@ -3539,7 +3618,7 @@ fn refresh_agent_skills_runtime(
     write_agent_skill_policy(
         &cfg.agent_skills_dir,
         agent_name,
-        allow_skill_tools,
+        !filtered_tools.is_empty(),
         &blocked,
     )?;
     Ok(())
@@ -3599,6 +3678,15 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
     } else {
         first.map(|(_, m)| m.skills.clone()).unwrap_or_default()
     };
+    let skill_tools = if !team.skill_tools.is_empty() {
+        team.skill_tools.clone()
+    } else if team.allow_skill_tools {
+        skills.clone()
+    } else if team.skills.is_empty() {
+        first.map(|(_, m)| m.skill_tools.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let master_agent = members
         .iter()
         .find(|(_, m)| m.team_role.as_deref() == Some("master"))
@@ -3627,6 +3715,7 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
                 "model_options": meta.model_options.clone().normalized(),
                 "system_prompt": meta.system_prompt.clone().unwrap_or_default(),
                 "skills": meta.skills.clone(),
+                "skill_tools": meta.skill_tools.clone(),
                 "allow_skill_tools": meta.allow_skill_tools,
                 "spawned_by": meta.spawned_by.clone(),
                 "status": chat.map(|c| c.status.clone()).unwrap_or_else(|| "unknown".into()),
@@ -3646,6 +3735,7 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
         "prompt": team.prompt,
         "network": network,
         "skills": skills,
+        "skill_tools": skill_tools,
         "allow_skill_tools": team.allow_skill_tools,
         "limits": team.limits.clone().normalized(),
         "max_spawned_agents": team.max_spawned_agents,
@@ -3797,6 +3887,27 @@ async fn update_team(
             }
         }
     }
+    let effective_team_skills = team_skills_update.clone().unwrap_or_else(|| {
+        if !team.skills.is_empty() {
+            team.skills.clone()
+        } else {
+            current_members
+                .first()
+                .map(|(_, m)| m.skills.clone())
+                .unwrap_or_default()
+        }
+    });
+    let team_skill_tools_update: Option<Vec<String>> = if let Some(list) = req.skill_tools.as_ref() {
+        Some(filter_skill_tools(&effective_team_skills, list))
+    } else if let Some(flag) = req.allow_skill_tools {
+        Some(if flag {
+            effective_team_skills.clone()
+        } else {
+            Vec::new()
+        })
+    } else {
+        None
+    };
 
     // Per-agent updates keyed by chat id. Agents without a chat_id are matched
     // against existing members by agent name/title so older clients still work.
@@ -3847,7 +3958,7 @@ async fn update_team(
         }
     }
 
-    let mut runtime_updates: Vec<(String, Vec<String>, bool)> = Vec::new();
+    let mut runtime_updates: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         let member_ids: HashSet<String> = store
@@ -3887,9 +3998,12 @@ async fn update_team(
             if effective_max_spawned > 0 && !meta.skills.iter().any(|id| is_management_skill_id(id)) {
                 meta.skills.push(TEAM_MANAGEMENT_SKILL_ID.to_string());
             }
-            if let Some(allow) = req.allow_skill_tools {
-                meta.allow_skill_tools = allow;
+            if let Some(tools) = &team_skill_tools_update {
+                meta.skill_tools = filter_skill_tools(&meta.skills, tools);
+            } else if team_skills_update.is_some() {
+                meta.skill_tools = filter_skill_tools(&meta.skills, &meta.skill_tools);
             }
+            meta.allow_skill_tools = !meta.skill_tools.is_empty();
             if let Some(max_agents) = max_spawned_update {
                 meta.max_spawned_agents = max_agents;
             }
@@ -3917,14 +4031,10 @@ async fn update_team(
                 meta.limits = limits.clone();
             }
             let mut skills_changed = false;
-            let mut allow_changed = false;
+            let mut tools_changed = false;
             if let Some(skills) = &team_skills_update {
                 meta.skills = skills.clone();
                 skills_changed = true;
-            }
-            if let Some(allow) = req.allow_skill_tools {
-                meta.allow_skill_tools = allow;
-                allow_changed = true;
             }
             if let Some(update) = agent_map.get(chat_id) {
                 if let Some(raw_title) = &update.title {
@@ -3967,10 +4077,6 @@ async fn update_team(
                     meta.skills = resolved.iter().map(|s| s.id.clone()).collect();
                     skills_changed = true;
                 }
-                if let Some(allow) = update.allow_skill_tools {
-                    meta.allow_skill_tools = allow;
-                    allow_changed = true;
-                }
             }
             if let Some(master_id) = &chosen_master {
                 meta.team_role = Some(if chat_id == master_id {
@@ -3986,16 +4092,48 @@ async fn update_team(
                 meta.skills.push(TEAM_MANAGEMENT_SKILL_ID.to_string());
                 skills_changed = true;
             }
-            if skills_changed || allow_changed {
+            let agent_update = agent_map.get(chat_id);
+            if let Some(list) = agent_update.and_then(|u| u.skill_tools.as_deref()) {
+                let next = filter_skill_tools(&meta.skills, list);
+                if next != meta.skill_tools {
+                    meta.skill_tools = next;
+                    tools_changed = true;
+                }
+            } else if let Some(flag) = agent_update.and_then(|u| u.allow_skill_tools) {
+                let next = if flag { meta.skills.clone() } else { Vec::new() };
+                if next != meta.skill_tools {
+                    meta.skill_tools = next;
+                    tools_changed = true;
+                }
+            } else if let Some(team_tools) = &team_skill_tools_update {
+                let next = filter_skill_tools(&meta.skills, team_tools);
+                if next != meta.skill_tools {
+                    meta.skill_tools = next;
+                    tools_changed = true;
+                }
+            } else if team_skills_update.is_some() || skills_changed {
+                let next = filter_skill_tools(&meta.skills, &meta.skill_tools);
+                if next != meta.skill_tools {
+                    meta.skill_tools = next;
+                    tools_changed = true;
+                }
+            }
+            let allow_changed = meta.allow_skill_tools != !meta.skill_tools.is_empty();
+            meta.allow_skill_tools = !meta.skill_tools.is_empty();
+            if skills_changed || tools_changed || allow_changed {
                 if let Some(agent_name) = meta.agent_name.clone() {
-                    runtime_updates.push((agent_name, meta.skills.clone(), meta.allow_skill_tools));
+                    runtime_updates.push((
+                        agent_name,
+                        meta.skills.clone(),
+                        meta.skill_tools.clone(),
+                    ));
                 }
             }
         }
         persist_store(&shared, &store);
     }
-    for (agent_name, skills, allow) in runtime_updates {
-        let _ = refresh_agent_skills_runtime(&cfg, &agent_name, &skills, allow);
+    for (agent_name, skills, skill_tools) in runtime_updates {
+        let _ = refresh_agent_skills_runtime(&cfg, &agent_name, &skills, &skill_tools);
     }
     let updated = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4144,11 +4282,25 @@ async fn add_team_agent_internal(
         }
         None => Vec::new(),
     };
-    let allow_skill_tools = req.allow_skill_tools.unwrap_or(if opts.inherit_team_defaults {
-        team.allow_skill_tools
+    let skill_tools = if let Some(list) = req.skill_tools.as_deref() {
+        resolve_skill_tools(&skills, list)
+    } else if let Some(flag) = req.allow_skill_tools {
+        if flag {
+            skills.iter().map(|s| s.id.clone()).collect()
+        } else {
+            Vec::new()
+        }
+    } else if opts.inherit_team_defaults {
+        let inherited = if team.skill_tools.is_empty() && team.allow_skill_tools {
+            team.skills.as_slice()
+        } else {
+            team.skill_tools.as_slice()
+        };
+        resolve_skill_tools(&skills, inherited)
     } else {
-        false
-    });
+        Vec::new()
+    };
+    let allow_skill_tools = !skill_tools.is_empty();
     let master_name = members
         .iter()
         .find(|m| m.role == "master")
@@ -4168,6 +4320,7 @@ async fn add_team_agent_internal(
         env: resolved.env,
         system_prompt,
         skills,
+        skill_tools,
         allow_skill_tools,
         token: uuid::Uuid::new_v4().simple().to_string(),
         network,
@@ -4178,7 +4331,7 @@ async fn add_team_agent_internal(
         &cfg.agent_skills_dir,
         &planned.agent_name,
         &planned.skills,
-        planned.allow_skill_tools,
+        &planned.skill_tools,
     )
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
 
@@ -4205,11 +4358,7 @@ async fn add_team_agent_internal(
         &master_name,
         &roster,
     );
-    let blocked = if planned.allow_skill_tools {
-        Vec::new()
-    } else {
-        prepared.blocked_dirs()
-    };
+    let blocked = prepared.blocked_dirs();
     write_agent_skill_policy(
         &cfg.agent_skills_dir,
         &planned.agent_name,
@@ -4271,6 +4420,7 @@ async fn add_team_agent_internal(
                 team_id: Some(team_id.clone()),
                 team_role: Some(planned.role.clone()),
                 skills: planned.skills.iter().map(|s| s.id.clone()).collect(),
+                skill_tools: planned.skill_tools.clone(),
                 allow_skill_tools: planned.allow_skill_tools,
                 provider: if planned.provider.trim().is_empty() { None } else { Some(planned.provider.trim().to_string()) },
                 model: if planned.model.trim().is_empty() { None } else { Some(planned.model.trim().to_string()) },
@@ -4312,6 +4462,7 @@ async fn add_team_agent_internal(
                 "is_master": is_master,
                 "spawned_by": opts.spawned_by.clone(),
                 "skills": skills,
+                "skill_tools": planned.skill_tools.clone(),
                 "allow_skill_tools": planned.allow_skill_tools,
                 "limits": team.limits.clone().normalized(),
                 "agent": {
@@ -4324,6 +4475,7 @@ async fn add_team_agent_internal(
                     "is_master": is_master,
                     "spawned_by": opts.spawned_by,
                     "skills": skills,
+                    "skill_tools": planned.skill_tools.clone(),
                     "allow_skill_tools": planned.allow_skill_tools,
                 }
             }))
@@ -5015,6 +5167,8 @@ struct UpdateChatRequest {
     #[serde(default)]
     skills: Option<Vec<String>>,
     #[serde(default)]
+    skill_tools: Option<Vec<String>>,
+    #[serde(default)]
     allow_skill_tools: Option<bool>,
     #[serde(default)]
     network: Option<NetworkPolicy>,
@@ -5085,10 +5239,22 @@ async fn update_chat(
             .collect(),
         None => current_meta.skills.clone(),
     };
-    let new_allow_skill_tools = req
-        .allow_skill_tools
-        .unwrap_or(current_meta.allow_skill_tools);
-    if req.skills.is_some() || req.allow_skill_tools.is_some() {
+    let new_skill_tools: Vec<String> = if let Some(list) = req.skill_tools.as_deref() {
+        filter_skill_tools(&new_skills, list)
+    } else if let Some(flag) = req.allow_skill_tools {
+        if flag {
+            new_skills.clone()
+        } else {
+            Vec::new()
+        }
+    } else {
+        filter_skill_tools(&new_skills, &current_meta.skill_tools)
+    };
+    let new_allow_skill_tools = !new_skill_tools.is_empty();
+    if req.skills.is_some()
+        || req.skill_tools.is_some()
+        || req.allow_skill_tools.is_some()
+    {
         let agent_name = current_meta
             .agent_name
             .clone()
@@ -5098,7 +5264,7 @@ async fn update_chat(
             &cfg,
             &agent_name,
             &new_skills,
-            new_allow_skill_tools,
+            &new_skill_tools,
         )
         .map_err(|e| {
             ApiError::new(
@@ -5177,6 +5343,7 @@ async fn update_chat(
             };
         }
         meta.skills = new_skills;
+        meta.skill_tools = new_skill_tools;
         meta.allow_skill_tools = new_allow_skill_tools;
         if let Some(net) = new_network {
             meta.network = net;
@@ -6675,6 +6842,7 @@ mod tests {
             team_id: Some(team.to_string()),
             team_role: Some(role.to_string()),
             skills: Vec::new(),
+            skill_tools: Vec::new(),
             allow_skill_tools: false,
             provider: None,
             model: None,
@@ -6734,6 +6902,7 @@ mod tests {
             team_name: team_id.map(|_| "Alpha".to_string()),
             team_role: team_role.map(ToOwned::to_owned),
             skills: Vec::new(),
+            skill_tools: Vec::new(),
             allow_skill_tools: false,
             restore_state: None,
             limits: ExecutionLimits::default(),
@@ -6869,6 +7038,7 @@ mod tests {
             prompt: None,
             network: NetworkPolicy::default(),
             skills: vec![TEAM_MANAGEMENT_SKILL_ID.into()],
+            skill_tools: Vec::new(),
             allow_skill_tools: false,
             max_spawned_agents: 2,
         };

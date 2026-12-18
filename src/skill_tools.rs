@@ -13,15 +13,19 @@ use crate::skills::SkillInfo;
 pub struct PreparedAgentSkills {
     dir: PathBuf,
     skills: Vec<SkillInfo>,
+    blocked_dirs: Vec<String>,
     keep: bool,
 }
 
 impl PreparedAgentSkills {
+    /// Prepare a per-agent runtime copy. Only skill ids present in
+    /// `skill_tools` keep executable bits; all other selected skills are copied
+    /// read-only and recorded in `blocked_dirs`.
     pub fn prepare(
         agent_skills_dir: &Path,
         agent_name: &str,
         skills: &[SkillInfo],
-        allow_skill_tools: bool,
+        skill_tools: &[String],
     ) -> Result<Self, String> {
         let key = safe_component(agent_name);
         let key = if key.is_empty() { "agent".to_string() } else { key };
@@ -34,12 +38,15 @@ impl PreparedAgentSkills {
             return Ok(Self {
                 dir,
                 skills: Vec::new(),
+                blocked_dirs: Vec::new(),
                 keep: false,
             });
         }
         fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create runtime skill dir '{}': {e}", dir.display()))?;
+        let allowed_tools: HashSet<&str> = skill_tools.iter().map(String::as_str).collect();
         let mut out = Vec::new();
+        let mut blocked_dirs = Vec::new();
         let mut used_folders: HashSet<String> = HashSet::new();
         for skill in skills {
             let base = skill
@@ -70,7 +77,11 @@ impl PreparedAgentSkills {
                 ));
             }
             let dst = dir.join(&folder);
-            copy_skill_tree(&src, &dst, allow_skill_tools)?;
+            let allow_tools = allowed_tools.contains(skill.id.as_str());
+            copy_skill_tree(&src, &dst, allow_tools)?;
+            if !allow_tools {
+                blocked_dirs.push(dst.to_string_lossy().to_string());
+            }
             out.push(SkillInfo {
                 id: skill.id.clone(),
                 name: skill.name.clone(),
@@ -81,6 +92,7 @@ impl PreparedAgentSkills {
         Ok(Self {
             dir,
             skills: out,
+            blocked_dirs,
             keep: false,
         })
     }
@@ -89,10 +101,9 @@ impl PreparedAgentSkills {
         &self.skills
     }
 
-    /// Directory paths that must not be executed by the agent when skill tools
-    /// are disabled.
+    /// Runtime directories of selected skills whose bundled tools are disabled.
     pub fn blocked_dirs(&self) -> Vec<String> {
-        self.skills.iter().map(|s| s.path.clone()).collect()
+        self.blocked_dirs.clone()
     }
 
     /// Keep the prepared runtime directory (called after the agent started).
@@ -429,7 +440,7 @@ mod tests {
             description: "test".into(),
             path: library.to_string_lossy().to_string(),
         };
-        let prepared = PreparedAgentSkills::prepare(&runtime_base, "agent-one", &[skill.clone()], false).unwrap();
+        let prepared = PreparedAgentSkills::prepare(&runtime_base, "agent-one", &[skill.clone()], &[]).unwrap();
         let out = prepared.skills()[0].path.clone();
         let out = Path::new(&out);
         assert_eq!(fs::metadata(out.join("SKILL.md")).unwrap().permissions().mode() & 0o777, 0o644);
@@ -437,6 +448,7 @@ mod tests {
         assert_eq!(fs::metadata(out.join("bin/tool")).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(fs::metadata(out.join("data.txt")).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(fs::metadata(out.join("scripts")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(prepared.blocked_dirs(), vec![out.to_string_lossy().to_string()]);
         drop(prepared);
         assert!(!runtime_base.join("agent-one").exists());
         let _ = fs::remove_dir_all(&root);
@@ -460,12 +472,19 @@ mod tests {
             description: "test".into(),
             path: library.to_string_lossy().to_string(),
         };
-        let mut prepared = PreparedAgentSkills::prepare(&runtime_base, "agent-two", &[skill], true).unwrap();
+        let mut prepared = PreparedAgentSkills::prepare(
+            &runtime_base,
+            "agent-two",
+            &[skill],
+            &["my-skill".to_string()],
+        )
+        .unwrap();
         let out = prepared.skills()[0].path.clone();
         let out = Path::new(&out);
         assert_eq!(fs::metadata(out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::metadata(out.join("bin/tool")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::metadata(out.join("data.txt")).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(prepared.blocked_dirs().is_empty());
         // Keep runtime dir when creation succeeds.
         let runtime_dir = runtime_base.join("agent-two");
         prepared.disarm();
@@ -476,4 +495,47 @@ mod tests {
         assert!(!runtime_dir.exists());
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn enables_tools_per_skill_and_blocks_only_disabled_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "skill-tools-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let library = root.join("library");
+        let runtime_base = root.join("runtime");
+        let allowed = library.join("allowed-skill");
+        let blocked = library.join("blocked-skill");
+        write_file(&allowed.join("SKILL.md"), b"---\nname: allowed-skill\ndescription: test\n---\n", 0o644);
+        write_file(&allowed.join("scripts/run.sh"), b"#!/bin/sh\necho ok\n", 0o644);
+        write_file(&blocked.join("SKILL.md"), b"---\nname: blocked-skill\ndescription: test\n---\n", 0o644);
+        write_file(&blocked.join("scripts/run.sh"), b"#!/bin/sh\necho no\n", 0o755);
+        let skills = vec![
+            SkillInfo {
+                id: "allowed-skill".into(),
+                name: "allowed-skill".into(),
+                description: "test".into(),
+                path: allowed.to_string_lossy().to_string(),
+            },
+            SkillInfo {
+                id: "blocked-skill".into(),
+                name: "blocked-skill".into(),
+                description: "test".into(),
+                path: blocked.to_string_lossy().to_string(),
+            },
+        ];
+        let prepared = PreparedAgentSkills::prepare(
+            &runtime_base,
+            "agent-mixed",
+            &skills,
+            &["allowed-skill".to_string()],
+        )
+        .unwrap();
+        let allowed_out = Path::new(&prepared.skills()[0].path);
+        let blocked_out = Path::new(&prepared.skills()[1].path);
+        assert_eq!(fs::metadata(allowed_out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(blocked_out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(prepared.blocked_dirs(), vec![blocked_out.to_string_lossy().to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

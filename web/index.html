@@ -302,12 +302,6 @@
             <label class="skill-save-check"><input id="ntSkillSave" type="checkbox"> Save to library for future sessions</label>
             <span id="ntSkillUploadStatus" class="muted skill-upload-status"></span>
           </div>
-          <div class="skill-tools-row">
-            <label class="skill-save-check skill-tools-check" title="When off, skill binaries and scripts are copied read-only with execute permissions removed and bash access to skill dirs is blocked.">
-              <input id="ntAllowSkillTools" type="checkbox"> Allow executing binaries/scripts bundled in skills (applies to all agents)
-            </label>
-            <span class="muted skill-tools-hint">Off by default: skill files get a read-only runtime copy with execute bits stripped.</span>
-          </div>
           <div class="skill-tools-row team-management-row">
             <label class="skill-save-check skill-tools-check" title="Enables the built-in team-management skill for the master/leader. The leader can spawn up to the configured number of extra agents and interrupt, pause, stop, resume, or remove only the agents it created.">
               <input id="ntEnableTeamManagement" type="checkbox"> Enable leader agent management (<code>team-management</code> skill)
@@ -435,12 +429,6 @@
             <span>Skills <span class="muted">(loaded into this agent)</span></span>
           </div>
           <div id="daSkills" class="skills-picker" data-skill-picker><span class="skill-empty">Loading skills…</span></div>
-          <div class="skill-tools-row">
-            <label class="skill-save-check skill-tools-check" title="When off, skill binaries and scripts are copied read-only with execute permissions removed and bash access to skill dirs is blocked.">
-              <input id="daAllowSkillTools" type="checkbox"> Allow executing binaries/scripts bundled in skills
-            </label>
-            <span class="muted skill-tools-hint">Off by default: skill files get a read-only runtime copy with execute bits stripped.</span>
-          </div>
         </div>
         <div id="addTeamAgentError" class="form-error hidden"></div>
         <footer class="modal-foot">
@@ -601,12 +589,6 @@
             </label>
             <label class="skill-save-check"><input id="ncSkillSave" type="checkbox"> Save to library for future sessions</label>
             <span id="ncSkillUploadStatus" class="muted skill-upload-status"></span>
-          </div>
-          <div class="skill-tools-row">
-            <label class="skill-save-check skill-tools-check" title="When off, skill binaries and scripts are copied read-only with execute permissions removed and bash access to skill dirs is blocked.">
-              <input id="ncAllowSkillTools" type="checkbox"> Allow executing binaries/scripts bundled in skills
-            </label>
-            <span class="muted skill-tools-hint">Off by default: skill files get a read-only runtime copy with execute bits stripped.</span>
           </div>
         </div>
         <details class="advanced">

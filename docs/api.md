@@ -108,9 +108,9 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   Saving an existing `(kind, name)` case-insensitively updates its `data` and `updated_at` in place;
   otherwise a new `tpl_<uuid>` is created. Returns `{ok, template}`.
   - Chat template `data` (stored by the UI): `title, cwd, provider, model, agent_name,
-    system_prompt, skills, allow_skill_tools, network:{mode, allow}, limits:{max_execution_secs,
+    system_prompt, skills, skill_tools, allow_skill_tools, network:{mode, allow}, limits:{max_execution_secs,
     max_input_tokens, max_output_tokens}`.
-  - Team template `data`: `name, cwd, provider, model, network, skills, allow_skill_tools,
+  - Team template `data`: `name, cwd, provider, model, network, skills, skill_tools, allow_skill_tools,
     limits:{...}, agents:[{title, agent_name, system_prompt, is_master}]`.
 - `DELETE /api/templates/{id}` → deletes a template and returns `{ok, id}`; `404` if not found.
 - `GET /api/workspaces` → `{workspaces: WorkspaceView[]}`. Each workspace includes `archived: bool`.
@@ -201,7 +201,8 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
   "model": "deepseek-v4.1-flash:1214-cloud",
   "system_prompt": "You are terse.",
   "skills": ["code-review", "plan-first"],
-  "allow_skill_tools": false,
+  "skill_tools": ["code-review"],
+  "allow_skill_tools": true,
   "network": { "mode": "allowlist", "allow": ["github.com"] },
   "limits": {
     "max_execution_secs": null,
@@ -221,12 +222,11 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
 - `skills`: omitted or `[]` adds **no** skills (`--no-skills`); a non-empty list of library
   ids/names or uploaded session skill ids (`<upload_id>/<folder>`) restricts the agent to exactly
   those skills. Unknown ids return `400`.
-- `allow_skill_tools` (boolean, default `false`): controls whether binaries/scripts bundled in the
-  selected skills may execute. The app prepares per-agent runtime copies under
-  `/data/agent-skills/<agent-name>/<skill>/` and passes those paths to Pi via `--skill`. When
-  `false`, execute/setuid bits are stripped from all regular files and `bash` commands referencing
-  skill directories are blocked by the `stormo-skill-tools` Pi extension. When `true`,
-  executable bits are kept (and applied to ELF/`#!` files when the archive lacked modes). See
+- `skill_tools` (array of selected skill ids, default `[]`): per-skill tool policy. Only listed
+  skills keep executable bits and may run bundled binaries/scripts; all other selected skills are
+  copied read-only and their runtime directories are blocked by the `stormo-skill-tools` Pi
+  extension. The legacy boolean `allow_skill_tools` is still accepted (`true` enables tools for all
+  selected skills) and returned as `true` when at least one skill has tools enabled. See
   [Skill tool execution policy](#skill-tool-execution-policy).
 - `network` may be omitted; then `network_policy`/`network_allow` or server defaults are used.
 - `limits` is optional and off by default: `max_execution_secs` (active execution time while
@@ -236,8 +236,8 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
   observed, triggered_at}`), sets `restore_state: "canceled"`, and rejects further messages,
   resumes, and team messages with `409 limit_reached`.
 - Returns `{ok, chat_id, workspace_id, tab_id, agent_name, title, created_workspace, network,
-  skills, allow_skill_tools, limits}`. `chat_id` is the Herdr pane id. Chat objects from
-  `/api/state` also include `skills`, `allow_skill_tools`, `limits`, `execution_ms`,
+  skills, skill_tools, allow_skill_tools, limits}`. `chat_id` is the Herdr pane id. Chat objects from
+  `/api/state` also include `skills`, `skill_tools`, `allow_skill_tools`, `limits`, `execution_ms`,
   `input_tokens`, `output_tokens`, and `limit_hit`.
 
 ### `POST /api/teams/plan`
@@ -262,7 +262,7 @@ Body:
 - `provider`/`model`/`network` are optional; omitted values come from effective **Settings**.
 - The planner sees the library + session skill catalogue and may only select those skill ids. It is
   prompted to follow least-privilege permissions (prefer `network.mode: "none"`; only allow needed
-  hosts; `allow_skill_tools: false` unless a chosen skill needs executables).
+  hosts; `skill_tools: []` unless a specifically selected skill needs its bundled executables).
 - The response is normalized and validated server-side (2–`max_agents` agents, exactly one master,
   unique `agent_name` slugs, known skill ids, normalized network hosts):
   ```json
@@ -276,6 +276,7 @@ Body:
       "summary": "A lead coordinates design, implementation and mobile checks.",
       "network": {"mode": "allowlist", "allow": ["github.com", "npmjs.org"]},
       "skills": ["code-review"],
+      "skill_tools": [],
       "allow_skill_tools": false,
       "agents": [
         {"title": "Lead", "agent_name": "lead", "is_master": true, "role": "master",
@@ -306,7 +307,8 @@ Create a multi-agent session in one workspace. Body:
   "model": "deepseek-v4.1-flash:1214-cloud",
   "network": {"mode": "allowlist", "allow": ["github.com"]},
   "skills": ["code-review", "plan-first"],
-  "allow_skill_tools": false,
+  "skill_tools": ["code-review"],
+  "allow_skill_tools": true,
   "max_spawned_agents": 4,
   "limits": {
     "max_execution_secs": null,
@@ -319,6 +321,7 @@ Create a multi-agent session in one workspace. Body:
     {"title": "Frontend", "agent_name": "frontend",
      "system_prompt": "Own UI files and report results to the master.",
      "skills": ["code-review"],
+     "skill_tools": ["code-review"],
      "allow_skill_tools": true}
   ]
 }
@@ -332,10 +335,11 @@ Create a multi-agent session in one workspace. Body:
 - `skills` at the top level applies to all agents (same semantics as `POST /api/chats`: omitted/`[]`
   means no skills); an agent's own `skills` array overrides it for that agent. The response includes
   `skills` per agent.
-- `allow_skill_tools` at the top level applies to all agents (default `false`); an agent's own
-  `allow_skill_tools` overrides it for that agent. Each agent gets its own runtime skill copy under
-  `/data/agent-skills/<agent-name>/` with that agent's execution policy. The response includes
-  `allow_skill_tools` per agent.
+- `skill_tools` at the top level applies to all agents (default `[]`); an agent's own `skill_tools`
+  overrides it for that agent. The legacy boolean `allow_skill_tools` enables tools for all selected
+  skills when `skill_tools` is not provided. Each agent gets its own runtime skill copy under
+  `/data/agent-skills/<agent-name>/` with per-skill permissions and policy. Responses include
+  `skill_tools` and the derived `allow_skill_tools` per agent.
 - `max_spawned_agents` (0–16, default `0`) enables the built-in `team-management` skill for the
   master/leader when greater than zero. The app ensures the skill is in the master's skill set and
   also adds it to the team skill defaults. The leader can then spawn and manage up to that many live
@@ -372,6 +376,7 @@ Body (same shape as an agent in `POST /api/teams`; `title` is required):
   "provider": "ollama",
   "model": "deepseek-v4.1-flash:1214-cloud",
   "skills": ["code-review"],
+  "skill_tools": [],
   "allow_skill_tools": false
 }
 ```
@@ -382,7 +387,7 @@ Body (same shape as an agent in `POST /api/teams`; `title` is required):
   (omitted/`[]` means no skills). `cwd` and the network policy are inherited from the team and its
   existing members. Execution limits are inherited from the team's `TeamMeta.limits`.
 - Returns `{ok, team_id, team_name, chat_id, pane_id, tab_id, agent_name, title, role, is_master,
-  skills, allow_skill_tools, agent:{...same fields...}}`.
+  skills, skill_tools, allow_skill_tools, agent:{...same fields...}}`.
 
 ### `DELETE /api/teams/{id}/agents/{chat_id}`
 
@@ -407,12 +412,12 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   pane_id, spawned_by, status, status_label}]}`. `spawned_by` is set only for agents created through
   the leader management API.
 - `POST /api/team/agents` body `{"from":"lead","title":"Reviewer","agent_name":"reviewer",
-  "system_prompt":"...","provider?":"...","model?":"...","skills?":[...],"allow_skill_tools?":false}`
+  "system_prompt":"...","provider?":"...","model?":"...","skills?":[...],"skill_tools?":[...],"allow_skill_tools?":false}`
   — spawn a new team member as the current master/leader (requires the `team-management` skill and
-  `max_spawned_agents > 0`). Omitted `skills`/`allow_skill_tools` inherit the team defaults; the new
+  `max_spawned_agents > 0`). Omitted `skills`/`skill_tools`/`allow_skill_tools` inherit the team defaults; the new
   agent inherits the team workspace, network policy, limits, and cwd, and starts in a new tab. Returns
   `{ok, team_id, team_name, chat_id, pane_id, tab_id, agent_name, title, role, is_master,
-  spawned_by, skills, allow_skill_tools, limits, max_spawned_agents, spawned_count,
+  spawned_by, skills, skill_tools, allow_skill_tools, limits, max_spawned_agents, spawned_count,
   remaining_spawns, agent:{...}}`. Non-master callers get `403 team_manager_only`; disabled
   management gets `403 team_management_disabled`; the cap returns `409 spawn_limit_reached`.
 - `POST /api/team/agents/{target}/action` body `{"from":"lead","action":"interrupt|pause|stop|resume|remove"}`
@@ -434,15 +439,17 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   (`/data/agent-skills/...`), mounted read-only in the `herdr` container. The library (`./skills` ->
   `/data/skills`) and session volume (`session-skills` -> `/data/session-skills`) are only mounted in
   `app`, so agents cannot reach original files with execute bits.
-- `allow_skill_tools=false`: regular files in the runtime copy are `0644` (no execute, setuid,
-  setgid, or sticky bits); directories remain `0755` for traversal/reading `SKILL.md`. The
-  `stormo-skill-tools.ts` extension adds a system-policy note and blocks `bash` tool calls that
-  execute, copy, or modify files in `/data/agent-skills`, `/data/skills`, or `/data/session-skills`.
-  Reading skill instructions and normal project commands/tools remain allowed.
-- `allow_skill_tools=true`: executable files are `0755`; non-executable data stays `0644`; ELF
-  binaries and `#!` scripts are made executable even if the uploaded archive lost Unix mode bits.
+- Per selected skill: if its id is in `skill_tools`, executable files are `0755`, non-executable
+  data stays `0644`, and ELF/`#!` files are made executable even if the archive lost Unix modes.
+  Otherwise regular files are `0644` (no execute/setuid/setgid/sticky bits) and directories stay
+  `0755` for traversal/reading `SKILL.md`; that skill's runtime directory is added to
+  `blocked_dirs`.
+- The `stormo-skill-tools.ts` extension adds a policy note whenever any selected skill has tools
+  disabled and blocks `bash` tool calls that execute, copy, or modify files in disabled skill
+  directories (plus the protected library/session roots). Skills enabled via `skill_tools` remain
+  runnable, and reading instructions/normal project commands remain allowed.
 - The app writes `.stormo-skill-policy.json` in the agent runtime directory and the extension reads
-  it live on each turn/tool call, so editing `allow_skill_tools` or skills applies to an existing
+  it live on each turn/tool call, so editing `skill_tools` or skills applies to an existing
   agent after resuming without restarting Pi.
 - Deleting a chat/workspace removes its `/data/agent-skills/<agent-name>/` runtime directory.
 - **SELinux / stronger isolation:** SELinux is not used here: it is a host-level MAC system,
@@ -456,7 +463,7 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
 
 ### Other chat actions
 
-- `PATCH /api/chats/{id}` body `{title?, agent_name?, provider?, model?, cwd?, system_prompt?, skills?, allow_skill_tools?, network?, limits?}`
+- `PATCH /api/chats/{id}` body `{title?, agent_name?, provider?, model?, cwd?, system_prompt?, skills?, skill_tools?, allow_skill_tools?, network?, limits?}`
   → updates the chat's name or settings (title renames the Herdr tab; network/limits/title apply live,
   skills refresh the runtime copy, and provider/model/cwd/system_prompt are stored for the chat and
   future restores). Also available as `Edit settings` in the chat/team context menu.
@@ -513,14 +520,15 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   `agent.prompt "Continue"` once Herdr restores the pane; manual resume remains available
   if the automatic attempt cannot complete.
 - `GET /api/teams/{id}` → `{team:{id, name, workspace_id, provider, model, cwd, prompt, network,
-  skills, allow_skill_tools, limits, max_spawned_agents, management:{enabled, skill,
+  skills, skill_tools, allow_skill_tools, limits, max_spawned_agents, management:{enabled, skill,
   max_spawned_agents, spawned_count, remaining_spawns}, master_agent, agents:[{chat_id, pane_id,
   agent_name, title, role, is_master, spawned_by, provider, model, system_prompt, skills,
-  allow_skill_tools, status, status_label}]}}` —
+  skill_tools, allow_skill_tools, status, status_label}]}}` —
   full team configuration used to prefill `New team from this configuration` and `Edit settings`.
 - `PATCH /api/teams/{id}` body `{name?, provider?, model?, cwd?, prompt?, network?, skills?,
-  allow_skill_tools?, max_spawned_agents?, limits?, agents?:[{chat_id?, title?, agent_name?,
-  system_prompt?, is_master?, provider?, model?, skills?, allow_skill_tools?}]}` → updates team
+  skill_tools?, allow_skill_tools?, max_spawned_agents?, limits?, agents?:[{chat_id?, title?,
+  agent_name?, system_prompt?, is_master?, provider?, model?, skills?, skill_tools?,
+  allow_skill_tools?}]}` → updates team
   settings and existing member settings/roles, returning `{ok, team_id, team}`. An empty `prompt`
   clears the saved task description. Member rows are matched by `chat_id` (preferred), `agent_name`,
   or `title`. Setting `max_spawned_agents` above zero ensures the master has the `team-management`

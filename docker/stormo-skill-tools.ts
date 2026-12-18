@@ -65,7 +65,10 @@ function readPolicy(): SkillPolicy {
 }
 
 function policyActive(policy: SkillPolicy): boolean {
-	return !policy.allowed && policy.blockedDirs.length > 0;
+	// `allowed` is true when at least one skill may run bundled tools; the
+	// per-skill policy is enforced by blocking commands that touch any of the
+	// remaining skill directories in `blockedDirs`.
+	return policy.blockedDirs.length > 0;
 }
 
 function protectedPrefixes(policy: SkillPolicy): string[] {
@@ -79,13 +82,13 @@ function protectedPrefixes(policy: SkillPolicy): string[] {
 const POLICY_MARKER = "## Skill tool execution policy";
 const POLICY_NOTE = [
 	POLICY_MARKER,
-	"Running binaries and scripts bundled inside skill directories is DISABLED for this agent by its creator.",
-	"Files inside skill directories are read-only and have no execute permissions.",
-	"This restriction applies ONLY to executing, copying, or modifying scripts/binaries from skill directories; normal bash commands for project work and the read/write/edit tools remain available.",
-	"Do not run, copy, chmod, or otherwise attempt to execute scripts/binaries from skill directories.",
-	"You may still read skill instructions and supporting text files. If a skill requires running a bundled executable, tell the user that bundled skill tools are disabled for this agent.",
+	"Running binaries and scripts bundled inside one or more skill directories is DISABLED for this agent by its creator.",
+	"Files inside disabled skill directories are read-only and have no execute permissions.",
+	"This restriction applies ONLY to executing, copying, or modifying scripts/binaries from disabled skill directories; normal bash commands for project work and the read/write/edit tools remain available.",
+	"Do not run, copy, chmod, or otherwise attempt to execute scripts/binaries from disabled skill directories.",
+	"You may still read skill instructions and supporting text files. If a skill requires running a bundled executable, tell the user that bundled skill tools are disabled for that skill.",
 ].join("\n");
-const POLICY_NOTE_VERSION = "This restriction applies ONLY to executing, copying, or modifying";
+const POLICY_NOTE_VERSION = "disabled skill directories";
 
 function stripPolicyNote(prompt: string): string {
 	const idx = prompt.indexOf(POLICY_MARKER);
@@ -272,7 +275,7 @@ export default function stormoSkillToolsExtension(pi: ExtensionAPI) {
 		return {
 			block: true,
 			reason:
-				"Bundled skill tool execution is disabled for this agent; commands that execute, copy, or modify scripts/binaries in skill directories are blocked. Reading skill instructions and normal project commands remain allowed.",
+				"Bundled tool execution is disabled for one or more skills on this agent; commands that execute, copy, or modify scripts/binaries in disabled skill directories are blocked. Reading skill instructions and normal project commands remain allowed.",
 		};
 	});
 }

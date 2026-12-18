@@ -422,7 +422,10 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
 - `GET /api/chats/{id}/workspace-image?path=/workspace/file.png` → serves an image from inside the
   workspace root for markdown image rendering. The path is canonicalized and must remain under the
   workspace (`400` otherwise); missing/non-image files return `404`/`400`; size cap 25 MB (`413`).
-- `POST /api/chats/{id}/pause` → `agent.send_keys ["esc"]`.
+- `POST /api/chats/{id}/pause` → `agent.send_keys ["esc"]`, marks the chat interrupted.
+- `POST /api/chats/{id}/resume` → `agent.prompt "Continue"`, marks the chat active again.
+- `POST /api/teams/{id}/pause` → pauses every agent in the team (`Esc`).
+- `POST /api/teams/{id}/resume` → resumes the team's paused agents (`agent.prompt "Continue"`).
 - `GET /api/chats/{id}/events` → per-chat SSE (`text/event-stream`) for real-time conversation
   monitoring. Events:
   - `snapshot` (initial): same JSON payload as `GET /api/chats/{id}/messages`; SSE `id:` is

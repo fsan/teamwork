@@ -66,6 +66,8 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/chats", get(list_chats).post(create_chat))
         .route("/api/teams", get(list_teams).post(create_team))
         .route("/api/teams/plan", post(plan_team))
+        .route("/api/teams/{id}/pause", post(pause_team))
+        .route("/api/teams/{id}/resume", post(resume_team))
         .route("/api/teams/{id}/agents", post(add_team_agent))
         .route("/api/teams/{id}/agents/{chat_id}", delete(remove_team_agent))
         .route("/api/team/roster", get(team_roster))
@@ -76,6 +78,7 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/chats/{id}/messages", get(get_messages))
         .route("/api/chats/{id}/messages", post(send_message))
         .route("/api/chats/{id}/pause", post(pause_chat))
+        .route("/api/chats/{id}/resume", post(resume_chat))
         .route("/api/chats/{id}/cancel", post(cancel_chat))
         .route("/api/chats/{id}/keys", post(send_keys_chat))
         .route("/api/chats/{id}/terminal", get(get_terminal))
@@ -4062,6 +4065,132 @@ async fn pause_chat(
         .await?;
     set_chat_restore_state(&shared, &id, "interrupted");
     Ok(Json(json!({"ok": true, "action": "pause", "result": result})))
+}
+
+async fn resume_chat(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let chat = get_chat(&shared, &id)?;
+    let result = shared
+        .herdr
+        .prompt_agent(&chat.pane_id, "Continue")
+        .await?;
+    set_chat_restore_state(&shared, &id, "active");
+    Ok(Json(json!({"ok": true, "action": "resume", "result": result})))
+}
+
+fn get_team_chats(shared: &Shared, team_id: &str) -> Result<Vec<ChatView>, ApiError> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if !view.connected {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "herdr_unavailable",
+            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+        ));
+    }
+    let chats: Vec<ChatView> = view
+        .chats
+        .iter()
+        .filter(|c| c.team_id.as_deref() == Some(team_id))
+        .cloned()
+        .collect();
+    if chats.is_empty() {
+        return Err(ApiError::not_found(format!("team {team_id} not found")));
+    }
+    Ok(chats)
+}
+
+async fn pause_team(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let chats = get_team_chats(&shared, &id)?;
+    let mut results = Vec::new();
+    let mut first_error: Option<HerdrError> = None;
+    let mut failed = 0usize;
+    for chat in &chats {
+        match shared
+            .herdr
+            .send_keys(&chat.pane_id, vec!["esc".into()])
+            .await
+        {
+            Ok(result) => {
+                set_chat_restore_state(&shared, &chat.id, "interrupted");
+                results.push(json!({"chat_id": chat.id, "ok": true, "result": result}));
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({"chat_id": chat.id, "ok": false, "error": err.to_string()}));
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if failed == chats.len() {
+        if let Some(err) = first_error {
+            return Err(ApiError::from(err));
+        }
+    }
+    Ok(Json(json!({
+        "ok": failed == 0,
+        "action": "pause",
+        "team_id": id,
+        "agents": results,
+    })))
+}
+
+async fn resume_team(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let chats = get_team_chats(&shared, &id)?;
+    let paused: Vec<ChatView> = chats
+        .iter()
+        .filter(|c| c.restore_state.as_deref() == Some("interrupted"))
+        .cloned()
+        .collect();
+    if paused.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "nothing_paused",
+            format!("team {id} has no paused agents to resume"),
+        ));
+    }
+    let mut results = Vec::new();
+    let mut first_error: Option<HerdrError> = None;
+    let mut failed = 0usize;
+    for chat in &paused {
+        match shared
+            .herdr
+            .prompt_agent(&chat.pane_id, "Continue")
+            .await
+        {
+            Ok(result) => {
+                set_chat_restore_state(&shared, &chat.id, "active");
+                results.push(json!({"chat_id": chat.id, "ok": true, "result": result}));
+            }
+            Err(err) => {
+                failed += 1;
+                results.push(json!({"chat_id": chat.id, "ok": false, "error": err.to_string()}));
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if failed == paused.len() {
+        if let Some(err) = first_error {
+            return Err(ApiError::from(err));
+        }
+    }
+    Ok(Json(json!({
+        "ok": failed == 0,
+        "action": "resume",
+        "team_id": id,
+        "agents": results,
+    })))
 }
 
 async fn cancel_chat(

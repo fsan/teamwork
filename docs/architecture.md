@@ -194,6 +194,9 @@ Pi's keybindings define `escape` as interrupt (`app.interrupt`) and `ctrl+c` as 
 (`app.clear`). The app maps:
 
 - **Pause**: `agent.send_keys [esc]` — stops the current model/tool run, keeping the session alive.
+- **Resume**: `agent.prompt "Continue"` — restarts a paused run from the same session.
+- **Team pause / resume**: `POST /api/teams/{id}/pause` and `/resume` apply pause/resume to each
+  team agent (resume targets agents whose restore state is `interrupted`).
 - **Cancel**: `agent.send_keys [esc]`, wait 250 ms, then `[ctrl+c]` — interrupt and clear the input
   queue.
 - **Raw keys**: arbitrary Herdr key names (`enter`, `tab`, `up`, `down`, `left`, `right`, `esc`,

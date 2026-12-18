@@ -412,6 +412,9 @@ All endpoints return JSON (except static assets and SSE). Errors use
 | GET | `/api/chats/{id}/events` | Per-chat SSE stream (`snapshot`, `chat`, `messages`, `deleted`) for conversation monitoring. |
 | POST | `/api/chats/{id}/messages` | Prompt the agent (`{"text": "..."}`). |
 | POST | `/api/chats/{id}/pause` | Interrupt current run (`Esc`). |
+| POST | `/api/chats/{id}/resume` | Resume a paused run (sends `Continue`). |
+| POST | `/api/teams/{id}/pause` | Pause all agents in a team. |
+| POST | `/api/teams/{id}/resume` | Resume paused agents in a team. |
 | POST | `/api/chats/{id}/cancel` | Cancel + clear (`Esc`, `Ctrl+C`). |
 | POST | `/api/chats/{id}/keys` | Send keys (`{"keys": ["enter"]}`). |
 | GET | `/api/chats/{id}/terminal?lines=N` | Read pane terminal output. |

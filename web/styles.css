@@ -1017,6 +1017,8 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
   cursor: pointer;
 }
 .context-menu-item:hover { background: var(--panel-3); }
+.context-menu-item:disabled { opacity: 0.42; cursor: default; }
+.context-menu-item:disabled:hover { background: transparent; }
 .context-menu-item.danger { color: #ff9aa4; }
 .context-menu-item.danger:hover { background: rgba(239, 91, 107, 0.14); }
 .context-menu-sep { height: 1px; background: var(--line); margin: 4px 2px; }

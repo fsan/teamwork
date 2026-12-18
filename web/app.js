@@ -149,6 +149,7 @@
     renameForm: $('renameForm'),
     renameInput: $('renameInput'),
     workspaceMenu: $('workspaceMenu'),
+    chatMenu: $('chatMenu'),
     usageModal: $('usageModal'),
     usageTitle: $('usageTitle'),
     usageRange: $('usageRange'),
@@ -254,6 +255,7 @@
     chatRenderModes = {};
   }
   let contextMenuWorkspaceId = null;
+  let contextMenuChatTarget = null;
   let usageWorkspaceId = null;
   let usageData = null;
   const avatarMemCache = new Map();
@@ -2479,6 +2481,63 @@
     contextMenuWorkspaceId = null;
   }
 
+  // ---------- Chat / team context menu ----------
+  function chatMenuChats(target) {
+    if (!target) return [];
+    if (target.type === 'team') {
+      return state.chats.filter((c) => c.team_id === target.id);
+    }
+    const chat = state.chats.find((c) => c.id === target.id);
+    return chat ? [chat] : [];
+  }
+
+  function closeChatMenu() {
+    els.chatMenu.classList.add('hidden');
+    contextMenuChatTarget = null;
+  }
+
+  function openChatMenu(target, x, y) {
+    const chats = chatMenuChats(target);
+    if (!chats.length) return;
+    contextMenuChatTarget = target;
+    const title = target.type === 'team'
+      ? (chats[0].team_name || 'Agent team')
+      : chats[0].title;
+    const canPause = chats.some((c) => c.status === 'working' || c.status === 'starting');
+    const canResume = chats.some((c) => c.restore_state === 'interrupted');
+    els.chatMenu.innerHTML = `
+      <div class="context-menu-title">${escapeHtml(title)}</div>
+      <button type="button" class="context-menu-item" data-chat-action="pause" ${canPause ? '' : 'disabled'}>⏸ <span>Pause execution</span></button>
+      <button type="button" class="context-menu-item" data-chat-action="resume" ${canResume ? '' : 'disabled'}>▶ <span>Resume execution</span></button>`;
+    els.chatMenu.classList.remove('hidden');
+    const rect = els.chatMenu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
+    els.chatMenu.style.left = `${left}px`;
+    els.chatMenu.style.top = `${top}px`;
+  }
+
+  async function performChatAction(action) {
+    const target = contextMenuChatTarget;
+    if (!target) return;
+    const chats = chatMenuChats(target);
+    closeChatMenu();
+    try {
+      if (target.type === 'team') {
+        await api(`/api/teams/${encodeURIComponent(target.id)}/${action}`, { method: 'POST' });
+      } else {
+        await api(`/api/chats/${encodeURIComponent(target.id)}/${action}`, { method: 'POST' });
+      }
+      toast(action === 'pause' ? 'Paused execution' : 'Resumed execution', 'success');
+      setTimeout(fetchState, 300);
+      if (selectedId && chats.some((c) => c.id === selectedId)) {
+        setTimeout(() => refreshSelectedMessages(selectedId), 500);
+      }
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
   function openWorkspaceMenu(ws, x, y) {
     if (!ws) return;
     contextMenuWorkspaceId = ws.id;
@@ -3961,21 +4020,48 @@
       }
     });
     els.chatList.addEventListener('contextmenu', (event) => {
+      const teamRow = event.target.closest('.team-row[data-team-id]');
+      if (teamRow) {
+        event.preventDefault();
+        closeWorkspaceMenu();
+        openChatMenu({ type: 'team', id: teamRow.getAttribute('data-team-id') }, event.clientX, event.clientY);
+        return;
+      }
+      const chatRow = event.target.closest('[data-chat-id]');
+      if (chatRow && !chatRow.closest('.team-children')) {
+        event.preventDefault();
+        closeWorkspaceMenu();
+        openChatMenu({ type: 'chat', id: chatRow.getAttribute('data-chat-id') }, event.clientX, event.clientY);
+        return;
+      }
       const groupEl = event.target.closest('.workspace-group');
       if (!groupEl) return;
       const wsId = groupEl.getAttribute('data-ws');
       const ws = workspaceById(wsId);
       if (!ws) return;
       event.preventDefault();
+      closeChatMenu();
       openWorkspaceMenu(ws, event.clientX, event.clientY);
     });
-    els.chatList.addEventListener('scroll', closeWorkspaceMenu, true);
-    window.addEventListener('resize', closeWorkspaceMenu);
+    els.chatList.addEventListener('scroll', () => {
+      closeWorkspaceMenu();
+      closeChatMenu();
+    }, true);
+    window.addEventListener('resize', () => {
+      closeWorkspaceMenu();
+      closeChatMenu();
+    });
     els.workspaceMenu.addEventListener('click', (event) => {
       const item = event.target.closest('[data-ws-action]');
       if (!item) return;
       event.preventDefault();
       performWorkspaceAction(item.getAttribute('data-ws-action'));
+    });
+    els.chatMenu.addEventListener('click', (event) => {
+      const item = event.target.closest('[data-chat-action]');
+      if (!item || item.disabled) return;
+      event.preventDefault();
+      performChatAction(item.getAttribute('data-chat-action'));
     });
     els.usageRange.addEventListener('change', loadUsage);
     els.usageRefreshBtn.addEventListener('click', loadUsage);
@@ -4046,6 +4132,9 @@
       if (!event.target.closest('#workspaceMenu') && !event.target.closest('[data-ws-menu]')) {
         closeWorkspaceMenu();
       }
+      if (!event.target.closest('#chatMenu')) {
+        closeChatMenu();
+      }
       const closer = event.target.closest('[data-close]');
       if (closer) {
         const target = $(closer.getAttribute('data-close'));
@@ -4063,6 +4152,10 @@
       if (event.key === 'Escape') {
         if (!els.workspaceMenu.classList.contains('hidden')) {
           closeWorkspaceMenu();
+          return;
+        }
+        if (!els.chatMenu.classList.contains('hidden')) {
+          closeChatMenu();
           return;
         }
         if (!els.usageModal.classList.contains('hidden') || !els.networkModal.classList.contains('hidden') || !els.terminalModal.classList.contains('hidden')

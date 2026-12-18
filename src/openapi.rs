@@ -477,6 +477,18 @@ pub fn spec() -> Value {
                     }
                 }
             },
+            "/api/chats/{id}/resume": {
+                "post": {
+                    "tags": ["Chats"],
+                    "summary": "Resume a paused run (sends Continue)",
+                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "responses": {
+                        "200": { "description": "Resumed", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" },
+                        "409": { "$ref": "#/components/responses/Conflict" }
+                    }
+                }
+            },
             "/api/chats/{id}/cancel": {
                 "post": {
                     "tags": ["Chats"],
@@ -682,6 +694,35 @@ pub fn spec() -> Value {
                         },
                         "400": { "$ref": "#/components/responses/BadRequest" },
                         "502": { "description": "LLM planner failed or returned invalid JSON", "content": { "application/json": { "schema": { "type": "object" } } } }
+                    }
+                }
+            },
+            "/api/teams/{id}/pause": {
+                "post": {
+                    "tags": ["Teams"],
+                    "summary": "Pause every agent in a team (Esc)",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Paused", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" },
+                        "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+                    }
+                }
+            },
+            "/api/teams/{id}/resume": {
+                "post": {
+                    "tags": ["Teams"],
+                    "summary": "Resume paused agents in a team (sends Continue)",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Resumed", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" },
+                        "409": { "$ref": "#/components/responses/Conflict" },
+                        "503": { "$ref": "#/components/responses/ServiceUnavailable" }
                     }
                 }
             },
@@ -1141,8 +1182,12 @@ mod tests {
             "/api/chats",
             "/api/chats/{id}/events",
             "/api/chats/{id}/messages",
+            "/api/chats/{id}/pause",
+            "/api/chats/{id}/resume",
             "/api/teams",
             "/api/teams/plan",
+            "/api/teams/{id}/pause",
+            "/api/teams/{id}/resume",
             "/api/teams/{id}/agents",
             "/api/teams/{id}/agents/{chat_id}",
             "/api/skills",

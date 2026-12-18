@@ -7,6 +7,7 @@ mod llm;
 mod openapi;
 mod pi_session;
 mod providers;
+mod sandbox;
 mod skill_tools;
 mod skill_upload;
 mod skills;

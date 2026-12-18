@@ -106,15 +106,22 @@
   teams: top-level value, optionally overridden per agent). Selected ids and policy are persisted in
   `ChatMeta.skills` / `ChatMeta.skill_tools` (plus legacy `allow_skill_tools`) and shown on chat/team headers (skills displayed
   by basename for session uploads).
-- **Why not SELinux / limits:** SELinux/AppArmor/Landlock are host/kernel MAC mechanisms, not a good
-  fit for dynamic per-chat policy inside a single shared root container in Docker Compose (and
-  SELinux is typically absent on Docker Desktop). The implemented controls block direct execution,
-  prevent chmod via read-only mounts, remove original skill mounts from `herdr`, and guard Pi's bash
-  tool. They are not a full untrusted-code sandbox: a root agent could copy a binary to `/workspace`
-  and chmod it, or inspect another agent's runtime dir. For hostile skills, run each agent in its own
-  container/VM or use a policy sandbox such as OpenShell/Docker Sandboxes, Landlock/seccomp wrappers,
-  or `noexec` mounts on writable locations; see
+- **Per-workspace Landlock/seccomp sandbox:** the `pi` wrapper in the `herdr` image launches
+  `stormo-sandbox` (`docker/landlock-exec.c`), which applies a per-process Landlock filesystem
+  allow-list plus a seccomp filter before exec'ing the real Pi binary. Each agent is allowed its
+  workspace cwd subtree, its private `/data/agent-state/<agent>` directory (sessions/home/tmp,
+  copied models/settings/extensions), its own runtime skill copy, and its own chat upload dir
+  read-only. Other workspaces, agents, and sessions are denied by the kernel; no extra container is
+  required. Workspace sandbox roots are persisted in `Store.workspace_roots` (the workspace cwd at
+  creation) so later `cd` changes cannot widen them. The app's UI/API file endpoints remain
+  unrestricted under `/workspace` so users can still manage files. This still only isolates
+  cooperating agents: the Herdr control socket and `/proc` metadata remain reachable, and hostile
+  kernel-level code would need separate containers or stronger sandboxing; see
   `docs/network-policy.md#sandboxing-skill-code-open-shell-seccomp-noexec-landlock`.
+- **Why not SELinux / limits:** SELinux/AppArmor are host-level MAC mechanisms and do not fit
+  per-chat policy inside one root container (SELinux is also absent on Docker Desktop). Skill-copy
+  controls, read-only mounts, hidden skill originals, and the Pi bash guard remain as
+  defense-in-depth alongside the Landlock/seccomp sandbox.
 
 ## Templates, settings, images, and team layout
 

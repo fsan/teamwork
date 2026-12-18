@@ -1,3 +1,8 @@
+FROM rust:bookworm AS sandbox-builder
+WORKDIR /build
+COPY docker/landlock-exec.c ./landlock-exec.c
+RUN gcc -O2 -Wall -Wextra -o stormo-sandbox landlock-exec.c
+
 FROM node:24-bookworm-slim
 
 ARG PI_VERSION=1.10.0
@@ -22,6 +27,14 @@ RUN set -eux; \
       "https://github.com/herdrdev/herdr/releases/download/v${HERDR_VERSION}/herdr-linux-${HERDR_ARCH}"; \
     chmod +x /usr/local/bin/herdr; \
     herdr --version
+
+COPY --from=sandbox-builder /build/stormo-sandbox /usr/local/bin/stormo-sandbox
+COPY docker/pi-wrapper.sh /usr/local/bin/pi-wrapper.sh
+RUN set -eux; \
+    mv /usr/local/bin/pi /usr/local/bin/pi-real; \
+    cp /usr/local/bin/pi-wrapper.sh /usr/local/bin/pi; \
+    rm /usr/local/bin/pi-wrapper.sh; \
+    chmod +x /usr/local/bin/pi /usr/local/bin/stormo-sandbox
 
 COPY docker/entrypoint-herdr.sh /usr/local/bin/entrypoint-herdr.sh
 COPY docker/stormo-team.ts /usr/local/share/stormo-team.ts

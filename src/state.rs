@@ -475,6 +475,10 @@ pub struct Store {
     pub teams: HashMap<String, TeamMeta>,
     #[serde(default)]
     pub archived_workspaces: Vec<String>,
+    /// Persistent per-workspace filesystem sandbox roots (canonical cwd of the
+    /// workspace), keyed by Herdr workspace id.
+    #[serde(default)]
+    pub workspace_roots: HashMap<String, String>,
     #[serde(default)]
     pub templates: Vec<AgentTemplate>,
     #[serde(default)]
@@ -778,6 +782,36 @@ pub fn build_view_observed(
         .collect();
 
     let now = unix_ms();
+    // Keep a stable sandbox root per workspace (its working directory at
+    // creation) so later `cd`s or foreground cwd changes cannot widen it.
+    {
+        let live_workspace_ids: HashSet<String> = snapshot
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.clone())
+            .collect();
+        let before = store.workspace_roots.len();
+        store
+            .workspace_roots
+            .retain(|id, _| live_workspace_ids.contains(id));
+        if store.workspace_roots.len() != before {
+            store_changed = true;
+        }
+        for w in &snapshot.workspaces {
+            if store.workspace_roots.contains_key(&w.workspace_id) {
+                continue;
+            }
+            let cwd = snapshot
+                .panes
+                .iter()
+                .find(|p| p.workspace_id == w.workspace_id)
+                .and_then(|p| p.cwd.clone().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| cfg.default_cwd.clone());
+            let root = crate::sandbox::canonical_root(cfg, &cwd);
+            store.workspace_roots.insert(w.workspace_id.clone(), root);
+            store_changed = true;
+        }
+    }
     let mut chats: Vec<(usize, usize, usize, ChatView)> = Vec::new();
     for agent in &snapshot.agents {
         if agent.pane_id.is_empty() {
@@ -865,7 +899,24 @@ pub fn build_view_observed(
             .as_ref()
             .filter(|s| s.kind == "id")
             .map(|s| s.value.as_str());
-        let session_path = resolve_session_path(&cfg.pi_agent_dir, reported_path, reported_id);
+        let session_lookup_agent = meta
+            .agent_name
+            .clone()
+            .or_else(|| agent.name.clone());
+        let session_base = session_lookup_agent
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| crate::sandbox::agent_pi_dir(cfg, n))
+            .unwrap_or_else(|| cfg.pi_agent_dir.clone());
+        let session_path = resolve_session_path(&session_base, reported_path, reported_id).or_else(
+            || {
+                if session_base != cfg.pi_agent_dir {
+                    resolve_session_path(&cfg.pi_agent_dir, reported_path, reported_id)
+                } else {
+                    None
+                }
+            },
+        );
         let session_path_string = session_path
             .as_ref()
             .map(|p| p.to_string_lossy().to_string());

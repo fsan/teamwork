@@ -542,6 +542,26 @@ containers are tiny Python scripts in `docker/`.
   expose port 3000 to the public internet without putting an authenticating reverse proxy in front.
 - Agents run with your mounted `./workspace` and the Herdr/Pi containers run as root by default; this
   is a local developer tool, not a hardened multi-tenant sandbox.
+- **Per-workspace filesystem sandbox:** every Pi launch goes through a small
+  `stormo-sandbox` launcher (`docker/landlock-exec.c`, invoked by the `pi` wrapper in the `herdr`
+  image) that applies a Landlock filesystem allow-list and a companion seccomp filter. Inside the
+  existing `herdr` container (no extra containers), an agent can read/write only:
+  - its Herdr workspace's working-directory subtree (`STORMO_SANDBOX_ROOT`; the isolation boundary),
+  - its own private Pi state under `/data/agent-state/<agent>` (sessions, `HOME`, `TMPDIR`,
+    `models.json`, settings, extensions),
+  - its own runtime skill copy under `/data/agent-skills/<agent>` (execute only when that skill's
+    tools are enabled), and its own chat upload directory read-only.
+  Other workspaces' directories, agent state, sessions, and runtime skill copies return `EACCES`.
+  A team shares its team workspace root, so teammates can still collaborate on the same files, while
+  a different workspace/team cannot reach them **as long as they use distinct cwd subtrees** (for
+  example `/workspace/project-a` and `/workspace/project-b`). Workspaces that share the same cwd
+  (such as the default `/workspace`) or nest one inside another intentionally share that subtree.
+  The app container and the UI/API file browser are not sandboxed, so users can still view, upload,
+  download, and manage all files under `./workspace` as before. Set `AGENT_SANDBOX=0` to disable;
+  requires Linux Landlock (kernel 5.13+). Remaining caveats: agents can still reach the Herdr control
+  socket and read `/proc` process metadata, and same-uid agents should still be treated as trusted
+  against kernel-level escapes. Existing chats created before the upgrade keep their old env until
+  recreated/restarted (legacy scripts fall back to sandboxing their current cwd).
 - Internet policy is enforced at the network-proxy layer (`agentnet` is internal). Agents can still
   reach the model relay and other services on `agentnet` (`model-relay`, `egress-proxy`).
 - The egress proxy accepts only chat tokens present in `policies.json`; tokens are random 128-bit

@@ -720,6 +720,8 @@ pub fn sync_pi_models(cfg: &Config, store: &Store) {
         }
     }
 
+    crate::sandbox::sync_models_to_agents(cfg, store);
+
     let routes_json = Value::Object(routes);
     if let Some(parent) = cfg.relay_routes_file.parent() {
         let _ = std::fs::create_dir_all(parent);

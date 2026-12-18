@@ -79,10 +79,12 @@ services:
       PI_OFFLINE: "1"
       NODE_USE_ENV_PROXY: "1"
       AGENT_SKILLS_DIR: /data/agent-skills
+      AGENT_STATE_DIR: /data/agent-state
       HOME: /root
     volumes:
       - ./workspace:/workspace
       - agent-skills:/data/agent-skills:ro
+      - agent-state:/data/agent-state
       - pi-agent:/data/pi-agent
       - herdr-run:/run/herdr
       - herdr-data:/data/herdr
@@ -106,6 +108,8 @@ services:
       USER_SKILLS_DIR: /data/user-skills
       SESSION_SKILLS_DIR: /data/session-skills
       AGENT_SKILLS_DIR: /data/agent-skills
+      AGENT_STATE_DIR: /data/agent-state
+      AGENT_SANDBOX: ${AGENT_SANDBOX:-1}
       DATA_DIR: /data/app
       POLICY_FILE: /data/policy/policies.json
       DEFAULT_CWD: /workspace
@@ -146,6 +150,7 @@ services:
       - ./user-skills:/data/user-skills
       - session-skills:/data/session-skills
       - agent-skills:/data/agent-skills
+      - agent-state:/data/agent-state
       - policy-data:/data/policy
       - app-data:/data/app
     networks:
@@ -173,3 +178,4 @@ volumes:
   app-data: {}
   session-skills: {}
   agent-skills: {}
+  agent-state: {}

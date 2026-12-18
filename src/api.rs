@@ -29,6 +29,7 @@ use crate::skill_tools::{
 use crate::skill_upload::{build_template_zip, create_library_skill, store_uploaded_skills};
 use crate::skills::{scan_skills, search_skills, SkillInfo};
 use crate::providers;
+use crate::sandbox::{self, AgentSandbox};
 use crate::state::{
     unix_ms, write_policy_file, AgentTemplate, AttachmentFile, AttachmentGroup,
     ChatMeta, ChatView, ExecutionLimits, LimitHit, ModelOptions, NetworkPolicy, ProviderModel,
@@ -1045,23 +1046,7 @@ async fn chat_usage(
 }
 
 fn safe_filename_part(raw: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for c in raw.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !out.is_empty() {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "workspace".to_string()
-    } else {
-        trimmed.chars().take(48).collect()
-    }
+    sandbox::safe_upload_key(raw)
 }
 
 fn md_message_heading(role: &str, ts_ms: Option<u64>, ts_iso: Option<&str>, extra: &str) -> String {
@@ -1365,8 +1350,9 @@ async fn delete_workspace(
     for chat in &chats {
         if let Some(name) = chat.agent_name.as_deref() {
             remove_agent_skills(&shared.cfg.agent_skills_dir, name);
+            sandbox::remove_agent_state(&shared.cfg, name);
         }
-        let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, &chat.id));
+        remove_chat_upload_dirs(&shared.cfg, chat.agent_name.as_deref(), &chat.id);
     }
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -1388,6 +1374,7 @@ async fn delete_workspace(
             }
         }
         store.archived_workspaces.retain(|w| w != &id);
+        store.workspace_roots.remove(&id);
         persist_store(&shared, &store);
     }
     Ok(Json(json!({
@@ -2162,6 +2149,51 @@ async fn create_chat(
     let model = resolved.model.clone();
     let model_options = resolved.options.clone();
 
+    let cwd_req = req.cwd.clone().unwrap_or_default().trim().to_string();
+    let tab_label = title.clone();
+    let existing_ws = req
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "__new__")
+        .and_then(|id| view.workspaces.iter().find(|w| w.id == id).cloned());
+    let chat_cwd = if let Some(ws) = &existing_ws {
+        let cwd = if !cwd_req.is_empty() {
+            cwd_req
+        } else {
+            ws.cwd
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| defaults.cwd.clone())
+        };
+        ensure_absolute_cwd(&cwd, &defaults.cwd)
+    } else {
+        let cwd = if !cwd_req.is_empty() {
+            cwd_req
+        } else {
+            defaults.cwd.clone()
+        };
+        ensure_absolute_cwd(&cwd, &defaults.cwd)
+    };
+    let sandbox_root = if let Some(ws) = &existing_ws {
+        let stored_root = {
+            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.workspace_roots.get(&ws.id).cloned()
+        };
+        let root = stored_root.unwrap_or_else(|| {
+            sandbox::canonical_root(
+                &cfg,
+                ws.cwd.as_deref().unwrap_or(&defaults.cwd),
+            )
+        });
+        validate_cwd_in_sandbox(&cfg, &root, &chat_cwd)?;
+        root
+    } else {
+        sandbox::canonical_root(&cfg, &chat_cwd)
+    };
+    let agent_sandbox = sandbox::prepare_agent(&cfg, &agent_name, &sandbox_root)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "sandbox_setup_error", e))?;
+
     let mut env_map = serde_json::Map::new();
     let mut set_env = |k: &str, v: &str| {
         env_map.insert(k.to_string(), Value::String(v.to_string()));
@@ -2169,7 +2201,9 @@ async fn create_chat(
     for (k, v) in &resolved.env {
         set_env(k, v);
     }
-    set_env("PI_CODING_AGENT_DIR", &cfg.pi_agent_dir.to_string_lossy());
+    for (key, value) in agent_sandbox.env_pairs(&agent_name) {
+        set_env(key, &value);
+    }
     set_env("PI_SKIP_VERSION_CHECK", "1");
     set_env("NODE_USE_ENV_PROXY", "1");
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
@@ -2227,33 +2261,6 @@ async fn create_chat(
         &session_id,
     );
 
-    let cwd_req = req.cwd.clone().unwrap_or_default().trim().to_string();
-    let tab_label = title.clone();
-    let existing_ws = req
-        .workspace_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && *id != "__new__")
-        .and_then(|id| view.workspaces.iter().find(|w| w.id == id).cloned());
-    let chat_cwd = if let Some(ws) = &existing_ws {
-        let cwd = if !cwd_req.is_empty() {
-            cwd_req
-        } else {
-            ws.cwd
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| defaults.cwd.clone())
-        };
-        ensure_absolute_cwd(&cwd, &defaults.cwd)
-    } else {
-        let cwd = if !cwd_req.is_empty() {
-            cwd_req
-        } else {
-            defaults.cwd.clone()
-        };
-        ensure_absolute_cwd(&cwd, &defaults.cwd)
-    };
-
     write_resume_script(
         &cfg.agent_skills_dir,
         &agent_name,
@@ -2304,6 +2311,10 @@ async fn create_chat(
 
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .workspace_roots
+            .entry(workspace_id.clone())
+            .or_insert_with(|| sandbox_root.clone());
         store.chats.insert(
             pane_id.clone(),
             ChatMeta {
@@ -2359,6 +2370,8 @@ async fn create_chat(
         }
         Err(err) => {
             let _ = shared.herdr.close_tab(&tab_id).await;
+            sandbox::remove_agent_state(&cfg, &agent_name);
+            let _ = std::fs::remove_dir_all(sandbox::upload_dir(&cfg, &agent_name));
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
             store.chats.remove(&pane_id);
             persist_store(&shared, &store);
@@ -2956,6 +2969,7 @@ fn build_team_context(
 fn build_team_agent_env(
     cfg: &Config,
     agent: &PlannedTeamAgent,
+    agent_sandbox: &AgentSandbox,
     team_id: &str,
     team_token: &str,
     master_name: &str,
@@ -2970,7 +2984,9 @@ fn build_team_agent_env(
     for (k, v) in &agent.env {
         set_env(k, v);
     }
-    set_env("PI_CODING_AGENT_DIR", &cfg.pi_agent_dir.to_string_lossy());
+    for (key, value) in agent_sandbox.env_pairs(&agent.agent_name) {
+        set_env(key, &value);
+    }
     set_env("PI_SKIP_VERSION_CHECK", "1");
     set_env("PI_OFFLINE", "1");
     set_env("NODE_USE_ENV_PROXY", "1");
@@ -3361,6 +3377,26 @@ async fn create_team(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| team_name.clone());
 
+    let sandbox_root = if let Some(ws) = &existing_ws {
+        let stored_root = {
+            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.workspace_roots.get(&ws.id).cloned()
+        };
+        let root = stored_root.unwrap_or_else(|| {
+            sandbox::canonical_root(&cfg, ws.cwd.as_deref().unwrap_or(&defaults.cwd))
+        });
+        validate_cwd_in_sandbox(&cfg, &root, &cwd)?;
+        root
+    } else {
+        sandbox::canonical_root(&cfg, &cwd)
+    };
+    let mut sandboxes: Vec<AgentSandbox> = Vec::new();
+    for idx in 0..planned.len() {
+        let sb = sandbox::prepare_agent(&cfg, &planned[idx].agent_name, &sandbox_root)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "sandbox_setup_error", e))?;
+        sandboxes.push(sb);
+    }
+
     let agent_envs: Vec<Value> = (0..planned.len())
         .map(|idx| {
             let agent = &planned[idx];
@@ -3376,6 +3412,7 @@ async fn create_team(
             build_team_agent_env(
                 &cfg,
                 agent,
+                &sandboxes[idx],
                 &team_id,
                 &team_token,
                 &master_name,
@@ -3466,11 +3503,19 @@ async fn create_team(
         for (_, tab_id) in &created_tabs {
             let _ = shared.herdr.close_tab(tab_id).await;
         }
+        for agent in &planned {
+            sandbox::remove_agent_state(&cfg, &agent.agent_name);
+            let _ = std::fs::remove_dir_all(sandbox::upload_dir(&cfg, &agent.agent_name));
+        }
         return Err(err);
     }
 
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .workspace_roots
+            .entry(workspace_id.clone())
+            .or_insert_with(|| sandbox_root.clone());
         store.teams.insert(
             team_id.clone(),
             TeamMeta {
@@ -3548,6 +3593,10 @@ async fn create_team(
             Err(err) => {
                 for (_, tid) in &created_tabs {
                     let _ = shared.herdr.close_tab(tid).await;
+                }
+                for agent in &planned {
+                    sandbox::remove_agent_state(&cfg, &agent.agent_name);
+                    let _ = std::fs::remove_dir_all(sandbox::upload_dir(&cfg, &agent.agent_name));
                 }
                 let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
                 for (pid, _) in &created_tabs {
@@ -4366,23 +4415,40 @@ async fn add_team_agent_internal(
         &blocked,
     )
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
+    let stored_root = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.workspace_roots.get(&team.workspace_id).cloned()
+    };
+    let cwd = team
+        .cwd
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| stored_root.clone())
+        .or_else(|| {
+            view.workspaces
+                .iter()
+                .find(|w| w.id == team.workspace_id)
+                .and_then(|w| w.cwd.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| defaults.cwd.clone());
+    let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
+    let sandbox_root = stored_root.unwrap_or_else(|| {
+        sandbox::canonical_root(&cfg, team.cwd.as_deref().unwrap_or(&cwd))
+    });
+    validate_cwd_in_sandbox(&cfg, &sandbox_root, &cwd)?;
+    let agent_sandbox = sandbox::prepare_agent(&cfg, &planned.agent_name, &sandbox_root)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "sandbox_setup_error", e))?;
     let env = build_team_agent_env(
         &cfg,
         &planned,
+        &agent_sandbox,
         &team_id,
         &team.token,
         &master_name,
         &ctx,
         &blocked,
     );
-    let cwd = view
-        .workspaces
-        .iter()
-        .find(|w| w.id == team.workspace_id)
-        .and_then(|w| w.cwd.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| defaults.cwd.clone());
-    let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
     let args = build_pi_args(
         &planned.title,
         &planned.provider_key,
@@ -4482,6 +4548,8 @@ async fn add_team_agent_internal(
         }
         Err(err) => {
             let _ = shared.herdr.close_tab(&tab_id).await;
+            sandbox::remove_agent_state(&cfg, &planned.agent_name);
+            let _ = std::fs::remove_dir_all(sandbox::upload_dir(&cfg, &planned.agent_name));
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
             store.chats.remove(&pane_id);
             persist_store(shared, &store);
@@ -4829,19 +4897,23 @@ async fn remove_team_agent_impl(
             }
         }
     }
-    if let Some(name) = view_chat.as_ref().and_then(|c| c.agent_name.as_deref()) {
+    let removed_agent_name = if let Some(name) = view_chat.as_ref().and_then(|c| c.agent_name.as_deref()) {
         remove_agent_skills(&shared.cfg.agent_skills_dir, name);
+        sandbox::remove_agent_state(&shared.cfg, name);
+        Some(name.to_string())
     } else {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(name) = store
+        let name = store
             .chats
             .get(chat_id)
-            .and_then(|m| m.agent_name.as_deref())
-        {
+            .and_then(|m| m.agent_name.clone());
+        if let Some(name) = &name {
             remove_agent_skills(&shared.cfg.agent_skills_dir, name);
+            sandbox::remove_agent_state(&shared.cfg, name);
         }
-    }
-    let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, chat_id));
+        name
+    };
+    remove_chat_upload_dirs(&shared.cfg, removed_agent_name.as_deref(), chat_id);
 
     let promoted = {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -5381,8 +5453,9 @@ async fn delete_chat(
     };
     if let Some(name) = chat.agent_name.as_deref() {
         remove_agent_skills(&shared.cfg.agent_skills_dir, name);
+        sandbox::remove_agent_state(&shared.cfg, name);
     }
-    let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, &id));
+    remove_chat_upload_dirs(&shared.cfg, chat.agent_name.as_deref(), &id);
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         let removed = store.chats.remove(&id);
@@ -5595,10 +5668,21 @@ fn workspace_root(cfg: &Config) -> PathBuf {
     PathBuf::from(&cfg.default_cwd)
 }
 
-fn chat_upload_dir(cfg: &Config, chat_id: &str) -> PathBuf {
+fn chat_upload_dir(cfg: &Config, key: &str) -> PathBuf {
     workspace_root(cfg)
         .join(".stormo-uploads")
-        .join(safe_filename_part(chat_id))
+        .join(sandbox::safe_upload_key(key))
+}
+
+fn remove_chat_upload_dirs(cfg: &Config, agent_name: Option<&str>, chat_id: &str) {
+    let mut keys: Vec<String> = Vec::new();
+    keys.push(chat_id.to_string());
+    if let Some(name) = agent_name.filter(|n| !n.trim().is_empty()) {
+        keys.push(name.to_string());
+    }
+    for key in keys {
+        let _ = std::fs::remove_dir_all(chat_upload_dir(cfg, &key));
+    }
 }
 
 fn image_response(bytes: Vec<u8>, mime: &str) -> Response {
@@ -5695,7 +5779,20 @@ async fn send_message(
 
     let cfg = shared.cfg.clone();
     let group_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-    let upload_dir = chat_upload_dir(&cfg, &id);
+    let upload_key = chat
+        .agent_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .chats
+                .get(&id)
+                .and_then(|m| m.agent_name.clone())
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or_else(|| id.clone());
+    let upload_dir = chat_upload_dir(&cfg, &upload_key);
     let mut group_files: Vec<AttachmentFile> = Vec::new();
     let mut written_paths: Vec<PathBuf> = Vec::new();
     if !req.attachments.is_empty() {
@@ -5743,7 +5840,7 @@ async fn send_message(
             }
         };
         let ext = extension_for_image_mime(&mime);
-        let safe_chat = safe_filename_part(&id);
+        let safe_chat = sandbox::safe_upload_key(&upload_key);
         let stored_name = format!("{group_id}-{idx}.{ext}");
         let abs_path = upload_dir.join(&stored_name);
         std::fs::write(&abs_path, &bytes).map_err(|e| {
@@ -6752,6 +6849,16 @@ fn ensure_absolute_cwd(cwd: &str, default_cwd: &str) -> String {
     } else {
         default_cwd.to_string()
     }
+}
+
+fn validate_cwd_in_sandbox(cfg: &Config, root: &str, cwd: &str) -> Result<(), ApiError> {
+    let default_root = sandbox::canonical_root(cfg, &cfg.default_cwd);
+    if root != default_root && !sandbox::path_within(root, cwd) {
+        return Err(ApiError::bad_request(format!(
+            "working directory '{cwd}' is outside this workspace's sandbox root '{root}'"
+        )));
+    }
+    Ok(())
 }
 
 fn make_unique_agent_name(raw: &str, used: &HashSet<String>) -> String {

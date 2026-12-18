@@ -1,0 +1,537 @@
+// Stormo per-agent sandbox launcher.
+//
+// Applies a Landlock filesystem allow-list and a small seccomp filter, then
+// execs the real executable (Pi). It runs inside the existing herdr container
+// and needs no extra privileges: Landlock only requires PR_SET_NO_NEW_PRIVS.
+//
+// Environment (all paths are inside the herdr container):
+//   STORMO_SANDBOX_ROOT        writable workspace root (the isolation boundary)
+//   STORMO_SANDBOX_AGENT_DIR   writable per-agent Pi state dir
+//   STORMO_SANDBOX_SKILL_DIR   read-only per-agent skill dir (optional)
+//   STORMO_SANDBOX_SKILL_EXEC  "1" allows executing files in the skill dir
+//   STORMO_SANDBOX_UPLOAD_DIR  read-only chat upload dir (optional)
+//   STORMO_SANDBOX_VERBOSE     "1" prints the applied rules to stderr
+//   STORMO_SANDBOX             "0" disables the sandbox (handled by wrapper)
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/landlock.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef __NR_landlock_create_ruleset
+#define __NR_landlock_create_ruleset 444
+#endif
+#ifndef __NR_landlock_add_rule
+#define __NR_landlock_add_rule 445
+#endif
+#ifndef __NR_landlock_restrict_self
+#define __NR_landlock_restrict_self 446
+#endif
+
+#ifndef LANDLOCK_ACCESS_FS_REFER
+#define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
+#endif
+#ifndef LANDLOCK_ACCESS_FS_TRUNCATE
+#define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
+#ifndef LANDLOCK_CREATE_RULESET_VERSION
+#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#endif
+
+#define BASE_FS_RIGHTS                                                     \
+    (LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |          \
+     LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |          \
+     LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |      \
+     LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR |          \
+     LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |          \
+     LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |        \
+     LANDLOCK_ACCESS_FS_MAKE_SYM)
+
+#define READ_EXEC_RIGHTS                                                   \
+    (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |          \
+     LANDLOCK_ACCESS_FS_EXECUTE)
+
+#define READ_ONLY_FILE_RIGHTS (LANDLOCK_ACCESS_FS_READ_FILE)
+
+#define WRITE_DIR_RIGHTS                                                   \
+    (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE |        \
+     LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR |          \
+     LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_DIR |         \
+     LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |           \
+     LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_SYM)
+
+#define DEV_RIGHTS                                                          \
+    (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
+
+static int verbose = 0;
+
+static void log_rule(const char *mode, const char *path) {
+    if (verbose) {
+        fprintf(stderr, "[stormo-sandbox] %s %s\n", mode, path);
+    }
+}
+
+static void die(const char *what) {
+    fprintf(stderr, "[stormo-sandbox] %s: %s\n", what, strerror(errno));
+    exit(126);
+}
+
+static int add_path_rule(int ruleset_fd, const char *path, uint64_t rights,
+                         int optional, const char *mode) {
+    if (!path || !*path) {
+        return 0;
+    }
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd < 0) {
+        if (optional && (errno == ENOENT || errno == ENOTDIR)) {
+            return 0;
+        }
+        fprintf(stderr, "[stormo-sandbox] cannot open %s: %s\n", path,
+                strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        // File-only rights: directory-only rights make add_rule fail with EINVAL.
+        rights &= (LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE |
+                   LANDLOCK_ACCESS_FS_WRITE_FILE |
+                   LANDLOCK_ACCESS_FS_TRUNCATE);
+    }
+    if (rights != 0) {
+        struct landlock_path_beneath_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.allowed_access = rights;
+        attr.parent_fd = fd;
+        if (syscall(__NR_landlock_add_rule, ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH, &attr, 0) != 0) {
+            fprintf(stderr, "[stormo-sandbox] add_rule %s: %s\n", path,
+                    strerror(errno));
+            close(fd);
+            return -1;
+        }
+        log_rule(mode, path);
+    }
+    close(fd);
+    return 0;
+}
+
+static int apply_landlock(const char *root, const char *agent_dir,
+                          const char *skill_dir, int skill_exec,
+                          const char *upload_dir) {
+    long abi = syscall(__NR_landlock_create_ruleset, NULL, 0,
+                       LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 1) {
+        fprintf(stderr,
+                "[stormo-sandbox] Landlock is not available in this kernel "
+                "(ABI query failed: %s). Set AGENT_SANDBOX=0 to disable.\n",
+                strerror(errno));
+        return -1;
+    }
+    uint64_t handled = BASE_FS_RIGHTS;
+    if (abi >= 2) {
+        handled |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if (abi >= 3) {
+        handled |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+    uint64_t write_dir = WRITE_DIR_RIGHTS;
+    if (abi >= 2) {
+        write_dir |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if (abi >= 3) {
+        write_dir |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+
+    struct landlock_ruleset_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.handled_access_fs = handled;
+    int ruleset_fd = (int)syscall(__NR_landlock_create_ruleset, &attr,
+                                  sizeof(attr), 0);
+    if (ruleset_fd < 0) {
+        fprintf(stderr, "[stormo-sandbox] landlock_create_ruleset: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    // The workspace root is the isolation boundary: read/write/execute inside
+    // it, nothing outside it (except the explicit runtime allow-list below).
+    if (!root || !*root) {
+        fprintf(stderr, "[stormo-sandbox] missing workspace root\n");
+        close(ruleset_fd);
+        return -1;
+    }
+    if (add_path_rule(ruleset_fd, root, write_dir | LANDLOCK_ACCESS_FS_EXECUTE,
+                      0, "rwx") != 0) {
+        close(ruleset_fd);
+        return -1;
+    }
+
+    // Per-agent private Pi state (sessions, home, tmp, settings, extensions).
+    if (agent_dir && *agent_dir) {
+        if (add_path_rule(ruleset_fd, agent_dir,
+                          write_dir | LANDLOCK_ACCESS_FS_EXECUTE, 0,
+                          "rwx") != 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+
+    // Read-only access to this agent's runtime skill copy.
+    if (skill_dir && *skill_dir) {
+        uint64_t skill_rights = READ_EXEC_RIGHTS;
+        if (!skill_exec) {
+            skill_rights &= ~LANDLOCK_ACCESS_FS_EXECUTE;
+        }
+        if (add_path_rule(ruleset_fd, skill_dir, skill_rights, 1,
+                          skill_exec ? "r-x" : "r--") != 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+
+    // Chat uploads live under the shared workspace root but outside a project
+    // cwd, so expose only this chat's upload directory read-only.
+    if (upload_dir && *upload_dir) {
+        if (add_path_rule(ruleset_fd, upload_dir,
+                          LANDLOCK_ACCESS_FS_READ_FILE |
+                              LANDLOCK_ACCESS_FS_READ_DIR,
+                          1, "r--") != 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+
+    // System/runtime files (binaries, libraries, locale, CA certs, node).
+    static const char *const ro_exec_dirs[] = {
+        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt",
+    };
+    for (size_t i = 0; i < sizeof(ro_exec_dirs) / sizeof(ro_exec_dirs[0]); i++) {
+        if (add_path_rule(ruleset_fd, ro_exec_dirs[i], READ_EXEC_RIGHTS, 1,
+                          "r-x") != 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+
+    // Read-only kernel/system views needed by common tools. Workspace files
+    // are still protected because Landlock checks the final inode as well.
+    static const char *const ro_dirs[] = {"/proc", "/sys"};
+    for (size_t i = 0; i < sizeof(ro_dirs) / sizeof(ro_dirs[0]); i++) {
+        if (add_path_rule(ruleset_fd, ro_dirs[i],
+                          LANDLOCK_ACCESS_FS_READ_FILE |
+                              LANDLOCK_ACCESS_FS_READ_DIR,
+                          1, "r--") != 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+
+    // Essential devices.
+    static const char *const rw_devices[] = {
+        "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
+        "/dev/tty", "/dev/ptmx",
+    };
+    for (size_t i = 0; i < sizeof(rw_devices) / sizeof(rw_devices[0]); i++) {
+        if (add_path_rule(ruleset_fd, rw_devices[i], DEV_RIGHTS, 1, "rw-") !=
+            0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+
+    // Herdr's control socket is required by Pi's state integration.
+    const char *herdr_socket = getenv("HERDR_SOCKET_PATH");
+    if (herdr_socket && *herdr_socket) {
+        if (add_path_rule(ruleset_fd, herdr_socket, DEV_RIGHTS, 1, "rw-") !=
+            0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+    if (add_path_rule(ruleset_fd, "/run/herdr/herdr.sock", DEV_RIGHTS, 1,
+                      "rw-") != 0) {
+        close(ruleset_fd);
+        return -1;
+    }
+
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        fprintf(stderr, "[stormo-sandbox] PR_SET_NO_NEW_PRIVS: %s\n",
+                strerror(errno));
+        close(ruleset_fd);
+        return -1;
+    }
+    if (syscall(__NR_landlock_restrict_self, ruleset_fd, 0) != 0) {
+        fprintf(stderr, "[stormo-sandbox] landlock_restrict_self: %s\n",
+                strerror(errno));
+        close(ruleset_fd);
+        return -1;
+    }
+    close(ruleset_fd);
+    if (verbose) {
+        fprintf(stderr, "[stormo-sandbox] Landlock ABI %ld applied (root=%s)\n",
+                abi, root);
+    }
+    return 0;
+}
+
+static int apply_seccomp(void) {
+    static const int blocked[] = {
+#ifdef SYS_ptrace
+        SYS_ptrace,
+#endif
+#ifdef SYS_process_vm_readv
+        SYS_process_vm_readv,
+#endif
+#ifdef SYS_process_vm_writev
+        SYS_process_vm_writev,
+#endif
+#ifdef SYS_kcmp
+        SYS_kcmp,
+#endif
+#ifdef SYS_mount
+        SYS_mount,
+#endif
+#ifdef SYS_umount2
+        SYS_umount2,
+#endif
+#ifdef SYS_pivot_root
+        SYS_pivot_root,
+#endif
+#ifdef SYS_chroot
+        SYS_chroot,
+#endif
+#ifdef SYS_unshare
+        SYS_unshare,
+#endif
+#ifdef SYS_setns
+        SYS_setns,
+#endif
+#ifdef SYS_keyctl
+        SYS_keyctl,
+#endif
+#ifdef SYS_add_key
+        SYS_add_key,
+#endif
+#ifdef SYS_request_key
+        SYS_request_key,
+#endif
+#ifdef SYS_bpf
+        SYS_bpf,
+#endif
+#ifdef SYS_perf_event_open
+        SYS_perf_event_open,
+#endif
+#ifdef SYS_userfaultfd
+        SYS_userfaultfd,
+#endif
+#ifdef SYS_open_by_handle_at
+        SYS_open_by_handle_at,
+#endif
+#ifdef SYS_name_to_handle_at
+        SYS_name_to_handle_at,
+#endif
+#ifdef SYS_init_module
+        SYS_init_module,
+#endif
+#ifdef SYS_finit_module
+        SYS_finit_module,
+#endif
+#ifdef SYS_delete_module
+        SYS_delete_module,
+#endif
+#ifdef SYS_kexec_load
+        SYS_kexec_load,
+#endif
+#ifdef SYS_kexec_file_load
+        SYS_kexec_file_load,
+#endif
+#ifdef SYS_reboot
+        SYS_reboot,
+#endif
+#ifdef SYS_swapon
+        SYS_swapon,
+#endif
+#ifdef SYS_swapoff
+        SYS_swapoff,
+#endif
+#ifdef SYS_settimeofday
+        SYS_settimeofday,
+#endif
+#ifdef SYS_clock_settime
+        SYS_clock_settime,
+#endif
+#ifdef SYS_clock_adjtime
+        SYS_clock_adjtime,
+#endif
+#ifdef SYS_adjtimex
+        SYS_adjtimex,
+#endif
+#ifdef SYS_acct
+        SYS_acct,
+#endif
+#ifdef SYS_quotactl
+        SYS_quotactl,
+#endif
+#ifdef SYS_syslog
+        SYS_syslog,
+#endif
+#ifdef SYS_vhangup
+        SYS_vhangup,
+#endif
+#ifdef SYS_iopl
+        SYS_iopl,
+#endif
+#ifdef SYS_ioperm
+        SYS_ioperm,
+#endif
+#ifdef SYS_lookup_dcookie
+        SYS_lookup_dcookie,
+#endif
+#ifdef SYS_move_pages
+        SYS_move_pages,
+#endif
+#ifdef SYS_migrate_pages
+        SYS_migrate_pages,
+#endif
+#ifdef SYS_io_uring_setup
+        SYS_io_uring_setup,
+#endif
+#ifdef SYS_io_uring_enter
+        SYS_io_uring_enter,
+#endif
+#ifdef SYS_io_uring_register
+        SYS_io_uring_register,
+#endif
+    };
+
+#if defined(__x86_64__)
+    const uint32_t expected_arch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+    const uint32_t expected_arch = AUDIT_ARCH_AARCH64;
+#else
+    // Unsupported architecture: still keep Landlock, skip seccomp.
+    return 0;
+#endif
+
+    size_t count = sizeof(blocked) / sizeof(blocked[0]);
+    size_t max_insns = 4 + count * 2 + 2;
+    struct sock_filter *insns =
+        calloc(max_insns, sizeof(struct sock_filter));
+    if (!insns) {
+        return -1;
+    }
+    size_t i = 0;
+    // Validate architecture (reject foreign syscall ABIs).
+    insns[i++] = (struct sock_filter)BPF_STMT(
+        BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+    insns[i++] = (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, expected_arch, 1, 0);
+    insns[i++] = (struct sock_filter)BPF_STMT(
+        BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    insns[i++] = (struct sock_filter)BPF_STMT(
+        BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    for (size_t b = 0; b < count; b++) {
+        insns[i++] = (struct sock_filter)BPF_JUMP(
+            BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)blocked[b], 0, 1);
+        insns[i++] = (struct sock_filter)BPF_STMT(
+            BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    }
+    insns[i++] =
+        (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+    struct sock_fprog prog;
+    prog.len = (unsigned short)i;
+    prog.filter = insns;
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+        fprintf(stderr, "[stormo-sandbox] PR_SET_SECCOMP: %s\n",
+                strerror(errno));
+        free(insns);
+        return -1;
+    }
+    free(insns);
+    if (verbose) {
+        fprintf(stderr, "[stormo-sandbox] seccomp filter applied (%zu syscalls)\n",
+                count);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: stormo-sandbox <program> [args...]\n");
+        return 126;
+    }
+    verbose = getenv("STORMO_SANDBOX_VERBOSE") &&
+              strcmp(getenv("STORMO_SANDBOX_VERBOSE"), "1") == 0;
+
+    const char *root = getenv("STORMO_SANDBOX_ROOT");
+    char cwd[4096];
+    char cwd_root[4096];
+    if (!root || !*root) {
+        // Legacy agents without sandbox env: isolate to their current working
+        // directory when it is inside /workspace, otherwise the workspace root.
+        if (getcwd(cwd, sizeof(cwd))) {
+            if (strcmp(cwd, "/workspace") == 0 ||
+                strncmp(cwd, "/workspace/", 11) == 0) {
+                snprintf(cwd_root, sizeof(cwd_root), "%s", cwd);
+                root = cwd_root;
+            }
+        }
+        if (!root || !*root) {
+            root = "/workspace";
+        }
+    }
+
+    const char *agent_dir = getenv("STORMO_SANDBOX_AGENT_DIR");
+    if (!agent_dir || !*agent_dir) {
+        agent_dir = getenv("PI_CODING_AGENT_DIR");
+    }
+    const char *skill_dir = getenv("STORMO_SANDBOX_SKILL_DIR");
+    char resume_skill_dir[4096];
+    if (!skill_dir || !*skill_dir) {
+        const char *resume = getenv("STORMO_RESUME_SCRIPT");
+        if (resume && *resume) {
+            snprintf(resume_skill_dir, sizeof(resume_skill_dir), "%s", resume);
+            char *slash = strrchr(resume_skill_dir, '/');
+            if (slash) {
+                *slash = '\0';
+                skill_dir = resume_skill_dir;
+            }
+        }
+    }
+    int skill_exec = getenv("STORMO_SANDBOX_SKILL_EXEC") &&
+                     strcmp(getenv("STORMO_SANDBOX_SKILL_EXEC"), "1") == 0;
+    if (!getenv("STORMO_SANDBOX_SKILL_EXEC") && getenv("STORMO_SKILL_TOOLS_ALLOWED") &&
+        strcmp(getenv("STORMO_SKILL_TOOLS_ALLOWED"), "1") == 0) {
+        skill_exec = 1;
+    }
+    const char *upload_dir = getenv("STORMO_SANDBOX_UPLOAD_DIR");
+
+    if (apply_landlock(root, agent_dir, skill_dir, skill_exec, upload_dir) != 0) {
+        return 126;
+    }
+    if (apply_seccomp() != 0) {
+        return 126;
+    }
+
+    const char *program = argv[1];
+    execv(program, &argv[1]);
+    fprintf(stderr, "[stormo-sandbox] exec %s: %s\n", program, strerror(errno));
+    return 127;
+}

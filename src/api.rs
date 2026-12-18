@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
-use std::path::{Path, PathBuf};
+use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -4115,7 +4115,7 @@ fn sanitize_relative_workspace_path(raw: &str) -> Result<PathBuf, ApiError> {
 }
 
 fn resolve_session_workspace_path(
-    base: &Path,
+    base: &FsPath,
     requested: &str,
 ) -> Result<(PathBuf, PathBuf), ApiError> {
     let rel = sanitize_relative_workspace_path(requested)?;
@@ -4131,12 +4131,12 @@ fn resolve_session_workspace_path(
     }
     let rel_canonical = canonical
         .strip_prefix(base)
-        .map(Path::to_path_buf)
+        .map(FsPath::to_path_buf)
         .unwrap_or_default();
     Ok((canonical, rel_canonical))
 }
 
-fn relative_path_string(path: &Path) -> String {
+fn relative_path_string(path: &FsPath) -> String {
     path.components()
         .filter_map(|c| match c {
             std::path::Component::Normal(part) => Some(part.to_string_lossy().to_string()),
@@ -4331,7 +4331,7 @@ struct ArchiveFile {
 }
 
 fn collect_archive_files(
-    dir: &Path,
+    dir: &FsPath,
     prefix: &str,
     files: &mut Vec<ArchiveFile>,
     total_bytes: &mut u64,

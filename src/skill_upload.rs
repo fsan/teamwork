@@ -180,6 +180,7 @@ pub fn store_uploaded_skills(
             return Err("no SKILL.md found in archive. Include a folder (for example my-skill/SKILL.md) or SKILL.md at the root.".into());
         }
         skill_dirs.sort();
+        let skill_root_set: HashSet<PathBuf> = skill_dirs.iter().cloned().collect();
         let mut plans: Vec<(PathBuf, String, String, String)> = Vec::new();
         let mut used_folders: HashSet<String> = HashSet::new();
         for dir in skill_dirs {
@@ -208,6 +209,47 @@ pub fn store_uploaded_skills(
             }
             plans.push((dir, folder, name, description));
         }
+
+        // Preserve non-skill sibling folders/files from each skill bundle
+        // (for example `gsq/` used via `../gsq` by several skills). Without
+        // this, uploads keep only directories that contain SKILL.md.
+        let mut support_roots: Vec<PathBuf> = Vec::new();
+        for (src, ..) in &plans {
+            if src == &staging {
+                continue;
+            }
+            if let Some(parent) = src.parent() {
+                if parent.starts_with(&staging) {
+                    support_roots.push(parent.to_path_buf());
+                }
+            }
+        }
+        support_roots.sort();
+        support_roots.dedup();
+        let mut support_paths: Vec<PathBuf> = Vec::new();
+        let mut seen_support: HashSet<String> = HashSet::new();
+        for root in support_roots {
+            let entries = match fs::read_dir(&root) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "__MACOSX" || name == "node_modules" {
+                    continue;
+                }
+                let path = entry.path();
+                if skill_root_set.contains(&path)
+                    || skill_root_set.iter().any(|skill| skill.starts_with(&path))
+                {
+                    continue;
+                }
+                if seen_support.insert(name) {
+                    support_paths.push(path);
+                }
+            }
+        }
+        support_paths.sort();
 
         let upload_id = if save {
             String::new()
@@ -244,6 +286,41 @@ pub fn store_uploaded_skills(
                 path: dest.to_string_lossy().to_string(),
                 saved: save,
             });
+        }
+        let support_dest_root = if save {
+            library_dir.to_path_buf()
+        } else {
+            session_dir.join(&upload_id)
+        };
+        for support in support_paths {
+            let Some(name) = support.file_name() else {
+                continue;
+            };
+            let dest = support_dest_root.join(name);
+            if dest.exists() {
+                if dest.is_dir() {
+                    fs::remove_dir_all(&dest)
+                        .map_err(|e| format!("cannot replace existing support dir '{}': {e}", dest.display()))?;
+                } else {
+                    fs::remove_file(&dest)
+                        .map_err(|e| format!("cannot replace existing support file '{}': {e}", dest.display()))?;
+                }
+            }
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create support destination: {e}"))?;
+            }
+            if support.is_dir() {
+                copy_dir_all(&support, &dest)?;
+            } else if support.is_file() {
+                fs::copy(&support, &dest)
+                    .map_err(|e| format!("cannot copy support file '{}': {e}", support.display()))?;
+                #[cfg(unix)]
+                if let Ok(meta) = fs::metadata(&support) {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(meta.permissions().mode() & 0o777));
+                }
+            }
         }
         Ok(uploaded)
     })();
@@ -461,6 +538,73 @@ mod tests {
     fn builds_template_zip() {
         let bytes = build_template_zip().unwrap();
         assert!(bytes.starts_with(b"PK"));
+    }
+
+    #[test]
+    fn upload_preserves_shared_support_directories_for_skills() {
+        let root = std::env::temp_dir().join(format!(
+            "stormo-skill-bundle-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let library = root.join("library");
+        let session = root.join("session");
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let files = [
+                ("alpha/SKILL.md", "---\nname: alpha\ndescription: Alpha skill\n---\n\n# Alpha\n"),
+                ("beta/SKILL.md", "---\nname: beta\ndescription: Beta skill\n---\n\n# Beta\n"),
+                ("gsq/scripts/gsq", "#!/bin/sh\necho gsq\n"),
+            ];
+            for (path, contents) in files {
+                let opts = if path.starts_with("gsq/scripts/") {
+                    options.unix_permissions(0o755)
+                } else {
+                    options
+                };
+                writer.start_file(path, opts).unwrap();
+                writer.write_all(contents.as_bytes()).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let uploaded = store_uploaded_skills(&library, &session, &bytes, "bundle.zip", true).unwrap();
+        assert_eq!(uploaded.len(), 2);
+        assert!(library.join("gsq/scripts/gsq").is_file());
+        assert!(library.join("gsq/scripts/gsq").metadata().unwrap().permissions().readonly() == false);
+
+        let scanned = crate::skills::scan_skills(&library);
+        let ids: Vec<&str> = scanned.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta"]);
+
+        let alpha = scanned.iter().find(|s| s.id == "alpha").unwrap();
+        let mut prepared = crate::skill_tools::PreparedAgentSkills::prepare(
+            &root.join("runtime"),
+            "agent-alpha",
+            std::slice::from_ref(alpha),
+            &["alpha".to_string()],
+        )
+        .unwrap();
+        let runtime = root.join("runtime/agent-alpha");
+        assert!(runtime.join("alpha/SKILL.md").is_file());
+        assert!(runtime.join("gsq/scripts/gsq").is_file());
+        assert!(!runtime.join("beta").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                fs::metadata(runtime.join("gsq/scripts/gsq"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0
+            );
+        }
+        prepared.disarm();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

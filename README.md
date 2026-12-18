@@ -329,7 +329,9 @@ so coordination uses the same supported Herdr path as user chat messages.
   containing a `.zip`, `.tar`, or `.tar.gz` with one or more skill folders (or a root `SKILL.md`),
   validates paths and frontmatter, preserves executable mode bits, and returns the installed skill
   descriptors (`saved` is true for library skills and false for session-only ids such as
-  `<upload-id>/<folder>`).
+  `<upload-id>/<folder>`). Non-skill sibling folders/files in the archive (for example a shared
+  `gsq/` toolkit referenced as `../gsq`) are preserved next to the skills and copied into each
+  selected agent's runtime directory so those relative paths resolve inside the sandbox.
 - At agent/team creation the app copies each selected skill into
   `/data/agent-skills/<agent-name>/<skill>/` (`src/skill_tools.rs`). With `allow_skill_tools: false`
   (default) all execute/setuid/setgid/sticky bits are removed from regular files; with `true`

@@ -48,6 +48,38 @@ impl PreparedAgentSkills {
         let mut out = Vec::new();
         let mut blocked_dirs = Vec::new();
         let mut used_folders: HashSet<String> = HashSet::new();
+        // Shared supporting directories/files can live next to skill folders
+        // (for example `../gsq` referenced by several uploaded skills). Copy
+        // non-skill siblings into the runtime root too so those relative paths
+        // resolve inside the sandbox.
+        let support_allow_tools = skills
+            .iter()
+            .any(|skill| allowed_tools.contains(skill.id.as_str()));
+        let mut support_sources: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen_support: HashSet<String> = HashSet::new();
+        for skill in skills {
+            let Some(parent) = Path::new(&skill.path).parent() else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(parent) else {
+                continue;
+            };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name == "node_modules" {
+                    continue;
+                }
+                let path = entry.path();
+                if path == Path::new(&skill.path) || path.join("SKILL.md").is_file() {
+                    continue;
+                }
+                if seen_support.insert(name.clone()) {
+                    support_sources.push((path, name));
+                }
+            }
+        }
         for skill in skills {
             let base = skill
                 .id
@@ -88,6 +120,30 @@ impl PreparedAgentSkills {
                 description: skill.description.clone(),
                 path: dst.to_string_lossy().to_string(),
             });
+        }
+        for (support_src, support_name) in support_sources {
+            let support_dst = dir.join(&support_name);
+            if support_dst.exists() {
+                let _ = if support_dst.is_dir() {
+                    fs::remove_dir_all(&support_dst)
+                } else {
+                    fs::remove_file(&support_dst)
+                };
+            }
+            let copy_result = if support_src.is_dir() {
+                copy_skill_tree(&support_src, &support_dst, support_allow_tools)
+            } else if support_src.is_file() {
+                copy_support_file(&support_src, &support_dst, support_allow_tools)
+            } else {
+                continue;
+            };
+            copy_result?;
+            if !support_allow_tools {
+                let marker = support_dst.to_string_lossy().to_string();
+                if !blocked_dirs.contains(&marker) {
+                    blocked_dirs.push(marker);
+                }
+            }
         }
         Ok(Self {
             dir,
@@ -365,6 +421,32 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) -> Result<(), String> {
     Ok(())
+}
+
+fn copy_support_file(src: &Path, dst: &Path, allow_tools: bool) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;
+    }
+    fs::copy(src, dst)
+        .map_err(|e| format!("cannot copy '{}' to '{}': {e}", src.display(), dst.display()))?;
+    let source_mode = fs::metadata(src)
+        .map(|m| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = m;
+                0o644u32
+            }
+        })
+        .unwrap_or(0o644);
+    let source_exec = (source_mode & 0o111) != 0;
+    let executable = allow_tools && (source_exec || looks_executable(src));
+    set_mode(dst, if executable { 0o755 } else { 0o644 })
 }
 
 fn looks_executable(path: &Path) -> bool {

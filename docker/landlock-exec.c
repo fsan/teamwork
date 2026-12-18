@@ -75,11 +75,17 @@
 #define DEV_RIGHTS                                                          \
     (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
 
+#define STORMO_SANDBOX_VERSION "4"
+
 static int verbose = 0;
+static FILE *diag_file = NULL;
 
 static void log_rule(const char *mode, const char *path) {
     if (verbose) {
         fprintf(stderr, "[stormo-sandbox] %s %s\n", mode, path);
+    }
+    if (diag_file) {
+        fprintf(diag_file, "%s %s\n", mode, path);
     }
 }
 
@@ -565,9 +571,31 @@ int main(int argc, char **argv) {
         root = fallback_root;
     }
 
+    // Leave a small diagnostics trail inside the agent's private state dir so
+    // permission issues can be inspected from inside the agent (e.g.
+    // `cat "$STORMO_SANDBOX_AGENT_DIR/stormo-sandbox.log"`).
+    if (agent_dir && *agent_dir) {
+        char log_path[4096];
+        snprintf(log_path, sizeof(log_path), "%s/stormo-sandbox.log", agent_dir);
+        diag_file = fopen(log_path, "w");
+        if (diag_file) {
+            fprintf(diag_file, "version=%s\nroot=%s\ncwd=%s\n",
+                    STORMO_SANDBOX_VERSION, root,
+                    current_cwd ? current_cwd : "(unknown)");
+        }
+    }
+
     if (apply_landlock(root, agent_dir, skill_dir, skill_exec, upload_dir,
                        current_cwd) != 0) {
+        if (diag_file) {
+            fclose(diag_file);
+            diag_file = NULL;
+        }
         return 126;
+    }
+    if (diag_file) {
+        fclose(diag_file);
+        diag_file = NULL;
     }
     if (apply_seccomp() != 0) {
         return 126;

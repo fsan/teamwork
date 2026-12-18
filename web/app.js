@@ -81,6 +81,7 @@
     ntWorkspaceLabel: $('ntWorkspaceLabel'),
     ntWorkspaceLabelWrap: $('ntWorkspaceLabelWrap'),
     ntCwd: $('ntCwd'),
+    ntCwdGenerate: $('ntCwdGenerate'),
     ntProvider: $('ntProvider'),
     ntModel: $('ntModel'),
     ntNetworkPolicy: $('ntNetworkPolicy'),
@@ -125,6 +126,7 @@
     ncWorkspaceLabel: $('ncWorkspaceLabel'),
     ncWorkspaceLabelWrap: $('ncWorkspaceLabelWrap'),
     ncCwd: $('ncCwd'),
+    ncCwdGenerate: $('ncCwdGenerate'),
     ncProvider: $('ncProvider'),
     ncModel: $('ncModel'),
     ncNetworkPolicy: $('ncNetworkPolicy'),
@@ -4463,6 +4465,67 @@
     return cleanValue === cleanRoot || cleanValue.startsWith(`${cleanRoot}/`);
   }
 
+  function slugifyWorkspaceName(value) {
+    const slug = String(value || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40)
+      .replace(/-+$/g, '');
+    return slug || 'workspace';
+  }
+
+  function randomWorkspaceSuffix(length = 8) {
+    const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    const bytes = new Uint8Array(length);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i += 1) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    let out = '';
+    for (const byte of bytes) out += alphabet[byte % alphabet.length];
+    return out;
+  }
+
+  function generatedWorkspacePath(name) {
+    const base = '/workspace';
+    const slug = slugifyWorkspaceName(name);
+    const existing = new Set(
+      (state.workspaces || [])
+        .map((w) => String(w.cwd || '').replace(/\/+$/, ''))
+        .filter(Boolean),
+    );
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const candidate = `${base}/${slug}-${randomWorkspaceSuffix()}`;
+      if (!existing.has(candidate)) return candidate;
+    }
+    return `${base}/${slug}-${Date.now().toString(36)}`;
+  }
+
+  function generateWorkspacePathForForm(prefix) {
+    const isChat = prefix === 'nc';
+    const workspaceSelect = isChat ? els.ncWorkspace : els.ntWorkspace;
+    const labelWrap = isChat ? els.ncWorkspaceLabelWrap : els.ntWorkspaceLabelWrap;
+    const labelInput = isChat ? els.ncWorkspaceLabel : els.ntWorkspaceLabel;
+    const cwdInput = isChat ? els.ncCwd : els.ntCwd;
+    const nameInput = isChat ? els.ncTitle : els.ntName;
+    if (!cwdInput || (workspaceSelect && workspaceSelect.disabled)) return;
+    const name = String(nameInput?.value || '').trim();
+    if (workspaceSelect) workspaceSelect.value = '__new__';
+    if (labelWrap) labelWrap.classList.remove('hidden');
+    if (isChat) updateNewChatWorkspaceFields();
+    else updateNewTeamWorkspaceFields();
+    if (labelInput && !labelInput.value.trim() && name) labelInput.value = name;
+    cwdInput.value = generatedWorkspacePath(name || labelInput?.value || '');
+    cwdInput.focus();
+    cwdInput.select();
+  }
+
   function applyTemplateCwd(workspaceSelect, cwdInput, templateCwd) {
     if (typeof templateCwd !== 'string') return;
     const wsId = workspaceSelect ? workspaceSelect.value : '__new__';
@@ -4500,6 +4563,7 @@
     const editing = Boolean(chatModalEditingId);
     if (els.newChatTitle) els.newChatTitle.textContent = editing ? 'Edit chat settings' : 'New agent chat';
     els.ncSubmit.textContent = editing ? 'Save settings' : 'Create agent';
+    if (els.ncCwdGenerate) els.ncCwdGenerate.classList.toggle('hidden', editing);
   }
 
   function openNewChatModal() {
@@ -4931,6 +4995,7 @@
     const wsRow = els.ntWorkspace.closest('.field-row');
     if (wsRow) wsRow.classList.toggle('hidden', editing);
     els.ntWorkspace.disabled = editing;
+    if (els.ntCwdGenerate) els.ntCwdGenerate.classList.toggle('hidden', editing);
     const addControls = els.newTeamForm.querySelector('.team-add-controls');
     if (addControls) addControls.classList.toggle('hidden', editing);
     els.teamAgentRows.querySelectorAll('[data-remove-agent], [data-duplicate-agent]').forEach((btn) => {
@@ -6603,6 +6668,9 @@
     });
 
     els.newChatForm.addEventListener('submit', submitNewChat);
+    if (els.ncCwdGenerate) {
+      els.ncCwdGenerate.addEventListener('click', () => generateWorkspacePathForForm('nc'));
+    }
     els.ncWorkspace.addEventListener('change', updateNewChatWorkspaceFields);
     els.ncNetworkPolicy.addEventListener('change', updateNewChatNetworkFields);
 
@@ -6644,6 +6712,9 @@
         planTeamWithWizard();
       }
     });
+    if (els.ntCwdGenerate) {
+      els.ntCwdGenerate.addEventListener('click', () => generateWorkspacePathForForm('nt'));
+    }
     els.ntWorkspace.addEventListener('change', updateNewTeamWorkspaceFields);
     els.ntNetworkPolicy.addEventListener('change', updateNewTeamNetworkFields);
     els.ntAddAgent.addEventListener('click', () => {

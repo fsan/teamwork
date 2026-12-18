@@ -183,10 +183,13 @@
             <input id="ntWorkspaceLabel" name="workspace_label" maxlength="80" placeholder="My project" autocomplete="off">
           </label>
         </div>
-        <label class="field">
-          <span>Working directory (inside Herdr container)</span>
-          <input id="ntCwd" name="cwd" placeholder="/workspace" autocomplete="off">
-        </label>
+        <div class="field">
+          <label for="ntCwd">Working directory (inside Herdr container)</label>
+          <div class="cwd-input-row">
+            <input id="ntCwd" name="cwd" placeholder="/workspace" autocomplete="off">
+            <button type="button" id="ntCwdGenerate" class="btn ghost icon-btn" title="Generate a unique workspace path" aria-label="Generate a unique workspace path">✨</button>
+          </div>
+        </div>
         <div class="field-row">
           <label class="field">
             <span>Provider template (team default)</span>
@@ -470,10 +473,13 @@
             <input id="ncWorkspaceLabel" name="workspace_label" maxlength="80" placeholder="My project" autocomplete="off">
           </label>
         </div>
-        <label class="field">
-          <span>Working directory (inside Herdr container)</span>
-          <input id="ncCwd" name="cwd" placeholder="/workspace" autocomplete="off">
-        </label>
+        <div class="field">
+          <label for="ncCwd">Working directory (inside Herdr container)</label>
+          <div class="cwd-input-row">
+            <input id="ncCwd" name="cwd" placeholder="/workspace" autocomplete="off">
+            <button type="button" id="ncCwdGenerate" class="btn ghost icon-btn" title="Generate a unique workspace path" aria-label="Generate a unique workspace path">✨</button>
+          </div>
+        </div>
         <div class="field-row">
           <label class="field">
             <span>Provider template</span>

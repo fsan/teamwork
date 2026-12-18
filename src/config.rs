@@ -20,6 +20,9 @@ pub struct Config {
     pub network_default_allow: Vec<String>,
     pub network_backend: String,
     pub max_terminal_lines: u32,
+    pub llm_base_url: String,
+    pub llm_api_key: String,
+    pub llm_plan_timeout_secs: u64,
 }
 
 impl Config {
@@ -36,6 +39,9 @@ impl Config {
         let max_terminal_lines = env_or("MAX_TERMINAL_LINES", "240")
             .parse()
             .unwrap_or(240);
+        let llm_plan_timeout_secs = env_or("LLM_PLAN_TIMEOUT_SECS", "90")
+            .parse()
+            .unwrap_or(90);
 
         Self {
             bind_addr: env_or("BIND_ADDR", "0.0.0.0:3000"),
@@ -55,6 +61,9 @@ impl Config {
             network_default_allow,
             network_backend: env_or("NETWORK_BACKEND", "egress-proxy"),
             max_terminal_lines,
+            llm_base_url: env_or("LLM_BASE_URL", "http://model-relay:18999/v1"),
+            llm_api_key: env_or("LLM_API_KEY", "ollama"),
+            llm_plan_timeout_secs,
         }
     }
 

@@ -122,7 +122,7 @@ const teamRosterTool = defineTool({
 				content: [
 					{
 						type: "text",
-						text: `Team "${data.team_name}" (you are ${AGENT_NAME}; master is ${MASTER_NAME || data.master_agent || "?"}):\n${lines.join("\n")}`,
+						text: `Team "${data.team_name}" (you are ${AGENT_NAME}; master is ${data.master_agent || MASTER_NAME || "?"}):\n${lines.join("\n")}`,
 					},
 				],
 				details: data,

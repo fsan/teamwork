@@ -64,6 +64,13 @@
     teamPanes: $('teamPanes'),
     newTeamModal: $('newTeamModal'),
     newTeamForm: $('newTeamForm'),
+    ntWizard: $('ntWizard'),
+    ntWizardTask: $('ntWizardTask'),
+    ntWizardMaxAgents: $('ntWizardMaxAgents'),
+    ntWizardPlan: $('ntWizardPlan'),
+    ntWizardClear: $('ntWizardClear'),
+    ntWizardStatus: $('ntWizardStatus'),
+    ntWizardError: $('ntWizardError'),
     ntTemplateSelect: $('ntTemplateSelect'),
     ntTemplateLoad: $('ntTemplateLoad'),
     ntTemplateSave: $('ntTemplateSave'),
@@ -89,6 +96,19 @@
     teamAgentRows: $('teamAgentRows'),
     ntSubmit: $('ntSubmit'),
     newTeamError: $('newTeamError'),
+    addTeamAgentModal: $('addTeamAgentModal'),
+    addTeamAgentForm: $('addTeamAgentForm'),
+    daTeamId: $('daTeamId'),
+    daTeamInfo: $('daTeamInfo'),
+    daTitle: $('daTitle'),
+    daAgentName: $('daAgentName'),
+    daSystemPrompt: $('daSystemPrompt'),
+    daProvider: $('daProvider'),
+    daModel: $('daModel'),
+    daSkills: $('daSkills'),
+    daAllowSkillTools: $('daAllowSkillTools'),
+    daSubmit: $('daSubmit'),
+    addTeamAgentError: $('addTeamAgentError'),
     newChatModal: $('newChatModal'),
     newChatForm: $('newChatForm'),
     ncTemplateSelect: $('ncTemplateSelect'),
@@ -201,6 +221,7 @@
     // Ignore malformed legacy layout.
   }
   let teamAgentRowSeq = 0;
+  let lastTeamProposalName = '';
   let availableSkills = [];
   let sessionSkills = [];
   let skillsLoaded = false;
@@ -1011,6 +1032,12 @@
     const parts = avatarBackgroundParts(seed, figure.hue, figure.accent);
     parts.push(...figure.parts);
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false">${parts.join('')}</svg>`;
+  }
+
+  function agentAvatarSvg(chat, opts = {}) {
+    const master = Boolean(opts.master ?? (chat?.team_role === 'master'));
+    const key = agentAvatarCacheKey(chat, master);
+    return avatarSvgFromCache(key, () => generateAgentAvatarSvg(key, master));
   }
 
   function generateTeamAvatarSvg(seed, memberSeeds, hasLead) {
@@ -1971,7 +1998,7 @@
   }
 
   function isTeamView(chat) {
-    return Boolean(chat?.team_id && teamMembersFor(chat).length > 1);
+    return Boolean(chat?.team_id);
   }
 
   function isTeamPaneHidden(teamId, chatId) {
@@ -2053,6 +2080,7 @@
         <span class="muted">· click to select · double-click a pane to focus it · drag panes to reorder</span>
       </div>
       <div class="team-toggles">
+        <button type="button" class="btn ghost small team-layout-btn" data-team-add-agent ${members.length >= MAX_TEAM_MEMBERS ? 'disabled' : ''} title="${members.length >= MAX_TEAM_MEMBERS ? 'Team is at the 16-agent limit' : 'Add another agent to this running team'}">＋ Add agent</button>
         ${members.map((m) => {
           const isHidden = hidden.has(m.id);
           const isMaster = m.team_role === 'master';
@@ -2095,6 +2123,7 @@
             <span class="muted team-agent-name">${escapeHtml(m.agent_name || '')}</span>
             <button type="button" class="pane-btn render-mode-btn ${renderModeFor(m.id) === 'text' ? 'text-mode' : 'markdown-mode'}" data-render-toggle="${escapeHtml(m.id)}" title="Rendering ${renderModeFor(m.id) === 'text' ? 'plain text' : 'rendered markdown'} for this agent · click to toggle">${renderModeFor(m.id) === 'text' ? 'TXT' : 'MD'}</button>
             <button type="button" class="pane-btn" data-team-maximize="${escapeHtml(m.id)}" title="${isPaneMaximized ? 'Restore layout' : 'Focus this pane'}">${isPaneMaximized ? '⤡' : '⤢'}</button>
+            <button type="button" class="pane-btn danger team-remove-btn" data-team-remove="${escapeHtml(m.id)}" title="Remove ${escapeHtml(m.title)} from this team" ${members.length > 1 ? '' : 'disabled'}>🗑</button>
             <button type="button" class="pane-btn" data-team-hide="${escapeHtml(m.id)}" title="Hide this pane">×</button>
           </div>
         </header>
@@ -2379,6 +2408,13 @@
   async function deleteSelectedChat() {
     const chat = selectedChat();
     if (!chat) return;
+    if (chat.team_id) {
+      const members = state.chats.filter((c) => c.team_id === chat.team_id);
+      if (members.length > 1) {
+        await removeTeamMember(chat.team_id, chat.id);
+        return;
+      }
+    }
     if (!confirm(`Close "${chat.title}" and stop its agent pane?`)) return;
     try {
       await api(`/api/chats/${encodeURIComponent(chat.id)}`, { method: 'DELETE' });
@@ -2764,7 +2800,7 @@
     el.classList.add('hidden');
   }
   function closeAllModals() {
-    [els.usageModal, els.newTeamModal, els.newChatModal, els.networkModal, els.terminalModal, els.renameModal, els.settingsModal].forEach(closeModal);
+    [els.usageModal, els.newTeamModal, els.addTeamAgentModal, els.newChatModal, els.networkModal, els.terminalModal, els.renameModal, els.settingsModal].forEach(closeModal);
     if (els.usageModal && !els.usageModal.classList.contains('hidden')) usageWorkspaceId = null;
     closeWorkspaceMenu();
   }
@@ -2991,6 +3027,7 @@
   function openNewTeamModal() {
     els.newTeamError.classList.add('hidden');
     els.newTeamForm.reset();
+    resetTeamWizard();
     els.ntWorkspace.innerHTML = workspaceOptions();
     const firstExisting = (state.workspaces || []).find((w) => w.chat_count > 0) || (state.workspaces || [])[0];
     const defaults = settingsDefaults();
@@ -3046,6 +3083,149 @@
 
   function updateNewTeamNetworkFields() {
     els.ntAllowWrap.classList.toggle('hidden', els.ntNetworkPolicy.value !== 'allowlist');
+  }
+
+  function resetTeamWizard() {
+    els.ntWizardTask.value = '';
+    els.ntWizardMaxAgents.value = '4';
+    els.ntWizardStatus.classList.add('hidden');
+    els.ntWizardStatus.innerHTML = '';
+    els.ntWizardError.classList.add('hidden');
+    els.ntWizardError.textContent = '';
+    els.ntWizardClear.classList.add('hidden');
+    els.ntWizardPlan.disabled = false;
+    els.ntWizardPlan.textContent = '✨ Plan team';
+    els.ntSubmit.textContent = 'Create team';
+    lastTeamProposalName = '';
+  }
+
+  function dismissTeamPlan() {
+    els.ntWizardStatus.classList.add('hidden');
+    els.ntWizardStatus.innerHTML = '';
+    els.ntWizardClear.classList.add('hidden');
+    els.ntWizardPlan.textContent = '✨ Plan team';
+    els.ntSubmit.textContent = 'Create team';
+  }
+
+  function teamPlanPermissionChips(network, skillIds, allowSkillTools) {
+    const mode = network?.mode || 'allowlist';
+    const allow = Array.isArray(network?.allow) ? network.allow : [];
+    let networkLabel = 'No internet';
+    if (mode === 'allowlist') {
+      networkLabel = `Allowlist: ${allow.length ? allow.join(', ') : '(no hosts)'}`;
+    } else if (mode === 'unrestricted') {
+      networkLabel = 'Unrestricted internet';
+    }
+    const skills = Array.isArray(skillIds) && skillIds.length
+      ? skillIds.map((id) => skillLabel(id)).join(', ')
+      : 'none';
+    return `<span class="team-wizard-chip">🌐 ${escapeHtml(networkLabel)}</span>
+      <span class="team-wizard-chip">🧩 Skills: ${escapeHtml(skills)}</span>
+      <span class="team-wizard-chip">${allowSkillTools ? '⚙ Skill tools allowed' : '🔒 Skill tools blocked'}</span>`;
+  }
+
+  function applyTeamProposal(proposal, meta = {}) {
+    const agents = Array.isArray(proposal.agents) ? proposal.agents.slice(0, MAX_TEAM_MEMBERS) : [];
+    if (agents.length) {
+      const masterIdx = Math.max(0, agents.findIndex((a) => a && (a.is_master || a.role === 'master')));
+      els.teamAgentRows.innerHTML = '';
+      teamAgentRowSeq = 0;
+      agents.forEach((agent, idx) => {
+        const data = agent && typeof agent === 'object' ? agent : {};
+        addTeamAgentRow({
+          title: data.title || `Agent ${idx + 1}`,
+          agent_name: data.agent_name || '',
+          system_prompt: data.system_prompt ?? (idx === masterIdx
+            ? 'You are the master/main agent. Break the user request into tasks, delegate to teammates using team_message, review their results, and deliver the final answer.'
+            : DEFAULT_MEMBER_PROMPT),
+          master: idx === masterIdx,
+        });
+      });
+      if (!els.teamAgentRows.querySelector('input[name="teamMaster"]:checked')) {
+        const firstRadio = els.teamAgentRows.querySelector('input[name="teamMaster"]');
+        if (firstRadio) firstRadio.checked = true;
+      }
+      updateTeamMemberCount();
+    }
+    if (proposal.name) {
+      const proposedName = String(proposal.name).slice(0, 80);
+      if (!els.ntName.value.trim() || els.ntName.value.trim() === lastTeamProposalName) {
+        els.ntName.value = proposedName;
+      }
+      lastTeamProposalName = proposedName;
+    }
+    if (proposal.network && typeof proposal.network === 'object') {
+      const mode = String(proposal.network.mode || 'allowlist');
+      els.ntNetworkPolicy.value = ['none', 'allowlist', 'unrestricted'].includes(mode) ? mode : 'allowlist';
+      els.ntAllow.value = (Array.isArray(proposal.network.allow) ? proposal.network.allow : []).join('\n');
+      updateNewTeamNetworkFields();
+    }
+    if (typeof proposal.allow_skill_tools === 'boolean' && els.ntAllowSkillTools) {
+      els.ntAllowSkillTools.checked = proposal.allow_skill_tools;
+    }
+    if (Array.isArray(proposal.skills)) {
+      applySkillSelectionToPicker(els.ntSkills, proposal.skills);
+    }
+
+    const network = (proposal.network && typeof proposal.network === 'object')
+      ? proposal.network
+      : { mode: els.ntNetworkPolicy.value, allow: splitListInput(els.ntAllow.value) };
+    const chosenSkills = Array.isArray(proposal.skills) ? proposal.skills : selectedSkillIds(els.ntSkills);
+    const summary = proposal.summary ? `<div class="team-wizard-summary">${escapeHtml(proposal.summary)}</div>` : '';
+    const modelNote = meta.model ? `<span class="muted">Planned with ${escapeHtml(meta.model)}</span>` : '';
+    els.ntWizardStatus.innerHTML = `<div class="team-wizard-status-head"><strong>Proposed team ready</strong>${modelNote}</div>
+      ${summary}
+      <div class="team-wizard-chips">
+        <span class="team-wizard-chip">👥 ${agents.length} agent${agents.length === 1 ? '' : 's'}</span>
+        ${teamPlanPermissionChips(network, chosenSkills, Boolean(proposal.allow_skill_tools))}
+      </div>
+      <div class="muted">Review and adapt the name, agents, prompts, skills and permissions below. When you are happy, click <strong>Confirm &amp; create team</strong>.</div>`;
+    els.ntWizardStatus.classList.remove('hidden');
+    els.ntWizardClear.classList.remove('hidden');
+    els.ntSubmit.textContent = 'Confirm & create team';
+  }
+
+  async function planTeamWithWizard() {
+    els.ntWizardError.classList.add('hidden');
+    els.ntWizardError.textContent = '';
+    const task = els.ntWizardTask.value.trim();
+    if (!task) {
+      els.ntWizardError.textContent = 'Describe the task first so the wizard can propose a team.';
+      els.ntWizardError.classList.remove('hidden');
+      els.ntWizardTask.focus();
+      return;
+    }
+    const parsedMax = Number.parseInt(els.ntWizardMaxAgents.value, 10);
+    const maxAgents = Math.min(MAX_TEAM_MEMBERS, Math.max(2, Number.isFinite(parsedMax) ? parsedMax : 4));
+    els.ntWizardMaxAgents.value = String(maxAgents);
+    els.ntWizardPlan.disabled = true;
+    els.ntWizardPlan.textContent = 'Planning…';
+    els.ntSubmit.disabled = true;
+    try {
+      const result = await api('/api/teams/plan', {
+        method: 'POST',
+        body: {
+          task,
+          max_agents: maxAgents,
+          provider: els.ntProvider.value.trim() || null,
+          model: els.ntModel.value.trim() || null,
+        },
+      });
+      const proposal = result.proposal || {};
+      await fetchSkills();
+      applyTeamProposal(proposal, result);
+      els.ntWizardPlan.textContent = '✨ Re-plan team';
+      const count = Array.isArray(proposal.agents) ? proposal.agents.length : 0;
+      toast(`Team proposal ready with ${count} agent${count === 1 ? '' : 's'} — review and confirm`, 'success');
+      els.ntWizardStatus.scrollIntoView({ block: 'nearest' });
+    } catch (err) {
+      els.ntWizardError.textContent = err.message || 'Failed to plan team';
+      els.ntWizardError.classList.remove('hidden');
+      els.ntWizardPlan.textContent = '✨ Plan team';
+    } finally {
+      els.ntWizardPlan.disabled = false;
+      els.ntSubmit.disabled = false;
+    }
   }
 
   async function submitNewTeam(event) {
@@ -3132,6 +3312,146 @@
     } finally {
       els.ntSubmit.disabled = false;
       els.ntSubmit.textContent = 'Create team';
+    }
+  }
+
+  function openAddTeamAgentModal(teamId) {
+    const current = selectedChat();
+    const resolvedTeamId = teamId || current?.team_id;
+    if (!resolvedTeamId) return;
+    const members = state.chats.filter((c) => c.team_id === resolvedTeamId);
+    if (members.length >= MAX_TEAM_MEMBERS) {
+      toast(`A team can have at most ${MAX_TEAM_MEMBERS} agents`, 'error');
+      return;
+    }
+    const teamName = current?.team_name || members[0]?.team_name || 'Team';
+    const defaults = settingsDefaults();
+    els.addTeamAgentError.classList.add('hidden');
+    els.addTeamAgentForm.reset();
+    els.daTeamId.value = resolvedTeamId;
+    els.daTeamInfo.textContent = `Join "${teamName}" (${members.length}/${MAX_TEAM_MEMBERS} agents) in the same workspace and network policy.`;
+    els.daTitle.value = `Member ${members.length + 1}`;
+    els.daAgentName.value = '';
+    els.daSystemPrompt.value = DEFAULT_MEMBER_PROMPT;
+    els.daProvider.value = defaults.provider || '';
+    els.daModel.value = defaults.model || '';
+    els.daAllowSkillTools.checked = false;
+    populateModelInputs();
+    sessionSkills = [];
+    skillPickerStates.delete(els.daSkills);
+    renderSkillsPicker(els.daSkills, {});
+    fetchSkills().then(() => {
+      if (!els.addTeamAgentModal.classList.contains('hidden')) {
+        renderSkillsPicker(els.daSkills, { preserveSelection: true });
+      }
+    });
+    openModal(els.addTeamAgentModal);
+    setTimeout(() => {
+      els.daTitle.focus();
+      els.daTitle.select();
+    }, 30);
+  }
+
+  async function submitAddTeamAgent(event) {
+    event.preventDefault();
+    els.addTeamAgentError.classList.add('hidden');
+    const teamId = els.daTeamId.value;
+    const title = els.daTitle.value.trim();
+    if (!teamId) return;
+    if (!title) {
+      els.addTeamAgentError.textContent = 'Please enter an agent title.';
+      els.addTeamAgentError.classList.remove('hidden');
+      return;
+    }
+    const payload = {
+      title,
+      agent_name: els.daAgentName.value.trim() || null,
+      system_prompt: els.daSystemPrompt.value.trim() || null,
+      provider: els.daProvider.value.trim() || null,
+      model: els.daModel.value.trim() || null,
+      skills: selectedSkillIds(els.daSkills),
+      allow_skill_tools: Boolean(els.daAllowSkillTools?.checked),
+    };
+    els.daSubmit.disabled = true;
+    els.daSubmit.textContent = 'Adding…';
+    try {
+      const result = await api(`/api/teams/${encodeURIComponent(teamId)}/agents`, {
+        method: 'POST',
+        body: payload,
+      });
+      closeModal(els.addTeamAgentModal);
+      const agent = result.agent || result;
+      toast(`Added "${agent.title || title}" to the team — Pi is starting`, 'success');
+      if (agent.chat_id) {
+        selectedId = agent.chat_id;
+        localStorage.setItem('stormo-selected', selectedId);
+        currentMessagesRevision = null;
+        selectedMessages = [];
+      }
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await fetchState();
+      if (agent.chat_id) selectChat(agent.chat_id, { focusInput: true });
+    } catch (err) {
+      els.addTeamAgentError.textContent = err.message || 'Failed to add agent';
+      els.addTeamAgentError.classList.remove('hidden');
+    } finally {
+      els.daSubmit.disabled = false;
+      els.daSubmit.textContent = 'Add agent';
+    }
+  }
+
+  async function removeTeamMember(teamId, chatId) {
+    const member = state.chats.find((c) => c.id === chatId);
+    if (!member || member.team_id !== teamId) return;
+    const others = state.chats.filter((c) => c.team_id === teamId && c.id !== chatId);
+    if (!others.length) {
+      toast('Cannot remove the last agent from a team; close the chat instead', 'error');
+      return;
+    }
+    const isMaster = member.team_role === 'master';
+    const fallbackMaster = others.find((c) => c.team_role === 'master')
+      || [...others].sort((a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.title || '').localeCompare(String(b.title || '')))[0];
+    const message = isMaster
+      ? `Remove master agent "${member.title}" from the team?\n\n"${fallbackMaster?.title || 'Another member'}" will be promoted to master.`
+      : `Remove "${member.title}" from the team and close its agent pane?`;
+    if (!confirm(message)) return;
+    try {
+      const result = await api(`/api/teams/${encodeURIComponent(teamId)}/agents/${encodeURIComponent(chatId)}`, {
+        method: 'DELETE',
+      });
+      // Optimistically apply the removal so the UI reacts immediately while Herdr updates.
+      state.chats = state.chats.filter((c) => c.id !== chatId);
+      if (result.promoted_chat_id) {
+        const promoted = state.chats.find((c) => c.id === result.promoted_chat_id);
+        if (promoted) promoted.team_role = 'master';
+      }
+      teamMessages.delete(chatId);
+      teamRevisions.delete(chatId);
+      teamLoading.delete(chatId);
+      const remaining = state.chats.filter((c) => c.team_id === teamId);
+      if (!remaining.length) {
+        selectedId = null;
+        currentMessagesRevision = null;
+        selectedMessages = [];
+        localStorage.removeItem('stormo-selected');
+        renderSidebar();
+        renderMain();
+      } else if (selectedId === chatId) {
+        const next = remaining.find((c) => c.id === result.promoted_chat_id)
+          || remaining.find((c) => c.team_role === 'master')
+          || remaining[0];
+        selectChat(next.id);
+      } else {
+        renderSidebar();
+        renderMain();
+      }
+      toast(result.promoted
+        ? `Removed "${member.title}" and promoted "${result.promoted.agent_name}" to master`
+        : `Removed "${member.title}" from the team`, 'success');
+      await new Promise((resolve) => setTimeout(resolve, 550));
+      await fetchState();
+    } catch (err) {
+      toast(err.message, 'error');
     }
   }
 
@@ -3419,7 +3739,10 @@
     }
     await fetchSkills();
     if (isChat) applyChatTemplateToForm(tpl);
-    else applyTeamTemplateToForm(tpl);
+    else {
+      applyTeamTemplateToForm(tpl);
+      dismissTeamPlan();
+    }
     toast(`Loaded template "${tpl.name}"`, 'success');
   }
 
@@ -3744,6 +4067,7 @@
         }
         if (!els.usageModal.classList.contains('hidden') || !els.networkModal.classList.contains('hidden') || !els.terminalModal.classList.contains('hidden')
           || !els.newChatModal.classList.contains('hidden') || !els.newTeamModal.classList.contains('hidden')
+          || !els.addTeamAgentModal.classList.contains('hidden')
           || !els.renameModal.classList.contains('hidden') || !els.settingsModal.classList.contains('hidden')) {
           closeAllModals();
         } else if (selectedId) {
@@ -3758,8 +4082,24 @@
 
     bindSkillPicker(els.ncSkills);
     bindSkillPicker(els.ntSkills);
+    bindSkillPicker(els.daSkills);
 
     els.newTeamForm.addEventListener('submit', submitNewTeam);
+    els.addTeamAgentForm.addEventListener('submit', submitAddTeamAgent);
+    els.ntWizardPlan.addEventListener('click', planTeamWithWizard);
+    els.ntWizardClear.addEventListener('click', dismissTeamPlan);
+    els.ntWizardTask.addEventListener('keydown', (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        event.preventDefault();
+        planTeamWithWizard();
+      }
+    });
+    els.ntWizardMaxAgents.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        planTeamWithWizard();
+      }
+    });
     els.ntWorkspace.addEventListener('change', updateNewTeamWorkspaceFields);
     els.ntNetworkPolicy.addEventListener('change', updateNewTeamNetworkFields);
     els.ntAddAgent.addEventListener('click', () => {
@@ -3772,6 +4112,10 @@
       if (!chat?.team_id) return;
       const members = teamMembersFor(chat);
       const layout = teamLayout(chat.team_id, members);
+      if (event.target.closest('[data-team-add-agent]')) {
+        openAddTeamAgentModal(chat.team_id);
+        return;
+      }
       if (event.target.closest('[data-team-restore]')) {
         layout.maximized = null;
         saveTeamLayout(chat.team_id, layout);
@@ -3802,6 +4146,12 @@
     els.teamPanes.addEventListener('click', (event) => {
       const chat = selectedChat();
       if (!chat?.team_id) return;
+      const removeBtn = event.target.closest('[data-team-remove]');
+      if (removeBtn) {
+        const id = removeBtn.getAttribute('data-team-remove');
+        if (id) removeTeamMember(chat.team_id, id);
+        return;
+      }
       const bottomBtn = event.target.closest('[data-team-bottom]');
       if (bottomBtn) {
         const id = bottomBtn.getAttribute('data-team-bottom');

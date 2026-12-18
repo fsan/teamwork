@@ -212,6 +212,57 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
   skills, allow_skill_tools}`. `chat_id` is the Herdr pane id. Chat objects from `/api/state` also
   include `skills` (selected skill ids) and `allow_skill_tools`.
 
+### `POST /api/teams/plan`
+
+Draft a team configuration using the configured LLM (via the internal `model-relay`). This does not
+create any Herdr workspace, tab, or agent; it returns an editable proposal for the UI wizard, which
+fills the New team modal so the user can review/adapt and then submit `POST /api/teams`.
+
+Body:
+
+```json
+{
+  "task": "Build a responsive landing page and test it on mobile",
+  "max_agents": 4,
+  "provider": "ollama",
+  "model": "deepseek-v4.1-flash:1214-cloud",
+  "network": {"mode": "allowlist", "allow": ["github.com"]}
+}
+```
+
+- `task` is required (max 4000 chars). `max_agents` defaults to `4` and is clamped to 2–16.
+- `provider`/`model`/`network` are optional; omitted values come from effective **Settings**.
+- The planner sees the library + session skill catalogue and may only select those skill ids. It is
+  prompted to follow least-privilege permissions (prefer `network.mode: "none"`; only allow needed
+  hosts; `allow_skill_tools: false` unless a chosen skill needs executables).
+- The response is normalized and validated server-side (2–`max_agents` agents, exactly one master,
+  unique `agent_name` slugs, known skill ids, normalized network hosts):
+  ```json
+  {
+    "ok": true,
+    "provider": "ollama",
+    "model": "deepseek-v4.1-flash:1214-cloud",
+    "max_agents": 4,
+    "proposal": {
+      "name": "Landing page team",
+      "summary": "A lead coordinates design, implementation and mobile checks.",
+      "network": {"mode": "allowlist", "allow": ["github.com", "npmjs.org"]},
+      "skills": ["code-review"],
+      "allow_skill_tools": false,
+      "agents": [
+        {"title": "Lead", "agent_name": "lead", "is_master": true, "role": "master",
+         "system_prompt": "Coordinate the work..."},
+        {"title": "Frontend", "agent_name": "frontend", "is_master": false, "role": "member",
+         "system_prompt": "Own UI files..."}
+      ]
+    }
+  }
+  ```
+- Returns `400` when `task` is empty or no model is configured; `502` (`team_plan_failed` /
+  `team_plan_invalid`) if the LLM endpoint fails or does not return usable JSON.
+- The app calls `LLM_BASE_URL` (default `http://model-relay:18999/v1`) `/chat/completions` with
+  `LLM_API_KEY`; `LLM_PLAN_TIMEOUT_SECS` (default `90`) bounds the request.
+
 ### `POST /api/teams`
 
 Create a multi-agent session in one workspace. Body:
@@ -255,6 +306,49 @@ Create a multi-agent session in one workspace. Body:
   master_agent, agents:[{chat_id, pane_id, tab_id, agent_name, title, role, is_master}]}`.
 - Team membership/role is included on `GET /api/state` chat objects as `team_id`, `team_name`,
   `team_role` (`"master"` or `"member"`).
+
+### `POST /api/teams/{id}/agents`
+
+Add a member to an existing team, including one that is already running. The app creates a new
+tab/pane in the team's workspace, prepares the agent's skill runtime copy, starts Pi with the team's
+shared token and network policy, and persists a `ChatMeta` with `team_id`/`team_role: "member"`.
+The new agent receives an updated team roster in its context; existing members can call
+`team_roster` to see it immediately.
+
+Body (same shape as an agent in `POST /api/teams`; `title` is required):
+
+```json
+{
+  "title": "Reviewer",
+  "agent_name": "reviewer",
+  "system_prompt": "Review changes and report issues to the master.",
+  "provider": "ollama",
+  "model": "deepseek-v4.1-flash:1214-cloud",
+  "skills": ["code-review"],
+  "allow_skill_tools": false
+}
+```
+
+- A team can have at most 16 members; adding beyond that returns `400`.
+- Added agents always join as `member` (sending `is_master`/`master: true` returns `400`).
+- `provider`/`model` default to effective **Settings**; `skills` follow `POST /api/chats` semantics
+  (omitted/`[]` means no skills). `cwd` and the network policy are inherited from the team and its
+  existing members.
+- Returns `{ok, team_id, team_name, chat_id, pane_id, tab_id, agent_name, title, role, is_master,
+  skills, allow_skill_tools, agent:{...same fields...}}`.
+
+### `DELETE /api/teams/{id}/agents/{chat_id}`
+
+Remove an agent from a running team. Closes its Herdr tab/pane, removes its runtime skill copy and
+upload scratch data, and deletes its `ChatMeta`, while the other team members keep running.
+
+- If the removed agent was the master, the oldest remaining member is promoted to `master` and the
+  response reports it.
+- The last remaining agent cannot be removed (`400`); close the chat/team instead.
+- Returns `{ok, team_id, team_name, removed_chat_id, promoted, promoted_chat_id,
+  promoted_agent_name}` where `promoted` is `{chat_id, pane_id, agent_name, is_master, role}` or
+  `null`.
+- `DELETE /api/chats/{id}` on a team member performs the same cleanup and master promotion.
 
 ### Team coordination endpoints (agent-authenticated)
 

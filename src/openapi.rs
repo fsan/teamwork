@@ -658,6 +658,92 @@ pub fn spec() -> Value {
                     }
                 }
             },
+            "/api/teams/plan": {
+                "post": {
+                    "tags": ["Teams"],
+                    "summary": "Draft a team configuration with the LLM planner",
+                    "description": "Uses the configured LLM to propose a team (name, roles, prompts, network policy, skills, and skill-tool policy) for a task. Returns an editable proposal; it does not create agents.",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/PlanTeamRequest" },
+                                "example": {
+                                    "task": "Build a responsive landing page and test it on mobile",
+                                    "max_agents": 4
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Team proposal",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "502": { "description": "LLM planner failed or returned invalid JSON", "content": { "application/json": { "schema": { "type": "object" } } } }
+                    }
+                }
+            },
+            "/api/teams/{id}/agents": {
+                "post": {
+                    "tags": ["Teams"],
+                    "summary": "Add an agent to a running team",
+                    "description": "Creates a tab/pane in the team workspace, starts a Pi agent with the team's shared token, network policy, and updated roster context. The new agent joins as a member (2-16 total members).",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["title"],
+                                    "properties": {
+                                        "title": { "type": "string", "maxLength": 80 },
+                                        "agent_name": { "type": "string", "maxLength": 32 },
+                                        "system_prompt": { "type": "string" },
+                                        "provider": { "type": "string" },
+                                        "model": { "type": "string" },
+                                        "skills": { "type": "array", "items": { "type": "string" } },
+                                        "allow_skill_tools": { "type": "boolean", "default": false }
+                                    }
+                                },
+                                "example": {
+                                    "title": "Reviewer",
+                                    "agent_name": "reviewer",
+                                    "system_prompt": "Review changes and report issues to the master.",
+                                    "skills": ["code-review"]
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Added agent", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" },
+                        "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+                    }
+                }
+            },
+            "/api/teams/{id}/agents/{chat_id}": {
+                "delete": {
+                    "tags": ["Teams"],
+                    "summary": "Remove an agent from a running team",
+                    "description": "Closes the agent's tab/pane and removes it from the team while keeping teammates running. If the removed agent was the master, another remaining member is promoted. The last agent cannot be removed; close the chat/team instead.",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "chat_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Removed agent (includes promoted member when applicable)", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" },
+                        "503": { "$ref": "#/components/responses/ServiceUnavailable" }
+                    }
+                }
+            },
             "/api/team/roster": {
                 "get": {
                     "tags": ["Teams"],
@@ -916,6 +1002,17 @@ pub fn spec() -> Value {
                         "network_allow": { "type": "array", "items": { "type": "string" } }
                     }
                 },
+                "PlanTeamRequest": {
+                    "type": "object",
+                    "required": ["task"],
+                    "properties": {
+                        "task": { "type": "string", "maxLength": 4000 },
+                        "max_agents": { "type": "integer", "minimum": 2, "maximum": 16, "default": 4 },
+                        "provider": { "type": "string" },
+                        "model": { "type": "string" },
+                        "network": { "$ref": "#/components/schemas/NetworkPolicy" }
+                    }
+                },
                 "CreateTeamRequest": {
                     "type": "object",
                     "required": ["agents"],
@@ -1045,6 +1142,9 @@ mod tests {
             "/api/chats/{id}/events",
             "/api/chats/{id}/messages",
             "/api/teams",
+            "/api/teams/plan",
+            "/api/teams/{id}/agents",
+            "/api/teams/{id}/agents/{chat_id}",
             "/api/skills",
             "/api/chats/{id}/network",
             "/api/workspaces/{id}/export",

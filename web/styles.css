@@ -820,6 +820,48 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
 .team-master-radio input { accent-color: var(--accent); }
 
 
+/* ---------- Team wizard ---------- */
+.team-wizard {
+  border: 1px solid rgba(78, 161, 255, 0.32);
+  border-radius: 12px;
+  padding: 12px;
+  background: linear-gradient(180deg, rgba(43, 82, 120, 0.22), rgba(255, 255, 255, 0.02));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.team-wizard-head strong { font-size: 13.5px; display: block; margin-bottom: 2px; }
+.team-wizard-head .muted { font-size: 11.5px; line-height: 1.4; }
+.team-wizard-row { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.team-wizard-max { flex: 0 0 130px; }
+.team-wizard-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; padding-bottom: 1px; }
+.team-wizard-status {
+  border: 1px solid rgba(69, 214, 144, 0.32);
+  border-radius: 10px;
+  background: rgba(69, 214, 144, 0.08);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.team-wizard-status-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.team-wizard-summary { color: var(--text); }
+.team-wizard-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.team-wizard-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-word;
+}
+
 /* ---------- Skills ---------- */
 .skills-picker {
   border: 1px solid var(--line);
@@ -1081,6 +1123,8 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
   .msg { max-width: 92%; }
   .composer { padding: 8px 10px 10px; }
   .field-row { flex-direction: column; }
+  .team-wizard-actions { margin-left: 0; }
+  .team-wizard-max { flex: 1 1 100%; }
   .modal-backdrop { padding: 10px; }
   .team-panes { grid-template-columns: 1fr; padding: 10px; }
   .team-pane { max-height: calc(100dvh - 360px); }
@@ -1257,6 +1301,8 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
   padding: 0;
 }
 .pane-btn:hover { color: var(--text); border-color: rgba(78, 161, 255, 0.5); }
+.pane-btn.danger:hover:not(:disabled) { color: #ffb3bb; border-color: rgba(239, 91, 107, 0.5); }
+.pane-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 .team-layout-btn { margin-left: 4px; }
 
 /* ---------- Team sub-items + generated SVG agent avatars ---------- */

@@ -3,6 +3,7 @@
 mod api;
 mod config;
 mod herdr;
+mod llm;
 mod openapi;
 mod pi_session;
 mod skill_tools;

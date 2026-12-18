@@ -134,6 +134,31 @@
         <button class="btn ghost icon-btn modal-close" data-close="newTeamModal">×</button>
       </header>
       <form id="newTeamForm" class="modal-body">
+        <div class="team-wizard" id="ntWizard">
+          <div class="team-wizard-head">
+            <div>
+              <strong>Team wizard</strong>
+              <div class="muted">Describe the task and set a maximum number of agents. Stormo will propose the team roles, prompts and permissions below for you to review, adapt and confirm.</div>
+            </div>
+          </div>
+          <label class="field">
+            <span>Task description</span>
+            <textarea id="ntWizardTask" rows="3" maxlength="4000" placeholder="e.g. Build a responsive landing page, wire up the contact form, and test it on mobile."></textarea>
+            <span class="help">Ctrl/⌘+Enter to plan. The planner only proposes; nothing is created until you confirm.</span>
+          </label>
+          <div class="team-wizard-row">
+            <label class="field team-wizard-max">
+              <span>Maximum agents</span>
+              <input id="ntWizardMaxAgents" type="number" min="2" max="16" value="4">
+            </label>
+            <div class="team-wizard-actions">
+              <button type="button" id="ntWizardPlan" class="btn primary small">✨ Plan team</button>
+              <button type="button" id="ntWizardClear" class="btn ghost small hidden">Dismiss plan</button>
+            </div>
+          </div>
+          <div id="ntWizardStatus" class="team-wizard-status hidden"></div>
+          <div id="ntWizardError" class="form-error hidden"></div>
+        </div>
         <div class="template-bar">
           <label class="field template-field">
             <span>Agent team template</span>
@@ -219,6 +244,61 @@
         <footer class="modal-foot">
           <button type="button" class="btn ghost modal-close" data-close="newTeamModal">Cancel</button>
           <button type="submit" id="ntSubmit" class="btn primary">Create team</button>
+        </footer>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add agent to team modal -->
+  <div id="addTeamAgentModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="addTeamAgentTitle">
+    <div class="modal">
+      <header class="modal-head">
+        <h3 id="addTeamAgentTitle">Add agent to team</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="addTeamAgentModal">×</button>
+      </header>
+      <form id="addTeamAgentForm" class="modal-body">
+        <p class="muted" id="daTeamInfo">The new agent joins the running team in the same workspace.</p>
+        <input type="hidden" id="daTeamId">
+        <div class="field-row">
+          <label class="field">
+            <span>Agent title</span>
+            <input id="daTitle" required maxlength="80" placeholder="e.g. Reviewer" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Agent name (optional)</span>
+            <input id="daAgentName" maxlength="32" placeholder="auto-generated from title" autocomplete="off">
+          </label>
+        </div>
+        <label class="field">
+          <span>System prompt / role instructions</span>
+          <textarea id="daSystemPrompt" rows="2" placeholder="What should this agent focus on?"></textarea>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Provider</span>
+            <input id="daProvider" placeholder="ollama" list="providerList" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <input id="daModel" placeholder="model-id" list="modelList" autocomplete="off">
+          </label>
+        </div>
+        <div class="field skills-field">
+          <div class="skills-field-head">
+            <span>Skills <span class="muted">(loaded into this agent)</span></span>
+          </div>
+          <div id="daSkills" class="skills-picker" data-skill-picker><span class="skill-empty">Loading skills…</span></div>
+          <div class="skill-tools-row">
+            <label class="skill-save-check skill-tools-check" title="When off, skill binaries and scripts are copied read-only with execute permissions removed and bash access to skill dirs is blocked.">
+              <input id="daAllowSkillTools" type="checkbox"> Allow executing binaries/scripts bundled in skills
+            </label>
+            <span class="muted skill-tools-hint">Off by default: skill files get a read-only runtime copy with execute bits stripped.</span>
+          </div>
+        </div>
+        <div id="addTeamAgentError" class="form-error hidden"></div>
+        <footer class="modal-foot">
+          <button type="button" class="btn ghost modal-close" data-close="addTeamAgentModal">Cancel</button>
+          <button type="submit" id="daSubmit" class="btn primary">Add agent</button>
         </footer>
       </form>
     </div>

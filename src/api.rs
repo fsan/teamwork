@@ -38,6 +38,7 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/styles.css", get(styles))
         .route("/app.js", get(app_js))
         .route("/favicon.svg", get(favicon))
+        .route("/logo.svg", get(logo))
         .route("/docs", get(api_docs))
         .route("/api/docs", get(api_docs))
         .route("/swagger", get(api_docs))
@@ -61,6 +62,9 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/workspaces/{id}", delete(delete_workspace))
         .route("/api/chats", get(list_chats).post(create_chat))
         .route("/api/teams", get(list_teams).post(create_team))
+        .route("/api/teams/plan", post(plan_team))
+        .route("/api/teams/{id}/agents", post(add_team_agent))
+        .route("/api/teams/{id}/agents/{chat_id}", delete(remove_team_agent))
         .route("/api/team/roster", get(team_roster))
         .route("/api/team/message", post(team_message))
         .route("/api/chats/{id}", get(get_chat_detail).patch(rename_chat))
@@ -162,6 +166,13 @@ async fn favicon() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "image/svg+xml")],
         include_str!("../web/favicon.svg"),
+    )
+}
+
+async fn logo() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        include_str!("../web/logo.svg"),
     )
 }
 
@@ -1797,6 +1808,403 @@ async fn create_chat(
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct PlanTeamRequest {
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    max_agents: Option<u32>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    network: Option<NetworkPolicy>,
+}
+
+fn balanced_json_end(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx + ch.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if value.is_object() {
+            return Some(value);
+        }
+    }
+    let mut search = trimmed;
+    while let Some(start) = search.find('{') {
+        let candidate = &search[start..];
+        if let Some(end) = balanced_json_end(candidate) {
+            if let Ok(value) = serde_json::from_str::<Value>(&candidate[..end]) {
+                if value.is_object() {
+                    return Some(value);
+                }
+            }
+        }
+        search = &candidate[1..];
+    }
+    None
+}
+
+fn plan_skill_ids(value: Option<&Value>, catalog: &[SkillInfo]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let raw = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let found = catalog.iter().find(|skill| {
+            skill.id.eq_ignore_ascii_case(raw) || skill.name.eq_ignore_ascii_case(raw)
+        });
+        if let Some(skill) = found {
+            if !out.contains(&skill.id) {
+                out.push(skill.id.clone());
+            }
+        }
+    }
+    out
+}
+
+fn plan_network(value: Option<&Value>, fallback: &NetworkPolicy) -> NetworkPolicy {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return fallback.clone().normalized();
+    };
+    let mode = obj
+        .get("mode")
+        .or_else(|| obj.get("policy"))
+        .and_then(Value::as_str)
+        .map(normalize_policy_mode)
+        .unwrap_or_else(|| fallback.mode.clone());
+    let allow_raw = obj
+        .get("allow")
+        .or_else(|| obj.get("hosts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut allow: Vec<String> = Vec::new();
+    for item in allow_raw.iter().take(40) {
+        if let Some(raw) = item.as_str() {
+            let entry = normalize_allow_entry(raw);
+            if !entry.is_empty() && !allow.contains(&entry) {
+                allow.push(entry);
+            }
+        }
+    }
+    let mut net = NetworkPolicy { mode, allow }.normalized();
+    if net.mode == "none" {
+        net.allow.clear();
+    }
+    net
+}
+
+fn plan_agent_is_master(value: &Value) -> bool {
+    let flag = value
+        .get("is_master")
+        .or_else(|| value.get("master"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if flag {
+        return true;
+    }
+    value
+        .get("role")
+        .or_else(|| value.get("team_role"))
+        .and_then(Value::as_str)
+        .map(|r| matches!(r.trim().to_ascii_lowercase().as_str(), "master" | "main" | "lead"))
+        .unwrap_or(false)
+}
+
+const TEAM_PLANNER_SYSTEM_PROMPT: &str = r#"You design multi-agent coding teams for Stormo, a web UI that runs Pi coding agents in shared workspaces.
+
+Return ONLY one JSON object, with no markdown fences and no commentary. Use exactly this shape:
+{
+  "name": "short team / session name",
+  "summary": "one or two sentences explaining the team design",
+  "network": {"mode": "allowlist", "allow": ["host.example.com"]},
+  "skills": ["skill-id"],
+  "allow_skill_tools": false,
+  "agents": [
+    {
+      "title": "short human title (max 80 chars)",
+      "agent_name": "lowercase-slug (max 32 chars)",
+      "is_master": true,
+      "system_prompt": "concrete role, ownership boundaries, and how to coordinate"
+    }
+  ]
+}
+
+Rules:
+- Create at least 2 and at most the requested maximum number of agents. Prefer the smallest useful team; do not pad with unnecessary agents.
+- Exactly one agent must have "is_master": true. The master coordinates, delegates via team_message, reviews results, and owns final delivery.
+- Every agent needs a distinct title and distinct lowercase slug. Give each a focused, concrete system_prompt (what files/work they own, what to report, and boundaries).
+- Permissions must follow least privilege. "network.mode" is "none", "allowlist", or "unrestricted". Prefer "none" unless the task needs the internet; use "allowlist" with only the needed hostnames when possible. Never use "unrestricted" unless clearly required.
+- "skills" must contain only ids from the provided Available skills list (or be empty). Do not invent skill ids.
+- "allow_skill_tools" must stay false unless a selected skill clearly requires executing bundled binaries/scripts; if false, skills are read-only.
+- Keep system_prompt instructions aligned with the chosen permissions (for example, tell agents not to rely on internet access when network mode is "none")."#;
+
+async fn plan_team(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Json(req): Json<PlanTeamRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let task = sanitize_team_text(req.task.as_deref().unwrap_or(""), 4000, true);
+    if task.trim().is_empty() {
+        return Err(ApiError::bad_request("describe the task to plan a team"));
+    }
+    let max_agents = req.max_agents.unwrap_or(4).clamp(2, 16) as usize;
+    let cfg = shared.cfg.clone();
+    let defaults = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        effective_defaults(&cfg, &store)
+    };
+    let provider = req
+        .provider
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| defaults.provider.clone());
+    let model = req
+        .model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| defaults.model.clone());
+    if model.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "no LLM model configured for team planning (set a model in Settings or LLM_MODEL)",
+        ));
+    }
+    let fallback_network = if let Some(net) = req.network.clone() {
+        net.normalized()
+    } else {
+        NetworkPolicy {
+            mode: defaults.network_policy.clone(),
+            allow: defaults.network_allow.clone(),
+        }
+        .normalized()
+    };
+
+    let mut catalog = scan_skills(&cfg.skills_dir);
+    for skill in scan_skills(&cfg.session_skills_dir) {
+        if !catalog.iter().any(|s| s.id == skill.id) {
+            catalog.push(skill);
+        }
+    }
+    let catalog_text = if catalog.is_empty() {
+        "(none)".to_string()
+    } else {
+        catalog
+            .iter()
+            .map(|skill| {
+                let desc: String = skill.description.chars().take(180).collect();
+                format!("- id: {} | name: {} | {}", skill.id, skill.name, desc)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let task_excerpt: String = task.chars().take(1200).collect();
+    let user_prompt = format!(
+        "Design a team for this task:\n\n{}\n\nMaximum number of agents: {}\nDefault internet policy: {} (allow: {}). Prefer least privilege.\n\nAvailable skills (use only these ids, or []):\n{}\n\nReturn the JSON object now.",
+        task_excerpt,
+        max_agents,
+        fallback_network.mode,
+        if fallback_network.allow.is_empty() {
+            "none".to_string()
+        } else {
+            fallback_network.allow.join(", ")
+        },
+        catalog_text
+    );
+
+    let raw = crate::llm::chat_completion(
+        &cfg,
+        &provider,
+        &model,
+        TEAM_PLANNER_SYSTEM_PROMPT,
+        &user_prompt,
+    )
+    .await
+    .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, "team_plan_failed", err))?;
+    let proposal = extract_json_object(&raw).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "team_plan_invalid",
+            "team planner did not return a valid JSON object",
+        )
+    })?;
+
+    let team_name = {
+        let raw_name = proposal
+            .get("name")
+            .or_else(|| proposal.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cleaned = sanitize_team_text(raw_name, 80, false);
+        if !cleaned.is_empty() {
+            cleaned
+        } else {
+            let snippet: String = task
+                .lines()
+                .next()
+                .unwrap_or("Agent team")
+                .trim()
+                .chars()
+                .take(60)
+                .collect();
+            if snippet.is_empty() {
+                "Agent team".to_string()
+            } else {
+                format!("Team: {snippet}")
+            }
+        }
+    };
+    let network = plan_network(proposal.get("network"), &fallback_network);
+    let skill_ids = plan_skill_ids(proposal.get("skills"), &catalog);
+    let allow_skill_tools = proposal
+        .get("allow_skill_tools")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let summary = sanitize_team_text(
+        proposal.get("summary").and_then(Value::as_str).unwrap_or(""),
+        600,
+        false,
+    );
+
+    let raw_agents: Vec<Value> = proposal
+        .get("agents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(Value::is_object)
+        .take(max_agents)
+        .collect();
+    if raw_agents.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "team_plan_invalid",
+            "team planner returned no agents",
+        ));
+    }
+    let master_idx = raw_agents
+        .iter()
+        .position(plan_agent_is_master)
+        .unwrap_or(0);
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut reserved_names: HashSet<String> = view
+        .chats
+        .iter()
+        .filter_map(|c| c.agent_name.clone())
+        .collect();
+    let mut agents: Vec<Value> = Vec::new();
+    for (idx, agent) in raw_agents.iter().enumerate() {
+        let title_raw = agent
+            .get("title")
+            .or_else(|| agent.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut title = sanitize_team_text(title_raw, 80, false);
+        if title.is_empty() {
+            title = format!("Agent {}", idx + 1);
+        }
+        let name_raw = agent
+            .get("agent_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(title.as_str());
+        let agent_name = make_unique_agent_name(name_raw, &reserved_names);
+        reserved_names.insert(agent_name.clone());
+        let is_master = idx == master_idx;
+        let prompt_raw = agent
+            .get("system_prompt")
+            .or_else(|| agent.get("prompt"))
+            .or_else(|| agent.get("instructions"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut system_prompt = sanitize_team_text(prompt_raw, 2000, true);
+        if system_prompt.is_empty() {
+            system_prompt = if is_master {
+                "You are the master/main agent. Break the user request into tasks, delegate to teammates using team_message, review their results, and deliver the final answer.".to_string()
+            } else {
+                "You are a team member. Focus on the tasks assigned to your role, report concrete results and blockers to the master using team_message, and ask when priorities are unclear.".to_string()
+            };
+        }
+        agents.push(json!({
+            "title": title,
+            "agent_name": agent_name,
+            "is_master": is_master,
+            "role": if is_master { "master" } else { "member" },
+            "system_prompt": system_prompt,
+        }));
+    }
+    if agents.len() < 2 {
+        let title = "Helper".to_string();
+        let agent_name = make_unique_agent_name("helper", &reserved_names);
+        reserved_names.insert(agent_name.clone());
+        agents.push(json!({
+            "title": title,
+            "agent_name": agent_name,
+            "is_master": false,
+            "role": "member",
+            "system_prompt": "You are a team member. Focus on the tasks assigned to your role, report concrete results and blockers to the master using team_message, and ask when priorities are unclear.",
+        }));
+    }
+
+    let summary = if summary.is_empty() {
+        format!("Planned {} agent(s) for this task.", agents.len())
+    } else {
+        summary
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "provider": provider,
+        "model": model,
+        "max_agents": max_agents,
+        "proposal": {
+            "name": team_name,
+            "summary": summary,
+            "network": network,
+            "skills": skill_ids,
+            "allow_skill_tools": allow_skill_tools,
+            "agents": agents,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct TeamAgentRequest {
     #[serde(default)]
     title: Option<String>,
@@ -1893,7 +2301,7 @@ fn build_team_context(
         "You are a team member. Focus on the tasks assigned to your role, report concrete results and blockers to the master (or relevant teammates), and ask the master when priorities are unclear."
     };
     format!(
-        "## Stormo team\nYou are \"{title}\" (agent name: {me}) on the team \"{team_name}\".\nRole: {role}. The main/master agent is \"{master_name}\".\n\nTeam members:\n{roster}\n\nCoordination:\n- Use the `team_message` tool to message a teammate by agent name, use to=\"master\" for the main agent, or to=\"*\" to broadcast.\n- Use `team_roster` to list members, roles, and current statuses.\n- Messages from teammates arrive in your conversation as user messages beginning with \"[Team message from ...]\".\n- If the team tools are unavailable, POST JSON {{\"from\":\"{me}\",\"to\":\"<agent-name|master|*>\",\"text\":\"...\"}} to $STORMO_APP_URL/api/team/message with header \"X-Team-Token: $STORMO_TEAM_TOKEN\".\n- Keep messages concise and actionable. Do not impersonate other agents.\n\n{role_line}"
+        "## Stormo team\nYou are \"{title}\" (agent name: {me}) on the team \"{team_name}\".\nRole: {role}. The main/master agent is \"{master_name}\".\n\nTeam members:\n{roster}\n\nCoordination:\n- Use the `team_message` tool to message a teammate by agent name, use to=\"master\" for the main agent, or to=\"*\" to broadcast.\n- Use `team_roster` to list the current members, roles, and statuses (members can be added or removed while the team runs).\n- Messages from teammates arrive in your conversation as user messages beginning with \"[Team message from ...]\".\n- If the team tools are unavailable, POST JSON {{\"from\":\"{me}\",\"to\":\"<agent-name|master|*>\",\"text\":\"...\"}} to $STORMO_APP_URL/api/team/message with header \"X-Team-Token: $STORMO_TEAM_TOKEN\".\n- Keep messages concise and actionable. Do not impersonate other agents.\n\n{role_line}"
     )
 }
 
@@ -2392,6 +2800,399 @@ async fn create_team(
     })))
 }
 
+/// Add a new member to an existing, possibly running, team.
+///
+/// The new agent gets its own tab/pane in the team workspace, the team's shared
+/// token and network policy, and a fresh team context containing the updated
+/// roster. Existing members can discover the new member immediately via
+/// `team_roster` / `team_message`.
+async fn add_team_agent(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(team_id): Path<String>,
+    Json(req): Json<TeamAgentRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if req.is_master.unwrap_or(false) || req.master.unwrap_or(false) {
+        return Err(ApiError::bad_request(
+            "added agents join as team members; a team can only have one master",
+        ));
+    }
+    let cfg = shared.cfg.clone();
+    let defaults = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        effective_defaults(&cfg, &store)
+    };
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if !view.connected {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "herdr_unavailable",
+            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+        ));
+    }
+
+    let (team, team_network) = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let team = store
+            .teams
+            .get(&team_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("team {team_id} not found")))?;
+        let mut metas: Vec<&ChatMeta> = store
+            .chats
+            .values()
+            .filter(|m| m.team_id.as_deref() == Some(team_id.as_str()))
+            .collect();
+        metas.sort_by_key(|m| {
+            (
+                if m.team_role.as_deref() == Some("master") { 0 } else { 1 },
+                m.created_at,
+            )
+        });
+        (team, metas.first().map(|m| m.network.clone()))
+    };
+    let members = team_members(&shared, &team_id);
+    if members.len() >= 16 {
+        return Err(ApiError::bad_request(
+            "a team can have at most sixteen agents",
+        ));
+    }
+    let network = team_network
+        .map(NetworkPolicy::normalized)
+        .unwrap_or_else(|| {
+            NetworkPolicy {
+                mode: defaults.network_policy.clone(),
+                allow: defaults.network_allow.clone(),
+            }
+            .normalized()
+        });
+
+    let title_raw = req
+        .title
+        .clone()
+        .or_else(|| req.name.clone())
+        .unwrap_or_default();
+    let mut title = sanitize_team_text(&title_raw, 80, false);
+    if title.is_empty() {
+        title = format!("Agent {}", members.len() + 1);
+    }
+    let name_raw = req
+        .agent_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| title.clone());
+    let mut used_names: HashSet<String> = view
+        .chats
+        .iter()
+        .filter_map(|c| c.agent_name.clone())
+        .collect();
+    {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        for meta in store.chats.values() {
+            if let Some(name) = &meta.agent_name {
+                used_names.insert(name.clone());
+            }
+        }
+    }
+    let agent_name = make_unique_agent_name(&name_raw, &used_names);
+    let provider = req
+        .provider
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| defaults.provider.clone());
+    let model = req
+        .model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| defaults.model.clone());
+    let system_prompt = req
+        .system_prompt
+        .as_deref()
+        .map(|p| sanitize_team_text(p, 2000, true))
+        .unwrap_or_default();
+    let skills = resolve_skill_selection(&cfg, req.skills.clone())?;
+    let allow_skill_tools = req.allow_skill_tools.unwrap_or(false);
+    let master_name = members
+        .iter()
+        .find(|m| m.role == "master")
+        .map(|m| m.agent_name.clone());
+    let (role, master_name) = match master_name {
+        Some(name) => ("member".to_string(), name),
+        None => ("master".to_string(), agent_name.clone()),
+    };
+    let planned = PlannedTeamAgent {
+        title: title.clone(),
+        agent_name: agent_name.clone(),
+        role: role.clone(),
+        provider,
+        model,
+        system_prompt,
+        skills,
+        allow_skill_tools,
+        token: uuid::Uuid::new_v4().simple().to_string(),
+        network,
+    };
+
+    let mut prepared = PreparedAgentSkills::prepare(
+        &cfg.agent_skills_dir,
+        &planned.agent_name,
+        &planned.skills,
+        planned.allow_skill_tools,
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
+
+    let mut roster_entries: Vec<(String, String, String)> = members
+        .iter()
+        .map(|m| (m.agent_name.clone(), m.role.clone(), m.title.clone()))
+        .collect();
+    roster_entries.push((planned.agent_name.clone(), planned.role.clone(), planned.title.clone()));
+    roster_entries.sort_by(|a, b| {
+        let a_master = if a.1 == "master" { 0 } else { 1 };
+        let b_master = if b.1 == "master" { 0 } else { 1 };
+        a_master.cmp(&b_master).then_with(|| a.2.cmp(&b.2))
+    });
+    let roster = roster_entries
+        .iter()
+        .map(|(name, role, title)| format!("- {name} ({role}) — {title}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ctx = build_team_context(
+        &team.name,
+        &planned.agent_name,
+        &planned.title,
+        &planned.role,
+        &master_name,
+        &roster,
+    );
+    let blocked = if planned.allow_skill_tools {
+        Vec::new()
+    } else {
+        prepared.blocked_dirs()
+    };
+    let env = build_team_agent_env(
+        &cfg,
+        &planned,
+        &team_id,
+        &team.token,
+        &master_name,
+        &ctx,
+        &blocked,
+    );
+    let cwd = view
+        .workspaces
+        .iter()
+        .find(|w| w.id == team.workspace_id)
+        .and_then(|w| w.cwd.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| defaults.cwd.clone());
+    let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
+
+    let result = shared
+        .herdr
+        .create_tab(&team.workspace_id, &cwd, &planned.title, env)
+        .await?;
+    let (pane_id, tab_id) = collect_team_tabs(&result, "tab.create")?;
+
+    {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.chats.insert(
+            pane_id.clone(),
+            ChatMeta {
+                title: Some(planned.title.clone()),
+                agent_name: Some(planned.agent_name.clone()),
+                network: planned.network.clone(),
+                created_at: unix_ms(),
+                token: planned.token.clone(),
+                team_id: Some(team_id.clone()),
+                team_role: Some(planned.role.clone()),
+                skills: planned.skills.iter().map(|s| s.id.clone()).collect(),
+                allow_skill_tools: planned.allow_skill_tools,
+                attachment_groups: Vec::new(),
+            },
+        );
+        store.save(&shared.cfg.data_dir.join("state.json"));
+        write_policy_file(&shared.cfg, &store);
+    }
+
+    let mut args: Vec<String> = Vec::new();
+    if !planned.title.is_empty() {
+        args.push("--name".into());
+        args.push(planned.title.clone());
+    }
+    if !planned.model.trim().is_empty() {
+        if !planned.provider.trim().is_empty() {
+            args.push("--provider".into());
+            args.push(planned.provider.trim().to_string());
+        }
+        args.push("--model".into());
+        args.push(planned.model.trim().to_string());
+    }
+    if !planned.system_prompt.is_empty() {
+        args.push("--append-system-prompt".into());
+        args.push(planned.system_prompt.clone());
+    }
+    apply_skill_args(&mut args, prepared.skills());
+
+    match shared
+        .herdr
+        .start_agent(&planned.agent_name, "pi", &pane_id, args)
+        .await
+    {
+        Ok(_) => {
+            prepared.disarm();
+            let skills: Vec<String> = planned.skills.iter().map(|s| s.id.clone()).collect();
+            let is_master = planned.role == "master";
+            Ok(Json(json!({
+                "ok": true,
+                "team_id": team_id,
+                "team_name": team.name,
+                "chat_id": pane_id,
+                "pane_id": pane_id,
+                "tab_id": tab_id,
+                "agent_name": planned.agent_name,
+                "title": planned.title,
+                "role": planned.role,
+                "is_master": is_master,
+                "skills": skills,
+                "allow_skill_tools": planned.allow_skill_tools,
+                "agent": {
+                    "chat_id": pane_id,
+                    "pane_id": pane_id,
+                    "tab_id": tab_id,
+                    "agent_name": planned.agent_name,
+                    "title": planned.title,
+                    "role": planned.role,
+                    "is_master": is_master,
+                    "skills": skills,
+                    "allow_skill_tools": planned.allow_skill_tools,
+                }
+            })))
+        }
+        Err(err) => {
+            let _ = shared.herdr.close_tab(&tab_id).await;
+            let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.chats.remove(&pane_id);
+            store.save(&shared.cfg.data_dir.join("state.json"));
+            write_policy_file(&shared.cfg, &store);
+            Err(ApiError::from(err))
+        }
+    }
+}
+
+/// Remove an agent from a running team, closing its tab/pane while keeping the
+/// rest of the team running. If the master is removed, another member is
+/// promoted automatically.
+async fn remove_team_agent(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path((team_id, chat_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if !view.connected {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "herdr_unavailable",
+            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+        ));
+    }
+    let team = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .teams
+            .get(&team_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("team {team_id} not found")))?
+    };
+    let (member_count, is_member) = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let count = store
+            .chats
+            .values()
+            .filter(|m| m.team_id.as_deref() == Some(team_id.as_str()))
+            .count();
+        let is_member = store
+            .chats
+            .get(&chat_id)
+            .map(|m| m.team_id.as_deref() == Some(team_id.as_str()))
+            .unwrap_or(false);
+        (count, is_member)
+    };
+    if !is_member {
+        return Err(ApiError::not_found(format!(
+            "agent {chat_id} is not part of team {team_id}"
+        )));
+    }
+    if member_count <= 1 {
+        return Err(ApiError::bad_request(
+            "cannot remove the last agent from a team; close the chat instead",
+        ));
+    }
+    let view_chat = view.find_chat(&chat_id).cloned();
+    if let Some(view_chat) = &view_chat {
+        let result = shared.herdr.close_tab(&view_chat.tab_id).await;
+        if let Err(err) = result {
+            if err.code != "tab_not_found" && err.code != "not_found" {
+                return Err(ApiError::from(err));
+            }
+        }
+    }
+    if let Some(name) = view_chat.as_ref().and_then(|c| c.agent_name.as_deref()) {
+        remove_agent_skills(&shared.cfg.agent_skills_dir, name);
+    } else {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(name) = store
+            .chats
+            .get(&chat_id)
+            .and_then(|m| m.agent_name.as_deref())
+        {
+            remove_agent_skills(&shared.cfg.agent_skills_dir, name);
+        }
+    }
+    let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, &chat_id));
+
+    let promoted = {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = store.chats.remove(&chat_id);
+        let was_master = removed
+            .as_ref()
+            .and_then(|m| m.team_role.as_deref())
+            == Some("master");
+        let still_used = store
+            .chats
+            .values()
+            .any(|m| m.team_id.as_deref() == Some(team_id.as_str()));
+        let promoted = if still_used && was_master {
+            promote_team_master(&mut store, &team_id, &chat_id)
+        } else {
+            None
+        };
+        if !still_used {
+            store.teams.remove(&team_id);
+        }
+        store.save(&shared.cfg.data_dir.join("state.json"));
+        write_policy_file(&shared.cfg, &store);
+        promoted
+    };
+
+    let (promoted_chat_id, promoted_agent_name) = match &promoted {
+        Some((pid, name)) => (Some(pid.clone()), Some(name.clone())),
+        None => (None, None),
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "team_id": team_id,
+        "team_name": team.name,
+        "removed_chat_id": chat_id,
+        "promoted": promoted.as_ref().map(|(pid, name)| json!({
+            "chat_id": pid,
+            "pane_id": pid,
+            "agent_name": name,
+            "is_master": true,
+            "role": "master",
+        })),
+        "promoted_chat_id": promoted_chat_id,
+        "promoted_agent_name": promoted_agent_name,
+    })))
+}
+
 fn authenticate_team(shared: &Shared, headers: &HeaderMap) -> Result<TeamMeta, ApiError> {
     let token = headers
         .get("x-team-token")
@@ -2435,6 +3236,47 @@ fn team_members(shared: &Shared, team_id: &str) -> Vec<TeamMemberInfo> {
         b_master.cmp(&a_master).then_with(|| a.title.cmp(&b.title))
     });
     members
+}
+
+/// Promote the oldest remaining member to master after the previous master was
+/// removed. Returns (pane_id, agent_name) for the promoted member.
+fn promote_team_master(
+    store: &mut Store,
+    team_id: &str,
+    exclude_chat_id: &str,
+) -> Option<(String, String)> {
+    let mut candidates: Vec<(u64, String, String, String, Option<String>)> = store
+        .chats
+        .iter()
+        .filter(|(pid, m)| {
+            pid.as_str() != exclude_chat_id && m.team_id.as_deref() == Some(team_id)
+        })
+        .map(|(pid, m)| {
+            (
+                m.created_at,
+                m.title.clone().unwrap_or_default(),
+                m.agent_name.clone().unwrap_or_else(|| pid.clone()),
+                pid.clone(),
+                m.team_role.clone(),
+            )
+        })
+        .collect();
+    if let Some(existing) = candidates
+        .iter()
+        .find(|c| c.4.as_deref() == Some("master"))
+    {
+        return Some((existing.3.clone(), existing.2.clone()));
+    }
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let (_, _, agent_name, pane_id, _) = candidates.into_iter().next()?;
+    if let Some(meta) = store.chats.get_mut(&pane_id) {
+        meta.team_role = Some("master".to_string());
+    }
+    Some((pane_id, agent_name))
 }
 
 async fn team_roster(
@@ -2626,11 +3468,18 @@ async fn delete_chat(
     let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, &id));
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        let removed_team = store.chats.remove(&id).and_then(|m| m.team_id);
+        let removed = store.chats.remove(&id);
+        let removed_team = removed.as_ref().and_then(|m| m.team_id.clone());
+        let was_master = removed
+            .as_ref()
+            .and_then(|m| m.team_role.as_deref())
+            == Some("master");
         if let Some(team_id) = removed_team {
             let still_used = store.chats.values().any(|m| m.team_id.as_deref() == Some(team_id.as_str()));
             if !still_used {
                 store.teams.remove(&team_id);
+            } else if was_master {
+                promote_team_master(&mut store, &team_id, &id);
             }
         }
         store.save(&shared.cfg.data_dir.join("state.json"));
@@ -3399,4 +4248,51 @@ fn read_access_log(cfg: &Config, token: Option<&str>, limit: usize) -> Vec<Value
         }
     }
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn team_chat(team: &str, role: &str, agent: &str, created_at: u64) -> ChatMeta {
+        ChatMeta {
+            title: Some(agent.to_string()),
+            agent_name: Some(agent.to_string()),
+            network: NetworkPolicy::default(),
+            created_at,
+            token: format!("tok-{agent}"),
+            team_id: Some(team.to_string()),
+            team_role: Some(role.to_string()),
+            skills: Vec::new(),
+            allow_skill_tools: false,
+            attachment_groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn promotes_oldest_remaining_member_when_master_is_removed() {
+        let mut store = Store::default();
+        store.chats.insert("p1".into(), team_chat("t1", "master", "lead", 100));
+        store.chats.insert("p2".into(), team_chat("t1", "member", "helper", 300));
+        store.chats.insert("p3".into(), team_chat("t1", "member", "reviewer", 200));
+        store.chats.insert("p4".into(), team_chat("t2", "master", "other", 50));
+
+        let promoted = promote_team_master(&mut store, "t1", "p1");
+        assert_eq!(promoted, Some(("p3".into(), "reviewer".into())));
+        assert_eq!(store.chats["p3"].team_role.as_deref(), Some("master"));
+        assert_eq!(store.chats["p2"].team_role.as_deref(), Some("member"));
+        assert_eq!(store.chats["p4"].team_role.as_deref(), Some("master"));
+    }
+
+    #[test]
+    fn keeps_existing_master_when_present() {
+        let mut store = Store::default();
+        store.chats.insert("p1".into(), team_chat("t1", "member", "lead", 100));
+        store.chats.insert("p2".into(), team_chat("t1", "master", "helper", 300));
+
+        let promoted = promote_team_master(&mut store, "t1", "p1");
+        assert_eq!(promoted, Some(("p2".into(), "helper".into())));
+        assert_eq!(store.chats["p1"].team_role.as_deref(), Some("member"));
+        assert_eq!(store.chats["p2"].team_role.as_deref(), Some("master"));
+    }
 }

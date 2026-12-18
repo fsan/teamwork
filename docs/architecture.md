@@ -115,6 +115,14 @@
 
 ## Templates, settings, images, and team layout
 
+- **Team wizard:** `POST /api/teams/plan` uses `src/llm.rs` to call the OpenAI-compatible
+  `/chat/completions` endpoint at `LLM_BASE_URL` (the internal `model-relay`) with the task,
+  `max_agents`, and the library + session skill catalogue. The response is parsed/validated
+  server-side (2–`max_agents` agents, exactly one master, unique agent slugs, known skill ids,
+  normalized least-privilege network policy) into a proposal. The New team modal displays the
+  proposal summary and permission chips, fills the existing editable form/agent rows/skills picker,
+  and lets the user adapt it before the normal `POST /api/teams` creates the team.
+
 - **Templates:** `Store.templates` holds `{id, name, kind, data, created_at, updated_at}`. The UI
   builds chat/team template payloads from creation-modals and calls `POST /api/templates`
   (upsert by kind + case-insensitive name); loading a template repopulates form fields, agent rows,
@@ -216,6 +224,15 @@ coordinator API. The UI opens team chats in a pane grid with per-agent show/hide
 composer targeting the selected pane, double-click focus with layout **Restore**, and drag-and-drop
 reordering; `{order, hidden, maximized}` is persisted per team in browser localStorage
 (`stormo-team-layout`).
+
+**Live team changes:** `POST /api/teams/{id}/agents` creates a tab in the team workspace and starts a
+new Pi member with the team token, inherited network policy, prepared skills, and a context roster
+that includes itself; `DELETE /api/teams/{id}/agents/{chat_id}` closes that member's tab/pane and
+cleans up its metadata/skill copy without touching the other panes. Removing the master runs
+`promote_team_master` (oldest remaining member becomes `master`), and both the API and
+`DELETE /api/chats/{id}` apply the same promotion. Agents query live membership through
+`team_roster`; the team UI exposes **＋ Add agent** in the team bar and a 🗑 remove control on each
+pane (hidden/disabled for the last member).
 
 ## Failure handling
 

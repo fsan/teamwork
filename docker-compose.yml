@@ -99,6 +99,9 @@ services:
       DEFAULT_CWD: /workspace
       PI_PROVIDER: ${LLM_PROVIDER:-ollama}
       PI_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://model-relay:18999/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-ollama}
+      LLM_PLAN_TIMEOUT_SECS: ${LLM_PLAN_TIMEOUT_SECS:-90}
       EGRESS_PROXY_HOST: egress-proxy
       EGRESS_PROXY_PORT: "8888"
       DEFAULT_NETWORK_POLICY: ${DEFAULT_NETWORK_POLICY:-allowlist}

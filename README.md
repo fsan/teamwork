@@ -95,6 +95,7 @@ LLM_API_KEY=ollama
 LLM_BASE_URL=http://model-relay:18999/v1   # URL Pi agents use (inside the Docker network)
 LLM_UPSTREAM_URL=http://host.docker.internal:11434  # URL model-relay forwards to
 LLM_CONTEXT_WINDOW=262144
+LLM_PLAN_TIMEOUT_SECS=90  # Team wizard planner timeout in the app container
 ```
 
 Pi's `models.json` and `settings.json` are generated in the `pi-agent` volume on every Herdr
@@ -118,8 +119,14 @@ modal; those overrides are stored in the app state and take precedence over `.en
   or **Save as template…** to store the current form in the backend (`POST /api/templates`).
   Creating a chat creates a Herdr workspace/tab/pane, installs the per-chat proxy token in the pane
   environment, and starts a Pi agent there via Herdr's `agent.start`.
-- **New team (👥)** — create one session with 2–16 agents in the same workspace. Give each agent a
-  title, optional name, its own system prompt, and mark exactly one as **Master / main agent**.
+- **New team (👥)** — start with the **Team wizard** or configure manually. Describe the task and
+  set a **Maximum agents** value, then click **Plan team**: the app asks the configured LLM (through
+  `model-relay`) to draft a team name, agent roster/roles/system prompts, and least-privilege
+  permissions (internet policy + allowed hosts, skills, and skill-tool execution). The proposal
+  fills the New team modal with a summary/permission chips, where you can adapt every field or
+  re-plan, then click **Confirm & create team**. The manual form creates one session with 2–16
+  agents in the same workspace. Give each agent a title, optional name, its own system prompt, and
+  mark exactly one as **Master / main agent**.
   Use the **Add member(s)** control (with a count) to append several additional member rows at once;
   remove any row before creating the team.
   Pick the skills that apply to all agents in the team (API callers can also override `skills` per
@@ -129,9 +136,13 @@ modal; those overrides are stored in the app state and take precedence over `.en
   the composer target, **double-click** a pane (or use its ⤢ button) to focus it as the main pane,
   and use **Restore layout** (or double-click again) to return to the multi-pane layout. **Drag**
   pane headers (⋮⋮) onto another pane to reorder panes; hidden panes, order and focus state are
-  persisted per team in browser localStorage. Each agent gets a team context prompt and Pi tools:
+  persisted per team in browser localStorage. Teams can be changed **on the fly**: click
+  **＋ Add agent** in the team bar to start a new member in the team workspace, or use a pane's 🗑
+  button / the chat close button to remove an agent while its teammates keep running (the oldest
+  remaining member is promoted automatically if the master is removed). Each agent gets a team
+  context prompt and Pi tools:
   - `team_message(to, text)` — send to a teammate name, `"master"`, or `"*"` broadcast.
-  - `team_roster()` — list members, roles, titles, and statuses.
+  - `team_roster()` — list the current members, roles, titles, and statuses.
   Messages arrive in the target agent's conversation as `[Team message from <name>] ...` and trigger
   the target to run; replies are sent back with `team_message`.
 - **Conversation** — messages, thinking blocks, tool calls, tool results, token usage, model, and

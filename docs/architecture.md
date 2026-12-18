@@ -95,8 +95,10 @@
   `docker/herdr-chat-skill-tools.ts` Pi extension appends a policy note and blocks bash commands
   referencing `/data/agent-skills`, `/data/skills`, or `/data/session-skills` when tools are
   disabled. Runtime directories are removed on creation rollback and chat/workspace deletion.
-- API semantics: omitted `skills` → all library skills; `[]` → none; `[ids]` → exactly those (library
-  or session-upload ids); unknown ids → 400. `allow_skill_tools` defaults to `false` per agent (for
+- API semantics: omitted `skills` or `[]` → no skills; `[ids]` → exactly those (library or
+  session-upload ids); unknown ids → 400. The UI picker starts with nothing selected and offers
+  fuzzy search plus collapsible folder groups (Skill library folders and Session uploads); library
+  skills can be deleted from the Settings modal (`DELETE /api/skills?id=...`). `allow_skill_tools` defaults to `false` per agent (for
   teams: top-level value, optionally overridden per agent). Selected ids and policy are persisted in
   `ChatMeta.skills` / `ChatMeta.allow_skill_tools` and shown on chat/team headers (skills displayed
   by basename for session uploads).
@@ -107,7 +109,38 @@
   tool. They are not a full untrusted-code sandbox: a root agent could copy a binary to `/workspace`
   and chmod it, or inspect another agent's runtime dir. For hostile skills, run each agent in its own
   container/VM or use a policy sandbox such as OpenShell/Docker Sandboxes, Landlock/seccomp wrappers,
-  or `noexec` mounts on writable locations.
+  or `noexec` mounts on writable locations; see
+  `docs/network-policy.md#sandboxing-skill-code-open-shell-seccomp-noexec-landlock`.
+
+## Templates, settings, images, and team layout
+
+- **Templates:** `Store.templates` holds `{id, name, kind, data, created_at, updated_at}`. The UI
+  builds chat/team template payloads from creation-modals and calls `POST /api/templates`
+  (upsert by kind + case-insensitive name); loading a template repopulates form fields, agent rows,
+  network policy, skill selection, and the skill-tools flag. `GET /api/templates` and
+  `DELETE /api/templates/{id}` manage the stored list.
+- **Settings:** `Store.settings` stores optional overrides for provider, model, cwd, network policy,
+  and network allowlist. `effective_defaults` merges these over `Config`/`.env` for `create_chat`,
+  `create_team`, `GET /api/settings`, and `GET /api/models`. The Settings modal also manages library
+  skills (upload via `POST /api/skills/upload?save=true`, delete via `DELETE /api/skills?id=`).
+- **Images:** `app` mounts the same `./workspace:/workspace` bind as `herdr`. User attachments
+  (`POST /api/chats/{id}/messages` with `attachments`) are base64-decoded, MIME-sniffed, size-capped
+  (8 images × 10 MB), written to `/workspace/.herdr-chat-uploads/<chat>/<group>-<i>.<ext>`, and
+  referenced in the prompt with local paths and an HTML marker. `get_messages` strips the marker and
+  injects `images` URLs served by `GET /api/chats/{id}/attachments/{group}/{index}`. Pi JSONL
+  `image` and `image_url` content blocks (for example `read` tool results) are extracted by
+  `src/pi_session.rs` into `ImageAttachmentView` entries with base64 `data`; the UI renders both
+  forms inline. Markdown images in assistant text pointing under `/workspace` (or relative paths)
+  are routed through `GET /api/chats/{id}/workspace-image?path=...`, which canonicalizes the path,
+  requires containment under the workspace root, sniffs image MIME, and caps size at 25 MB. The
+  Herdr entrypoint writes `"input": ["text","image"]` into `models.json` unless
+  `LLM_SUPPORTS_IMAGES=0`, so Pi sends image blocks to vision-capable models; text-only models still
+  receive the tool result text and the UI still displays the image.
+- **Team layout:** `web/app.js` persists `{order, hidden, maximized}` per team in localStorage
+  (`herdr-chat-team-layout`; legacy `herdr-chat-team-hidden` is migrated on load). A pane click
+  selects the composer target, double-click or the ⤢ button toggles focus (showing only that pane),
+  **Restore layout** clears `maximized`, visibility chips toggle `hidden`, and HTML5 drag-and-drop on
+  pane headers rewrites `order`. `Show all panes` clears `hidden`.
 
 ## Workspace actions
 
@@ -158,8 +191,10 @@ The extension registers two Pi tools:
 - `team_roster` → `GET /api/team/roster`.
 
 The app container joins `agentnet` in addition to `frontend` so the Herdr container can reach the
-coordinator API. The UI opens team chats in a pane grid with per-agent show/hide toggles
-(persisted in localStorage) and a shared composer targeting the selected pane.
+coordinator API. The UI opens team chats in a pane grid with per-agent show/hide toggles, a shared
+composer targeting the selected pane, double-click focus with layout **Restore**, and drag-and-drop
+reordering; `{order, hidden, maximized}` is persisted per team in browser localStorage
+(`herdr-chat-team-layout`).
 
 ## Failure handling
 

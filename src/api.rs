@@ -3,6 +3,8 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use base64::Engine as _;
+
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -14,14 +16,18 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::config::{normalize_policy_mode, Config};
+use crate::config::{normalize_allow_entry, normalize_policy_mode, Config};
 use crate::herdr::HerdrError;
-use crate::pi_session::SessionSummary;
+use crate::pi_session::{
+    extension_for_image_mime, mime_from_image_extension, normalize_image_mime, ImageAttachmentView,
+    SessionSummary,
+};
 use crate::skill_tools::{remove_agent_skills, PreparedAgentSkills};
 use crate::skill_upload::{build_template_zip, store_uploaded_skills};
 use crate::skills::{scan_skills, SkillInfo};
 use crate::state::{
-    unix_ms, write_policy_file, ChatMeta, ChatView, NetworkPolicy, TeamMeta, WorkspaceView,
+    unix_ms, write_policy_file, AgentTemplate, AttachmentFile, AttachmentGroup,
+    ChatMeta, ChatView, NetworkPolicy, Store, TeamMeta, WorkspaceView,
 };
 use crate::usage::{iso8601_from_ms, parse_usage_events};
 use crate::Shared;
@@ -36,7 +42,10 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/state", get(get_state))
         .route("/api/events", get(events))
         .route("/api/models", get(get_models))
-        .route("/api/skills", get(get_skills))
+        .route("/api/settings", get(get_settings).put(update_settings))
+        .route("/api/templates", get(get_templates).post(create_template))
+        .route("/api/templates/{id}", delete(delete_template))
+        .route("/api/skills", get(get_skills).delete(delete_skill))
         .route("/api/skills/template", get(skill_template))
         .route("/api/skills/upload", post(upload_skill))
         .route("/api/workspaces", get(get_workspaces))
@@ -56,6 +65,8 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/chats/{id}/cancel", post(cancel_chat))
         .route("/api/chats/{id}/keys", post(send_keys_chat))
         .route("/api/chats/{id}/terminal", get(get_terminal))
+        .route("/api/chats/{id}/attachments/{group}/{index}", get(get_attachment))
+        .route("/api/chats/{id}/workspace-image", get(get_workspace_image))
         .route("/api/chats/{id}/network", get(get_network))
         .route("/api/chats/{id}/network", put(update_network))
         .route("/api/network/log", get(network_log))
@@ -197,21 +208,103 @@ async fn events(State(shared): State<std::sync::Arc<Shared>>) -> impl IntoRespon
     Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-async fn get_models(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
-    Json(load_models_info(&shared.cfg))
+#[derive(Debug, Clone)]
+struct EffectiveDefaults {
+    provider: String,
+    model: String,
+    cwd: String,
+    network_policy: String,
+    network_allow: Vec<String>,
 }
 
-fn load_models_info(cfg: &Config) -> Value {
+fn effective_defaults(cfg: &Config, store: &Store) -> EffectiveDefaults {
+    let s = &store.settings;
+    let provider = s
+        .default_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&cfg.default_provider)
+        .to_string();
+    let model = s
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&cfg.default_model)
+        .to_string();
+    let cwd = s
+        .default_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| ensure_absolute_cwd(v, &cfg.default_cwd))
+        .unwrap_or_else(|| cfg.default_cwd.clone());
+    let network_policy = normalize_policy_mode(
+        s.default_network_policy
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(&cfg.default_network_policy),
+    );
+    let raw_allow = s
+        .default_network_allow
+        .clone()
+        .unwrap_or_else(|| cfg.network_default_allow.clone());
+    let mut network_allow = Vec::new();
+    for raw in raw_allow {
+        let entry = normalize_allow_entry(&raw);
+        if !entry.is_empty() && !network_allow.contains(&entry) {
+            network_allow.push(entry);
+        }
+    }
+    EffectiveDefaults {
+        provider,
+        model,
+        cwd,
+        network_policy,
+        network_allow,
+    }
+}
+
+async fn get_models(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let d = effective_defaults(&shared.cfg, &store);
+    let app_provider = store
+        .settings
+        .default_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let app_model = store
+        .settings
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    Json(load_models_info(&shared.cfg, d.provider.as_str(), d.model.as_str(), app_provider.is_some(), app_model.is_some()))
+}
+
+fn load_models_info(
+    cfg: &Config,
+    effective_provider: &str,
+    effective_model: &str,
+    provider_overridden: bool,
+    model_overridden: bool,
+) -> Value {
     let agent_dir = &cfg.pi_agent_dir;
-    let mut default_provider = cfg.default_provider.clone();
-    let mut default_model = cfg.default_model.clone();
+    let mut default_provider = effective_provider.to_string();
+    let mut default_model = effective_model.to_string();
     if let Ok(text) = std::fs::read_to_string(agent_dir.join("settings.json")) {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if let Some(p) = v.get("defaultProvider").and_then(Value::as_str) {
-                default_provider = p.to_string();
+            if !provider_overridden {
+                if let Some(p) = v.get("defaultProvider").and_then(Value::as_str) {
+                    default_provider = p.to_string();
+                }
             }
-            if let Some(m) = v.get("defaultModel").and_then(Value::as_str) {
-                default_model = m.to_string();
+            if !model_overridden {
+                if let Some(m) = v.get("defaultModel").and_then(Value::as_str) {
+                    default_model = m.to_string();
+                }
             }
         }
     }
@@ -807,6 +900,7 @@ async fn delete_workspace(
         if let Some(name) = chat.agent_name.as_deref() {
             remove_agent_skills(&shared.cfg.agent_skills_dir, name);
         }
+        let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, &chat.id));
     }
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -845,6 +939,234 @@ async fn get_skills(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value>
         "skills": skills,
         "skills_dir": shared.cfg.skills_dir.to_string_lossy(),
     }))
+}
+
+fn settings_json(cfg: &Config, store: &Store) -> Value {
+    let d = effective_defaults(cfg, store);
+    json!({
+        "defaults": {
+            "provider": d.provider,
+            "model": d.model,
+            "cwd": d.cwd,
+            "network_policy": d.network_policy,
+            "network_allow": d.network_allow,
+        },
+        "overrides": store.settings,
+        "skills_dir": cfg.skills_dir.to_string_lossy(),
+    })
+}
+
+async fn get_settings(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    Json(settings_json(&shared.cfg, &store))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SettingsDefaultsInput {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    network_policy: Option<String>,
+    #[serde(default)]
+    network_allow: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SettingsUpdateRequest {
+    #[serde(default)]
+    defaults: Option<SettingsDefaultsInput>,
+}
+
+async fn update_settings(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Json(req): Json<SettingsUpdateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = shared.cfg.clone();
+    if let Some(input) = req.defaults {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(provider) = input.provider {
+            let trimmed = provider.trim();
+            store.settings.default_provider = if trimmed.is_empty() { None } else { Some(trimmed.chars().take(120).collect()) };
+        }
+        if let Some(model) = input.model {
+            let trimmed = model.trim();
+            store.settings.default_model = if trimmed.is_empty() { None } else { Some(trimmed.chars().take(160).collect()) };
+        }
+        if let Some(cwd) = input.cwd {
+            let trimmed = cwd.trim();
+            if trimmed.is_empty() {
+                store.settings.default_cwd = None;
+            } else {
+                if !trimmed.starts_with('/') {
+                    return Err(ApiError::bad_request("default working directory must be an absolute path inside the container"));
+                }
+                store.settings.default_cwd = Some(trimmed.chars().take(400).collect());
+            }
+        }
+        if let Some(policy) = input.network_policy {
+            let trimmed = policy.trim();
+            store.settings.default_network_policy = if trimmed.is_empty() {
+                None
+            } else {
+                Some(normalize_policy_mode(trimmed))
+            };
+        }
+        if let Some(allow) = input.network_allow {
+            let mut normalized = Vec::new();
+            for raw in allow {
+                let entry = normalize_allow_entry(&raw);
+                if !entry.is_empty() && !normalized.contains(&entry) {
+                    normalized.push(entry);
+                }
+            }
+            store.settings.default_network_allow = Some(normalized);
+        }
+        store.save(&cfg.data_dir.join("state.json"));
+        return Ok(Json(settings_json(&cfg, &store)));
+    }
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Json(settings_json(&cfg, &store)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TemplatesQuery {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+fn template_kind(raw: Option<&str>) -> Result<String, ApiError> {
+    let kind = raw.unwrap_or("").trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "chat" | "team" => Ok(kind),
+        _ => Err(ApiError::bad_request("template kind must be 'chat' or 'team'")),
+    }
+}
+
+async fn get_templates(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Query(q): Query<TemplatesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let filter = match q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => Some(template_kind(Some(k))?),
+        None => None,
+    };
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let mut templates: Vec<AgentTemplate> = store
+        .templates
+        .iter()
+        .filter(|t| filter.as_deref().map(|k| t.kind == k).unwrap_or(true))
+        .cloned()
+        .collect();
+    templates.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(Json(json!({"templates": templates})))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTemplateRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    data: Option<Value>,
+}
+
+async fn create_template(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Json(req): Json<CreateTemplateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = shared.cfg.clone();
+    let name_raw = req.name.unwrap_or_default();
+    let name: String = name_raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("template name is required"));
+    }
+    let kind = template_kind(req.kind.as_deref())?;
+    let data = req
+        .data
+        .filter(|v| v.is_object())
+        .ok_or_else(|| ApiError::bad_request("template data must be a JSON object"))?;
+    let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let now = unix_ms();
+    let existing_idx = store.templates.iter().position(|t| {
+        t.kind == kind && t.name.eq_ignore_ascii_case(&name)
+    });
+    let template = if let Some(idx) = existing_idx {
+        let tpl = &mut store.templates[idx];
+        tpl.name = name;
+        tpl.data = data;
+        tpl.updated_at = now;
+        tpl.clone()
+    } else {
+        let tpl = AgentTemplate {
+            id: format!("tpl_{}", uuid::Uuid::new_v4().simple()),
+            name,
+            kind,
+            data,
+            created_at: now,
+            updated_at: now,
+        };
+        store.templates.push(tpl.clone());
+        tpl
+    };
+    store.save(&cfg.data_dir.join("state.json"));
+    Ok(Json(json!({"ok": true, "template": template})))
+}
+
+async fn delete_template(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let before = store.templates.len();
+    store.templates.retain(|t| t.id != id);
+    if store.templates.len() == before {
+        return Err(ApiError::not_found(format!("template not found: {id}")));
+    }
+    store.save(&shared.cfg.data_dir.join("state.json"));
+    Ok(Json(json!({"ok": true, "id": id})))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SkillDeleteQuery {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn delete_skill(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Query(q): Query<SkillDeleteQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let id = q.id.unwrap_or_default().trim().to_string();
+    if id.is_empty() {
+        return Err(ApiError::bad_request("query parameter 'id' is required"));
+    }
+    let skills = scan_skills(&shared.cfg.skills_dir);
+    let found = skills
+        .iter()
+        .find(|s| s.id == id || s.name == id)
+        .ok_or_else(|| ApiError::not_found(format!("skill not found in library: {id}")))?;
+    let root = std::fs::canonicalize(&shared.cfg.skills_dir)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skills_dir_error", e.to_string()))?;
+    let target = std::fs::canonicalize(&found.path)
+        .map_err(|e| ApiError::not_found(format!("skill directory not found: {e}")))?;
+    if target == root || !target.starts_with(&root) {
+        return Err(ApiError::bad_request("refusing to delete a skill outside the library"));
+    }
+    std::fs::remove_dir_all(&target)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_delete_failed", e.to_string()))?;
+    Ok(Json(json!({"ok": true, "id": found.id})))
 }
 
 async fn skill_template() -> Result<Response, ApiError> {
@@ -926,8 +1248,8 @@ async fn upload_skill(
 }
 
 /// Resolve the requested skill selection against the shared skill library.
-/// - `None` (omitted) means all available skills (skills enabled by default).
-/// - `Some([])` explicitly disables skills for the agent.
+/// - `None` (omitted) means no skills are added by default.
+/// - `Some([])` also disables skills for the agent.
 /// - `Some(ids)` restricts the agent to exactly those skill ids/names.
 fn resolve_skill_selection(
     cfg: &Config,
@@ -940,7 +1262,7 @@ fn resolve_skill_selection(
         }
     }
     match selection {
-        None => Ok(available),
+        None => Ok(Vec::new()),
         Some(selected) => {
             let mut out: Vec<SkillInfo> = Vec::new();
             for raw in selected {
@@ -1017,6 +1339,10 @@ async fn create_chat(
     Json(req): Json<CreateChatRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let cfg = shared.cfg.clone();
+    let defaults = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        effective_defaults(&cfg, &store)
+    };
     let title_raw = req
         .title
         .or(req.name)
@@ -1063,11 +1389,11 @@ async fn create_chat(
             mode: normalize_policy_mode(
                 req.network_policy
                     .as_deref()
-                    .unwrap_or(&cfg.default_network_policy),
+                    .unwrap_or(&defaults.network_policy),
             ),
             allow: req
                 .network_allow
-                .unwrap_or_else(|| cfg.network_default_allow.clone()),
+                .unwrap_or_else(|| defaults.network_allow.clone()),
         }
         .normalized()
     };
@@ -1110,12 +1436,12 @@ async fn create_chat(
         .provider
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| cfg.default_provider.clone());
+        .unwrap_or_else(|| defaults.provider.clone());
     let model = req
         .model
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| cfg.default_model.clone());
+        .unwrap_or_else(|| defaults.model.clone());
     if !provider.trim().is_empty() {
         set_env("PI_PROVIDER", provider.trim());
     }
@@ -1140,9 +1466,9 @@ async fn create_chat(
             ws.cwd
                 .clone()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| cfg.default_cwd.clone())
+                .unwrap_or_else(|| defaults.cwd.clone())
         };
-        let cwd = ensure_absolute_cwd(&cwd, &cfg.default_cwd);
+        let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
         let result = shared
             .herdr
             .create_tab(&ws.id, &cwd, &tab_label, env_json)
@@ -1156,9 +1482,9 @@ async fn create_chat(
         let cwd = if !cwd_req.is_empty() {
             cwd_req
         } else {
-            cfg.default_cwd.clone()
+            defaults.cwd.clone()
         };
-        let cwd = ensure_absolute_cwd(&cwd, &cfg.default_cwd);
+        let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
         let workspace_label = req
             .workspace_label
             .clone()
@@ -1201,6 +1527,7 @@ async fn create_chat(
                 team_role: None,
                 skills: skill_ids.clone(),
                 allow_skill_tools,
+                attachment_groups: Vec::new(),
             },
         );
         store.save(&shared.cfg.data_dir.join("state.json"));
@@ -1430,6 +1757,10 @@ async fn create_team(
     Json(req): Json<CreateTeamRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let cfg = shared.cfg.clone();
+    let defaults = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        effective_defaults(&cfg, &store)
+    };
     let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     if !view.connected {
         return Err(ApiError::new(
@@ -1478,12 +1809,12 @@ async fn create_team(
             mode: normalize_policy_mode(
                 req.network_policy
                     .as_deref()
-                    .unwrap_or(&cfg.default_network_policy),
+                    .unwrap_or(&defaults.network_policy),
             ),
             allow: req
                 .network_allow
                 .clone()
-                .unwrap_or_else(|| cfg.network_default_allow.clone()),
+                .unwrap_or_else(|| defaults.network_allow.clone()),
         }
         .normalized()
     };
@@ -1491,12 +1822,12 @@ async fn create_team(
         .provider
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| cfg.default_provider.clone());
+        .unwrap_or_else(|| defaults.provider.clone());
     let default_model = req
         .model
         .clone()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| cfg.default_model.clone());
+        .unwrap_or_else(|| defaults.model.clone());
 
     let used_names: HashSet<String> = view
         .chats
@@ -1590,14 +1921,14 @@ async fn create_team(
         .filter(|id| !id.is_empty() && *id != "__new__")
         .and_then(|id| view.workspaces.iter().find(|w| w.id == id).cloned());
     let cwd = if !cwd_req.is_empty() {
-        ensure_absolute_cwd(&cwd_req, &cfg.default_cwd)
+        ensure_absolute_cwd(&cwd_req, &defaults.cwd)
     } else if let Some(ws) = &existing_ws {
         ws.cwd
             .clone()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cfg.default_cwd.clone())
+            .unwrap_or_else(|| defaults.cwd.clone())
     } else {
-        cfg.default_cwd.clone()
+        defaults.cwd.clone()
     };
     let workspace_label = req
         .workspace_label
@@ -1708,6 +2039,7 @@ async fn create_team(
                     team_role: Some(agent.role.clone()),
                     skills: agent.skills.iter().map(|s| s.id.clone()).collect(),
                     allow_skill_tools: agent.allow_skill_tools,
+                    attachment_groups: Vec::new(),
                 },
             );
         }
@@ -2013,6 +2345,7 @@ async fn delete_chat(
     if let Some(name) = chat.agent_name.as_deref() {
         remove_agent_skills(&shared.cfg.agent_skills_dir, name);
     }
+    let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, &id));
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         let removed_team = store.chats.remove(&id).and_then(|m| m.team_id);
@@ -2033,11 +2366,20 @@ async fn get_messages(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let chat = get_chat(&shared, &id)?;
-    let (summary, messages) = if let Some(path) = chat.session_path.as_deref() {
+    let (summary, mut messages) = if let Some(path) = chat.session_path.as_deref() {
         shared.cache.messages(&PathBuf::from(path))
     } else {
         (SessionSummary::default(), Vec::new())
     };
+    let groups = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .chats
+            .get(&id)
+            .map(|m| m.attachment_groups.clone())
+            .unwrap_or_default()
+    };
+    enrich_messages_with_attachments(&mut messages, &id, &groups);
     Ok(Json(json!({
         "chat_id": id,
         "messages": messages,
@@ -2050,9 +2392,133 @@ async fn get_messages(
     })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
+struct IncomingAttachment {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    data_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct SendMessageRequest {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachments: Vec<IncomingAttachment>,
+}
+
+const MAX_IMAGE_ATTACHMENTS: usize = 8;
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis") {
+        return Some("image/avif");
+    }
+    None
+}
+
+fn decode_base64_image(raw: &str) -> Result<Vec<u8>, ApiError> {
+    let trimmed = raw.trim();
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
+        rest.split_once(',')
+            .map(|(_, data)| data)
+            .ok_or_else(|| ApiError::bad_request("invalid data URL attachment"))?
+    } else {
+        trimmed
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|_| ApiError::bad_request("attachment is not valid base64 image data"))
+}
+
+fn workspace_root(cfg: &Config) -> PathBuf {
+    PathBuf::from(&cfg.default_cwd)
+}
+
+fn chat_upload_dir(cfg: &Config, chat_id: &str) -> PathBuf {
+    workspace_root(cfg)
+        .join(".herdr-chat-uploads")
+        .join(safe_filename_part(chat_id))
+}
+
+fn image_response(bytes: Vec<u8>, mime: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = header::HeaderValue::from_str(mime) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=3600"),
+    );
+    (headers, bytes).into_response()
+}
+
+fn attachment_image_url(chat_id: &str, group_id: &str, index: usize) -> String {
+    format!(
+        "/api/chats/{}/attachments/{}/{}",
+        chat_id.replace('%', "%25"),
+        group_id,
+        index
+    )
+}
+
+fn enrich_messages_with_attachments(
+    messages: &mut [crate::pi_session::ChatMessage],
+    chat_id: &str,
+    groups: &[AttachmentGroup],
+) {
+    const PREFIX: &str = "<!-- herdr-chat-attachments:";
+    for msg in messages.iter_mut() {
+        if msg.role != "user" {
+            continue;
+        }
+        let Some(start) = msg.text.find(PREFIX) else {
+            continue;
+        };
+        let after_prefix = start + PREFIX.len();
+        let Some(rel_end) = msg.text[after_prefix..].find("-->") else {
+            continue;
+        };
+        let group_id = msg.text[after_prefix..after_prefix + rel_end].trim().to_string();
+        let end = after_prefix + rel_end + 3;
+        let before = msg.text[..start].trim_end();
+        let after = msg.text[end..].trim_start();
+        msg.text = if after.is_empty() {
+            before.to_string()
+        } else if before.is_empty() {
+            after.to_string()
+        } else {
+            format!("{before}\n{after}")
+        };
+        if let Some(group) = groups.iter().find(|g| g.id == group_id) {
+            for (idx, file) in group.files.iter().enumerate() {
+                msg.images.push(ImageAttachmentView {
+                    mime_type: file.mime.clone(),
+                    data: None,
+                    url: Some(attachment_image_url(chat_id, &group.id, idx)),
+                    name: Some(file.name.clone()),
+                });
+            }
+        }
+    }
 }
 
 async fn send_message(
@@ -2060,9 +2526,14 @@ async fn send_message(
     Path(id): Path<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let text = req.text.trim_end();
-    if text.trim().is_empty() {
+    let text = req.text.trim_end().to_string();
+    if text.trim().is_empty() && req.attachments.is_empty() {
         return Err(ApiError::bad_request("message cannot be empty"));
+    }
+    if req.attachments.len() > MAX_IMAGE_ATTACHMENTS {
+        return Err(ApiError::bad_request(format!(
+            "too many image attachments (max {MAX_IMAGE_ATTACHMENTS})"
+        )));
     }
     let chat = get_chat(&shared, &id)?;
     if chat.agent_name.is_none() && chat.agent_kind.is_none() {
@@ -2072,8 +2543,208 @@ async fn send_message(
             "No agent is running in this chat",
         ));
     }
-    let result = shared.herdr.prompt_agent(&chat.pane_id, text).await?;
-    Ok(Json(json!({"ok": true, "result": result})))
+
+    let cfg = shared.cfg.clone();
+    let group_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let upload_dir = chat_upload_dir(&cfg, &id);
+    let mut group_files: Vec<AttachmentFile> = Vec::new();
+    let mut written_paths: Vec<PathBuf> = Vec::new();
+    if !req.attachments.is_empty() {
+        std::fs::create_dir_all(&upload_dir).map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attachment_write_failed",
+                format!("failed to create attachment directory: {e}"),
+            )
+        })?;
+    }
+    for (idx, att) in req.attachments.iter().enumerate() {
+        let raw = att
+            .data_base64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::bad_request("attachment data_base64 is required"))?;
+        let bytes = decode_base64_image(raw)?;
+        if bytes.is_empty() {
+            return Err(ApiError::bad_request("attachment image is empty"));
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("attachment image is larger than {} MB", MAX_IMAGE_BYTES / (1024 * 1024)),
+            ));
+        }
+        let declared_mime = match att.mime_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => Some(
+                normalize_image_mime(m)
+                    .ok_or_else(|| ApiError::bad_request("unsupported attachment image type (jpeg, png, gif, webp, bmp, avif allowed)"))?,
+            ),
+            None => None,
+        };
+        let sniffed = sniff_image_mime(&bytes);
+        let mime = match (sniffed, declared_mime) {
+            (Some(s), _) => s.to_string(),
+            (None, Some(d)) => d,
+            (None, None) => {
+                return Err(ApiError::bad_request(
+                    "unsupported attachment image type (jpeg, png, gif, webp, bmp, avif allowed)",
+                ))
+            }
+        };
+        let ext = extension_for_image_mime(&mime);
+        let safe_chat = safe_filename_part(&id);
+        let stored_name = format!("{group_id}-{idx}.{ext}");
+        let abs_path = upload_dir.join(&stored_name);
+        std::fs::write(&abs_path, &bytes).map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "attachment_write_failed",
+                format!("failed to write attachment: {e}"),
+            )
+        })?;
+        written_paths.push(abs_path);
+        let original_name = att
+            .filename
+            .as_deref()
+            .map(|n| n.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|n| n.trim().chars().take(160).collect::<String>())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("image-{}.{}", idx + 1, ext));
+        let rel_path = format!(
+            "{}/.herdr-chat-uploads/{}/{}",
+            cfg.default_cwd.trim_end_matches('/'),
+            safe_chat,
+            stored_name
+        );
+        group_files.push(AttachmentFile {
+            name: original_name,
+            path: rel_path,
+            mime,
+        });
+    }
+
+    let mut prompt = text.trim_end().to_string();
+    if !group_files.is_empty() {
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str("[Attached image(s) — use the read tool to view these local files:]\n");
+        for file in &group_files {
+            prompt.push_str(&format!("- {} ({})\n", file.path, file.mime));
+        }
+        prompt.push_str(&format!("<!-- herdr-chat-attachments:{} -->", group_id));
+    }
+
+    let result = match shared.herdr.prompt_agent(&chat.pane_id, &prompt).await {
+        Ok(v) => v,
+        Err(err) => {
+            for path in written_paths {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(ApiError::from(err));
+        }
+    };
+
+    if !group_files.is_empty() {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = store.chats.get_mut(&id) {
+            meta.attachment_groups.push(AttachmentGroup {
+                id: group_id,
+                files: group_files.clone(),
+            });
+        }
+        store.save(&cfg.data_dir.join("state.json"));
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "result": result,
+        "attachments": group_files.len(),
+    })))
+}
+
+async fn get_attachment(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path((id, group, index)): Path<(String, String, usize)>,
+) -> Result<Response, ApiError> {
+    let groups = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .chats
+            .get(&id)
+            .map(|m| m.attachment_groups.clone())
+            .unwrap_or_default()
+    };
+    let group = groups
+        .iter()
+        .find(|g| g.id == group)
+        .ok_or_else(|| ApiError::not_found("attachment group not found"))?;
+    let file = group
+        .files
+        .get(index)
+        .ok_or_else(|| ApiError::not_found("attachment not found"))?;
+    let root = std::fs::canonicalize(workspace_root(&shared.cfg))
+        .unwrap_or_else(|_| workspace_root(&shared.cfg));
+    let path = std::fs::canonicalize(&file.path)
+        .map_err(|_| ApiError::not_found("attachment file not found"))?;
+    if !path.starts_with(&root) {
+        return Err(ApiError::bad_request("attachment path is outside the workspace"));
+    }
+    let bytes = std::fs::read(&path)
+        .map_err(|_| ApiError::not_found("attachment file not found"))?;
+    Ok(image_response(bytes, &file.mime))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WorkspaceImageQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn get_workspace_image(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<WorkspaceImageQuery>,
+) -> Result<Response, ApiError> {
+    let _chat = get_chat(&shared, &id)?;
+    let requested = q.path.unwrap_or_default().trim().to_string();
+    if requested.is_empty() || requested.contains('\0') {
+        return Err(ApiError::bad_request("query parameter 'path' is required"));
+    }
+    let root = std::fs::canonicalize(workspace_root(&shared.cfg))
+        .unwrap_or_else(|_| workspace_root(&shared.cfg));
+    let candidate = if requested.starts_with('/') {
+        PathBuf::from(&requested)
+    } else {
+        root.join(&requested)
+    };
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|_| ApiError::not_found("image file not found"))?;
+    if !canonical.starts_with(&root) {
+        return Err(ApiError::bad_request("path is outside the workspace"));
+    }
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|_| ApiError::not_found("image file not found"))?;
+    if !meta.is_file() {
+        return Err(ApiError::bad_request("path is not a regular file"));
+    }
+    if meta.len() > 25 * 1024 * 1024 {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "image is larger than 25 MB",
+        ));
+    }
+    let bytes = std::fs::read(&canonical)
+        .map_err(|_| ApiError::not_found("image file not found"))?;
+    let ext_mime = canonical
+        .to_str()
+        .and_then(mime_from_image_extension);
+    let mime = sniff_image_mime(&bytes)
+        .or(ext_mime)
+        .ok_or_else(|| ApiError::bad_request("unsupported image file type"))?;
+    Ok(image_response(bytes, mime))
 }
 
 async fn pause_chat(

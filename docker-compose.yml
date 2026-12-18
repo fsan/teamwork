@@ -61,6 +61,7 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-http://model-relay:18999/v1}
       LLM_API_KEY: ${LLM_API_KEY:-ollama}
       LLM_CONTEXT_WINDOW: ${LLM_CONTEXT_WINDOW:-262144}
+      LLM_SUPPORTS_IMAGES: ${LLM_SUPPORTS_IMAGES:-1}
       LLM_COMPAT_NO_DEVELOPER_ROLE: ${LLM_COMPAT_NO_DEVELOPER_ROLE:-1}
       LLM_COMPAT_NO_REASONING_EFFORT: ${LLM_COMPAT_NO_REASONING_EFFORT:-1}
       PI_SKIP_VERSION_CHECK: "1"
@@ -108,6 +109,7 @@ services:
     volumes:
       - herdr-run:/run/herdr
       - pi-agent:/data/pi-agent:ro
+      - ./workspace:/workspace
       - ./skills:/data/skills
       - session-skills:/data/session-skills
       - agent-skills:/data/agent-skills

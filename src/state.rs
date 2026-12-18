@@ -51,6 +51,48 @@ impl NetworkPolicy {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_network_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_network_allow: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTemplate {
+    pub id: String,
+    pub name: String,
+    /// "chat" or "team"
+    pub kind: String,
+    pub data: Value,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentFile {
+    pub name: String,
+    /// Path inside the Herdr/app shared filesystem (usually /workspace/...).
+    pub path: String,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentGroup {
+    pub id: String,
+    #[serde(default)]
+    pub files: Vec<AttachmentFile>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,6 +112,8 @@ pub struct ChatMeta {
     pub skills: Vec<String>,
     #[serde(default)]
     pub allow_skill_tools: bool,
+    #[serde(default)]
+    pub attachment_groups: Vec<AttachmentGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +134,10 @@ pub struct Store {
     pub teams: HashMap<String, TeamMeta>,
     #[serde(default)]
     pub archived_workspaces: Vec<String>,
+    #[serde(default)]
+    pub templates: Vec<AgentTemplate>,
+    #[serde(default)]
+    pub settings: AppSettings,
 }
 
 impl Store {
@@ -129,6 +177,7 @@ impl Store {
             team_role: None,
             skills: Vec::new(),
             allow_skill_tools: false,
+            attachment_groups: Vec::new(),
         };
         self.chats.insert(pane_id.to_string(), meta);
         true
@@ -351,6 +400,7 @@ pub fn build_view(
                 team_role: None,
                 skills: Vec::new(),
                 allow_skill_tools: false,
+                attachment_groups: Vec::new(),
             });
         let team = meta
             .team_id

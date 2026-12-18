@@ -10,12 +10,17 @@ control **each agent's internet access independently** through an allowlist-enfo
 
 You can also create **multi-agent teams**: one session with several Pi agents in togglable panes,
 per-agent system prompts, a designated **master/main agent**, and built-in `team_message` /
-`team_roster` tools so agents can coordinate with each other.
+`team_roster` tools so agents can coordinate with each other. Team panes can be shown/hidden,
+double-clicked to focus one pane, restored to the original layout, and reordered by drag-and-drop;
+the layout is remembered per team in the browser.
 
-Pi's **skills** are supported out of the box: skills live in `./skills/` (mounted at `/data/skills`
-in the app), can be downloaded as a template or uploaded as `.zip`/`.tar`/`.tar.gz`, and the creation
-UI lets you choose one or more skills per agent or team plus whether bundled binaries/scripts may
-execute.
+Creation modals support **saved agent and team templates**, **settings** (defaults for new agents
+and skill-library management), and **image attachments** (PNG, JPEG, GIF, WebP, BMP, AVIF) that
+both the user and agents can view in the conversation. Pi's **skills** are supported out of the box:
+skills live in `./skills/` (mounted at `/data/skills` in the app), can be downloaded as a template or
+uploaded as `.zip`/`.tar`/`.tar.gz`, and the creation UI offers a fuzzy-searchable, folder-style
+picker that starts with **no skills selected**. Each agent/team also has a flag controlling whether
+bundled skill binaries/scripts may execute.
 
 Everything runs with Docker Compose:
 
@@ -85,7 +90,11 @@ LLM_CONTEXT_WINDOW=262144
 Pi's `models.json` and `settings.json` are generated in the `pi-agent` volume on every Herdr
 container start, including provider/model/compatibility flags. For a hosted OpenAI-compatible API,
 set `LLM_UPSTREAM_URL=https://api.openai.com`, `LLM_API_KEY=...`, `LLM_MODEL=...`, and clear the
-compatibility flags as shown in `.env.example`.
+compatibility flags as shown in `.env.example`. `LLM_SUPPORTS_IMAGES` (default `1`) declares the model
+input as `["text", "image"]` so Pi sends image blocks from `read`, user attachments, and tool results
+to the model; set it to `0` for a text-only model (the UI will still display images, but the model
+cannot see them). Defaults for new agents can also be changed at runtime from the **Settings**
+modal; those overrides are stored in the app state and take precedence over `.env` defaults.
 
 ## Using the UI
 
@@ -94,28 +103,42 @@ compatibility flags as shown in `.env.example`.
   `working`, `needs input`, `ready`, and `done`.
 - **New chat (＋)** — choose an existing workspace or create a new one, working directory, provider
   and model (suggestions from `/api/models`), optional agent name, extra system prompt, the
-  **skills** to load, and the initial internet policy. Creating a chat creates a Herdr
-  workspace/tab/pane, installs the per-chat proxy token in the pane environment, and starts a Pi
-  agent there via Herdr's `agent.start`.
+  **skills** to load, and the initial internet policy. Fields start from the saved **Settings**
+  defaults (falling back to `.env`). Use the **Agent template** picker to load a saved configuration
+  or **Save as template…** to store the current form in the backend (`POST /api/templates`).
+  Creating a chat creates a Herdr workspace/tab/pane, installs the per-chat proxy token in the pane
+  environment, and starts a Pi agent there via Herdr's `agent.start`.
 - **New team (👥)** — create one session with 2–16 agents in the same workspace. Give each agent a
   title, optional name, its own system prompt, and mark exactly one as **Master / main agent**.
   Use the **Add member(s)** control (with a count) to append several additional member rows at once;
   remove any row before creating the team.
   Pick the skills that apply to all agents in the team (API callers can also override `skills` per
-  agent).
+  agent). Team templates can be saved/loaded/deleted from the same modal, capturing agent rows,
+  roles, prompts, skills, network and tool policy.
   Team chats open in a multi-pane grid with visibility toggles per agent; click a pane to make it
-  the composer target. Each agent gets a team context prompt and Pi tools:
+  the composer target, **double-click** a pane (or use its ⤢ button) to focus it as the main pane,
+  and use **Restore layout** (or double-click again) to return to the multi-pane layout. **Drag**
+  pane headers (⋮⋮) onto another pane to reorder panes; hidden panes, order and focus state are
+  persisted per team in browser localStorage. Each agent gets a team context prompt and Pi tools:
   - `team_message(to, text)` — send to a teammate name, `"master"`, or `"*"` broadcast.
   - `team_roster()` — list members, roles, titles, and statuses.
   Messages arrive in the target agent's conversation as `[Team message from <name>] ...` and trigger
   the target to run; replies are sent back with `team_message`.
 - **Conversation** — messages, thinking blocks, tool calls, tool results, token usage, model, and
   cancelled-run markers are read structurally from Pi's JSONL session file (not scraped from the
-  terminal). The terminal is only shown for live progress while working/starting or when an agent is
-  blocked.
-- **Composer** — Enter sends, Shift+Enter adds a newline. While an agent is working, messages are
-  queued/steered through Pi. **Pause** sends `Esc` (`app.interrupt`), **Cancel** sends `Esc` then
-  `Ctrl+C` to cancel and clear the prompt queue.
+  terminal). Images in user/assistant/tool messages (base64 blocks or attachment/workspace links)
+  render inline with click-to-open. Markdown image references such as `![plot](/workspace/plot.png)`
+  are fetched through the app's workspace-image endpoint. The terminal is only shown for live
+  progress while working/starting or when an agent is blocked.
+- **Composer & images** — Enter sends, Shift+Enter adds a newline. The 📎 button attaches up to 8
+  images per message (PNG/JPEG/GIF/WebP/BMP/AVIF, max 10 MB each) with thumbnail previews and remove
+  buttons. Attachments are written under `/workspace/.herdr-chat-uploads/<chat>/`, included in the
+  prompt as local paths for Pi's `read` tool, and shown inline in the conversation. While an agent
+  is working, messages are queued/steered through Pi. **Pause** sends `Esc` (`app.interrupt`),
+  **Cancel** sends `Esc` then `Ctrl+C` to cancel and clear the prompt queue.
+- **Settings (⚙)** — configure defaults for new agents/teams (provider, model, working directory,
+  internet policy and allowed hosts), download/upload the skill template, upload archives directly
+  to the skill library, inspect library skills, and delete skills from the library.
 - **Blocked agents** — when Pi waits for input (e.g. a confirmation), the banner and quick-key bar
   appear. Send `Enter`, `Esc`, arrow keys, `Tab`, `Ctrl+C`, etc. through Herdr's `agent.send_keys`,
   or open the terminal modal to see the prompt.
@@ -123,15 +146,17 @@ compatibility flags as shown in `.env.example`.
   `*.example.com`), or `Unrestricted`. Changes apply live to the running agent. The modal also shows
   the proxy activity log for that chat.
 - **Terminal** — read-only live view of the pane's recent terminal output.
-- **Skills** — each creation modal lists every skill found under `./skills` as a checklist (all
-  selected by default; use **All/None** to change quickly). Selected skill names appear in the chat
-  header and team pane header. To add a skill, create `./skills/<name>/SKILL.md` with `name` and
-  `description` YAML frontmatter (see Pi's Agent Skills format); `GET /api/skills` refreshes
-  automatically on page load and when a modal opens. You can also **Download template folder
-  (.zip)** from the modal, and **upload a `.zip`, `.tar`, or `.tar.gz` skill archive** directly in
-  the modal. By default an uploaded skill goes to a session-only volume
-  (`/data/session-skills`) and is selectable only by the agent/team being created; tick **Save to
-  library for future sessions** to save it in `./skills/<name>/` for future sessions.
+- **Skills** — each creation modal lists available skills with a **fuzzy search** box and a
+  **folder-style, collapsible tree** (Skill library folders plus Session uploads); **no skills are
+  selected by default**. Use **All shown** / **Clear** for bulk selection; selected skill names
+  appear in the chat header and team pane header. To add a skill, create
+  `./skills/<name>/SKILL.md` with `name` and `description` YAML frontmatter (see Pi's Agent Skills
+  format); `GET /api/skills` refreshes automatically on page load and when a modal opens. You can
+  also **Download template folder (.zip)** from the modal or Settings, upload a `.zip`, `.tar`, or
+  `.tar.gz` skill archive directly in the modal, or manage/delete library skills in **Settings**.
+  By default an uploaded skill goes to a session-only volume (`/data/session-skills`) and is
+  selectable only by the agent/team being created; tick **Save to library for future sessions** (or
+  upload from Settings) to save it in `./skills/<name>/` for future sessions.
 - **Skill tool execution flag** — both creation modals have **Allow executing binaries/scripts
   bundled in skills** (off by default; team flag applies to all agents, and the API also accepts a
   per-agent override). When off, the app creates a per-agent read-only runtime copy in
@@ -210,8 +235,8 @@ so coordination uses the same supported Herdr path as user chat messages.
   `--no-skills --skill /data/agent-skills/<agent-name>/<skill>` per selected skill, so its
   advertised `<available_skills>` block contains exactly the chosen skills and points at the
   runtime copy (only name/description/location are in the prompt until the model reads `SKILL.md`).
-  An omitted `skills` field in the API means all library skills; `[]` disables skills; unknown ids
-  return `400`.
+  An omitted or empty `skills` field in the API adds **no** skills; list explicit ids to enable
+  them; unknown ids return `400`.
 - Selected skill ids (library ids or session upload ids) are persisted per chat (`ChatMeta.skills`,
   exposed as `skills` on each chat in `/api/state`), along with `allow_skill_tools` (exposed on
   each chat in `/api/state`); per-agent overrides are supported for teams.
@@ -235,7 +260,37 @@ so coordination uses the same supported Herdr path as user chat messages.
   agent could still copy a binary to writable `/workspace` and chmod it, or inspect another agent's
   runtime copy; for hostile/untrusted skill code use a stronger execution sandbox (separate
   container/VM per agent such as OpenShell or Docker Sandboxes, Landlock/seccomp wrappers, or
-  `noexec` mounts on writable locations).
+  `noexec` mounts on writable locations). See `docs/network-policy.md` for a comparison of
+  SELinux, seccomp, noexec, Landlock, OpenShell, and per-agent containers.
+
+### Templates, settings, images, and team layout
+
+- **Agent/team templates** are persisted in `Store.templates` (`id`, `name`, `kind: "chat"|"team"`,
+  `data` JSON object, timestamps) via `GET/POST /api/templates` and `DELETE /api/templates/{id}`.
+  Saving with the same `kind` + case-insensitive `name` updates the existing template. The chat
+  template data stores title/cwd/provider/model/agent name/system prompt/skills/tool flag/network;
+  team templates also store the full agent rows (titles, names, prompts, master flag).
+- **Settings** live in `Store.settings` (`default_provider`, `default_model`, `default_cwd`,
+  `default_network_policy`, `default_network_allow`). `GET/PUT /api/settings` exposes effective
+  defaults (settings overrides, then `.env`/`Config` defaults) and the raw overrides. `create_chat`
+  and `create_team` read effective defaults before applying request overrides; `GET /api/models`
+  reports the effective default provider/model.
+- **Images:** the `app` container mounts the same `./workspace:/workspace` bind as `herdr`.
+  `POST /api/chats/{id}/messages` accepts optional `attachments` (`filename`, `mime_type`,
+  `data_base64`), validates allowed image MIME types by sniffing/extension, caps at 8 files × 10 MB,
+  writes them to `/workspace/.herdr-chat-uploads/<chat>/<group>-<i>.<ext>`, and appends a prompt note
+  listing the paths plus an HTML marker carrying the attachment group id. The marker is stripped
+  from displayed messages and replaced with `images` URLs served by
+  `GET /api/chats/{id}/attachments/{group}/{index}`. Pi JSONL image blocks (e.g. `read` tool results)
+  are parsed by `src/pi_session.rs` into base64 `images` on messages. Markdown image paths under
+  `/workspace` (or relative image paths) are resolved client-side to
+  `GET /api/chats/{id}/workspace-image?path=...`, which canonicalizes the path, requires it to stay
+  inside the workspace root, sniffs allowed image MIME, and caps size at 25 MB. Pi declares image
+  input via `models.json` unless `LLM_SUPPORTS_IMAGES=0`.
+- **Team layout:** the UI stores `{order, hidden, maximized}` per `team_id` in browser localStorage
+  (`herdr-chat-team-layout`, migrating the older `herdr-chat-team-hidden`). Double-click/⤢ toggles
+  the focused pane, drag-and-drop reorders `order` using HTML5 drag events, visibility chips update
+  `hidden`, and **Restore layout** clears `maximized` while preserving hidden panes and order.
 
 ### Internet access control
 

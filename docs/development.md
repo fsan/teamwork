@@ -10,8 +10,8 @@ src/
   pi_session.rs incremental Pi JSONL session parser (messages, thinking, tools, usage)
   state.rs      persisted chat metadata, policy file writer, snapshot → AppView projection
   skills.rs     SKILL.md discovery/frontmatter parser and skill metadata
-skill_upload.rs  skill archive extraction (zip/tar/tar.gz), template zip, session/library install
-skill_tools.rs   per-agent runtime skill copies, execute-bit policy, cleanup
+  skill_upload.rs  skill archive extraction (zip/tar/tar.gz), template zip, session/library install
+  skill_tools.rs   per-agent runtime skill copies, execute-bit policy, cleanup
   usage.rs      Pi JSONL token-usage extraction + ISO8601 timestamp helpers
   config.rs     environment configuration and allowlist normalization
 web/
@@ -23,6 +23,7 @@ docker/
   egress_proxy.py      token-authenticated policy-enforcing HTTP/CONNECT proxy + access log
   model_relay.py       streaming byte relay to the configured LLM upstream
   herdr-chat-team.ts   Pi extension: team system prompt + team_message/team_roster tools
+  herdr-chat-skill-tools.ts  Pi extension: skill tool policy note + bash guard
 skills/         default Pi skills (herdr, code-review, systematic-debugging, plan-first)
 Dockerfile.app / Dockerfile.herdr / Dockerfile.proxy / Dockerfile.relay
 docker-compose.yml
@@ -57,10 +58,23 @@ curl -sS -X POST -F 'file=@/tmp/my-skill.zip' 'localhost:3000/api/skills/upload?
 curl -sS -X POST -F 'file=@/tmp/my-skill.zip' 'localhost:3000/api/skills/upload?save=true'
 curl -s -X POST localhost:3000/api/chats -H 'content-type: application/json' \
   -d '{"title":"Test","skills":["code-review"],"network":{"mode":"allowlist","allow":[]}}'
-# use the returned chat_id:
+# use the returned chat_id (no skills are added when skills is omitted or []):
 curl -s -X POST localhost:3000/api/chats/<id>/messages -H 'content-type: application/json' \
   -d '{"text":"Say hello"}'
 curl -s localhost:3000/api/chats/<id>/messages
+# settings and agent/team templates:
+curl -s localhost:3000/api/settings
+curl -s -X PUT localhost:3000/api/settings -H 'content-type: application/json' \
+  -d '{"defaults":{"model":"deepseek-v4.1-flash:1214-cloud","network_policy":"allowlist","network_allow":["github.com"]}}'
+curl -s -X POST localhost:3000/api/templates -H 'content-type: application/json' \
+  -d '{"name":"Demo agent","kind":"chat","data":{"title":"Demo","skills":[],"network":{"mode":"none","allow":[]}}}'
+curl -s 'localhost:3000/api/templates?kind=chat'
+# image attachment (small base64 PNG; max 8 x 10 MB per message):
+curl -s -X POST localhost:3000/api/chats/<id>/messages -H 'content-type: application/json' \
+  -d '{"text":"Look at the attached image","attachments":[{"filename":"red.png","mime_type":"image/png","data_base64":"iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP4z8AARwzEcQCukw/x0F8jngAAAABJRU5ErkJggg=="}]}'
+curl -s localhost:3000/api/chats/<id>/messages
+# remove a library skill:
+curl -s -X DELETE 'localhost:3000/api/skills?id=my-uploaded-skill'
 ```
 
 Verify egress control from inside the Herdr container using the chat token from
@@ -88,6 +102,9 @@ docker compose exec herdr sh -lc 'curl -sS -m 5 https://example.com'
 - Pi is preconfigured with the Herdr extension and provider `models.json` under
   `/data/pi-agent`, persisted in the `pi-agent` volume. `PI_OFFLINE=1` stops automatic pi.dev
   catalogue/version network calls; the `fd` binary is preinstalled for Pi's find tool.
+- The `app` container mounts `./workspace:/workspace` (same bind as `herdr`) so uploaded image
+  attachments under `/workspace/.herdr-chat-uploads/` are readable by Pi agents and the
+  workspace-image endpoint can serve files created by agents.
 - Skills live in `./skills` (`/data/skills` in `app` only) and, for session-only uploads, in the
   `session-skills` volume (`/data/session-skills`, `app` only). At creation the app copies selected
   skills into `agent-skills:/data/agent-skills/<agent-name>/` (read-only in `herdr`) with permissions

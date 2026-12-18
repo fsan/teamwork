@@ -16,6 +16,145 @@ pub struct ToolCallView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageAttachmentView {
+    pub mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+pub const ALLOWED_IMAGE_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/avif",
+];
+
+pub fn normalize_image_mime(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mime = if lower == "image/jpg" { "image/jpeg".to_string() } else { lower };
+    if ALLOWED_IMAGE_MIMES.contains(&mime.as_str()) {
+        Some(mime)
+    } else {
+        None
+    }
+}
+
+pub fn mime_from_image_extension(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+pub fn extension_for_image_mime(mime: &str) -> &'static str {
+    match normalize_image_mime(mime).as_deref() {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/gif") => "gif",
+        Some("image/webp") => "webp",
+        Some("image/bmp") => "bmp",
+        Some("image/avif") => "avif",
+        _ => "img",
+    }
+}
+
+fn image_from_data_url(url: &str) -> Option<ImageAttachmentView> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    if !meta.to_ascii_lowercase().contains(";base64") {
+        return None;
+    }
+    let mime_raw = meta.split(';').next().unwrap_or("");
+    let mime_type = normalize_image_mime(mime_raw)?;
+    if data.is_empty() || data.len() > 24_000_000 {
+        return None;
+    }
+    Some(ImageAttachmentView {
+        mime_type,
+        data: Some(data.to_string()),
+        url: None,
+        name: None,
+    })
+}
+
+fn extract_images(content: Option<&Value>) -> Vec<ImageAttachmentView> {
+    let Some(blocks) = content.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut images = Vec::new();
+    for block in blocks {
+        let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+        match block_type {
+            "image" => {
+                let mime = block
+                    .get("mimeType")
+                    .or_else(|| block.get("mime_type"))
+                    .and_then(Value::as_str)
+                    .and_then(normalize_image_mime);
+                let data = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty() && d.len() <= 24_000_000);
+                if let (Some(mime_type), Some(data)) = (mime, data) {
+                    images.push(ImageAttachmentView {
+                        mime_type,
+                        data: Some(data.to_string()),
+                        url: None,
+                        name: block.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                    });
+                }
+            }
+            "image_url" => {
+                let url = block
+                    .get("image_url")
+                    .and_then(|v| v.get("url").or(Some(v)))
+                    .or_else(|| block.get("url"))
+                    .and_then(Value::as_str);
+                if let Some(url) = url {
+                    if url.starts_with("data:") {
+                        if let Some(mut img) = image_from_data_url(url) {
+                            img.name = block.get("name").and_then(Value::as_str).map(ToOwned::to_owned);
+                            images.push(img);
+                        }
+                    } else if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("/api/") {
+                        let mime_type = block
+                            .get("mimeType")
+                            .or_else(|| block.get("mime_type"))
+                            .and_then(Value::as_str)
+                            .and_then(normalize_image_mime)
+                            .unwrap_or_else(|| "image/png".to_string());
+                        images.push(ImageAttachmentView {
+                            mime_type,
+                            data: None,
+                            url: Some(url.to_string()),
+                            name: block.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    images
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     /// user | assistant | tool | system
@@ -30,6 +169,8 @@ pub struct ChatMessage {
     pub thinking: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachmentView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -299,6 +440,7 @@ fn ingest_line(value: &Value, entry: &mut CachedSession) {
                         text,
                         thinking: None,
                         tool_calls: Vec::new(),
+                        images: extract_images(msg.get("content")),
                         tool_call_id: None,
                         tool_name: None,
                         is_error: false,
@@ -342,6 +484,7 @@ fn ingest_line(value: &Value, entry: &mut CachedSession) {
                         text,
                         thinking,
                         tool_calls,
+                        images: extract_images(msg.get("content")),
                         tool_call_id: None,
                         tool_name: None,
                         is_error: false,
@@ -366,6 +509,7 @@ fn ingest_line(value: &Value, entry: &mut CachedSession) {
                         text,
                         thinking: None,
                         tool_calls: Vec::new(),
+                        images: extract_images(msg.get("content")),
                         tool_call_id: msg
                             .get("toolCallId")
                             .and_then(Value::as_str)
@@ -395,6 +539,7 @@ fn ingest_line(value: &Value, entry: &mut CachedSession) {
                             text,
                             thinking: None,
                             tool_calls: Vec::new(),
+                            images: extract_images(msg.get("content")),
                             tool_call_id: None,
                             tool_name: None,
                             is_error: false,
@@ -424,6 +569,7 @@ fn ingest_line(value: &Value, entry: &mut CachedSession) {
                 text,
                 thinking: None,
                 tool_calls: Vec::new(),
+                images: Vec::new(),
                 tool_call_id: None,
                 tool_name: None,
                 is_error: false,

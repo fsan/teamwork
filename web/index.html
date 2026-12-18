@@ -20,6 +20,7 @@
           </div>
         </div>
         <div class="sidebar-actions">
+          <button id="settingsBtn" class="btn ghost icon-btn" title="Settings and skills" aria-label="Settings">⚙</button>
           <button id="newTeamBtn" class="btn ghost icon-btn" title="New agent team" aria-label="New agent team">👥</button>
           <button id="newChatBtn" class="btn primary icon-btn" title="New agent chat" aria-label="New agent chat">＋</button>
         </div>
@@ -102,7 +103,12 @@
         </div>
 
         <form id="composer" class="composer">
+          <div id="attachPreview" class="attach-preview hidden"></div>
           <div class="composer-box">
+            <label class="btn ghost icon-btn attach-btn" title="Attach image(s)">
+              <input id="imageInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,image/avif" multiple hidden>
+              📎
+            </label>
             <textarea id="messageInput" rows="1" placeholder="Write a message…" autocomplete="off"></textarea>
             <div class="composer-side">
               <button type="button" id="pauseBtn" class="btn subtle hidden" title="Stop the current run (Esc)">⏸ Pause</button>
@@ -124,6 +130,15 @@
         <button class="btn ghost icon-btn modal-close" data-close="newTeamModal">×</button>
       </header>
       <form id="newTeamForm" class="modal-body">
+        <div class="template-bar">
+          <label class="field template-field">
+            <span>Agent team template</span>
+            <select id="ntTemplateSelect"><option value="">— No template —</option></select>
+          </label>
+          <button type="button" id="ntTemplateLoad" class="btn ghost small">Load</button>
+          <button type="button" id="ntTemplateSave" class="btn ghost small">Save as template…</button>
+          <button type="button" id="ntTemplateDelete" class="btn ghost small danger">Delete</button>
+        </div>
         <label class="field">
           <span>Team / session name</span>
           <input id="ntName" name="name" required maxlength="80" placeholder="e.g. Ship the landing page" autocomplete="off">
@@ -213,6 +228,15 @@
         <button class="btn ghost icon-btn modal-close" data-close="newChatModal">×</button>
       </header>
       <form id="newChatForm" class="modal-body">
+        <div class="template-bar">
+          <label class="field template-field">
+            <span>Agent template</span>
+            <select id="ncTemplateSelect"><option value="">— No template —</option></select>
+          </label>
+          <button type="button" id="ncTemplateLoad" class="btn ghost small">Load</button>
+          <button type="button" id="ncTemplateSave" class="btn ghost small">Save as template…</button>
+          <button type="button" id="ncTemplateDelete" class="btn ghost small danger">Delete</button>
+        </div>
         <label class="field">
           <span>Chat title</span>
           <input id="ncTitle" name="title" required maxlength="80" placeholder="e.g. Build the landing page" autocomplete="off">
@@ -446,6 +470,69 @@
             <tbody id="usageSeriesBody"><tr><td colspan="7" class="muted">No usage in this range</td></tr></tbody>
           </table>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings modal -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal wide">
+      <header class="modal-head">
+        <h3 id="settingsTitle">Settings</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="settingsModal">×</button>
+      </header>
+      <div class="modal-body">
+        <form id="settingsForm" class="settings-form">
+          <div class="section-title-row"><h4>Defaults for new agents and teams</h4></div>
+          <div class="field-row">
+            <label class="field">
+              <span>Provider</span>
+              <input id="settingsProvider" list="providerList" placeholder="ollama" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Model</span>
+              <input id="settingsModel" list="modelList" placeholder="model-id" autocomplete="off">
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Default working directory</span>
+              <input id="settingsCwd" placeholder="/workspace" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Default internet access</span>
+              <select id="settingsNetworkPolicy">
+                <option value="allowlist">Allowlist (recommended)</option>
+                <option value="none">No internet</option>
+                <option value="unrestricted">Unrestricted</option>
+              </select>
+            </label>
+          </div>
+          <label class="field" id="settingsAllowWrap">
+            <span>Default allowed hosts</span>
+            <textarea id="settingsAllow" rows="2" placeholder="github.com, npmjs.org, pypi.org"></textarea>
+            <small class="help">Leave a field empty to fall back to the container environment defaults.</small>
+          </label>
+          <div class="settings-form-actions">
+            <button type="submit" id="settingsSaveBtn" class="btn primary">Save defaults</button>
+          </div>
+        </form>
+        <div class="section-title-row">
+          <h4>Skill library</h4>
+          <span class="muted">Available to new agents and teams</span>
+        </div>
+        <div class="settings-skill-actions">
+          <a class="skill-template-link" href="/api/skills/template" download="skill-template.zip">⬇ Download skill template (.zip)</a>
+          <label class="btn ghost small skill-upload-btn">⬆ Upload skill archive
+            <input id="settingsSkillUpload" type="file" accept=".zip,.tar,.tar.gz,.tgz,application/zip,application/gzip,application/x-tar" hidden>
+          </label>
+          <span id="settingsSkillStatus" class="muted skill-upload-status"></span>
+        </div>
+        <div id="settingsSkillsList" class="settings-skills-list"><span class="skill-empty">Loading skills…</span></div>
+        <div id="settingsError" class="form-error hidden"></div>
+        <footer class="modal-foot">
+          <button type="button" class="btn ghost modal-close" data-close="settingsModal">Close</button>
+        </footer>
       </div>
     </div>
   </div>

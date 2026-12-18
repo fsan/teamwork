@@ -26,12 +26,14 @@ try:
     context = int(os.environ.get("LLM_CONTEXT_WINDOW", "262144"))
 except ValueError:
     context = 262144
+supports_images = os.environ.get("LLM_SUPPORTS_IMAGES", "1") != "0"
 models = []
 if model:
     models.append({
         "id": model,
         "name": f"{provider} ({model})",
         "contextWindow": context,
+        "input": ["text", "image"] if supports_images else ["text"],
     })
 compat = {}
 if os.environ.get("LLM_COMPAT_NO_DEVELOPER_ROLE", "1") == "1":

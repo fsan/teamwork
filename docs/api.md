@@ -43,7 +43,53 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   models:[{id, name}]}], network_backend}`.
 - `GET /api/skills` → `{skills:[{id, name, description, path}], skills_dir}`. Library skills are
   discovered recursively from `SKILLS_DIR` (`/data/skills`, bind-mounted from `./skills`); `path` is the skill
-  directory inside the shared mount.
+  directory inside the shared mount. Session-only uploaded skills are not listed here.
+- `DELETE /api/skills?id=<id>` → removes a library skill directory from `SKILLS_DIR` and returns
+  `{ok, id}`. Only skills currently returned by `GET /api/skills` can be deleted; the path is
+  canonicalized and must stay inside `SKILLS_DIR` (otherwise `400`); unknown ids return `404`.
+  Existing chats keep their per-agent runtime copies.
+
+### Settings and templates
+
+- `GET /api/settings` → effective defaults and stored overrides:
+  ```json
+  {
+    "defaults": {
+      "provider": "ollama",
+      "model": "deepseek-v4.1-flash:1214-cloud",
+      "cwd": "/workspace",
+      "network_policy": "allowlist",
+      "network_allow": []
+    },
+    "overrides": {
+      "default_provider": "ollama",
+      "default_model": "deepseek-v4.1-flash:1214-cloud",
+      "default_cwd": "/workspace",
+      "default_network_policy": "allowlist",
+      "default_network_allow": ["github.com"]
+    },
+    "skills_dir": "/data/skills"
+  }
+  ```
+  `defaults` is the effective value used for new chats/teams (`overrides` when set, otherwise the
+  server's `Config`/`.env` defaults); `overrides` contains only the stored app-state fields.
+- `PUT /api/settings` body `{"defaults": {"provider": "...", "model": "...", "cwd": "/workspace",
+  "network_policy": "allowlist", "network_allow": ["github.com"]}}` (all fields optional; omitted
+  fields are unchanged). Empty provider/model/cwd/network_policy strings clear that override so the
+  environment default applies again; `cwd` must be absolute; `network_allow` is normalized and
+  de-duplicated. Returns the same shape as `GET /api/settings`.
+- `GET /api/templates?kind=chat|team` → `{templates:[{id, name, kind, data, created_at,
+  updated_at}]}` sorted by most recently updated. `kind` is optional; without it all templates are
+  returned.
+- `POST /api/templates` body `{"name": "My team", "kind": "team", "data": {...}}`. `name` is
+  required (max 80 chars), `kind` must be `"chat"` or `"team"`, and `data` must be a JSON object.
+  Saving an existing `(kind, name)` case-insensitively updates its `data` and `updated_at` in place;
+  otherwise a new `tpl_<uuid>` is created. Returns `{ok, template}`.
+  - Chat template `data` (stored by the UI): `title, cwd, provider, model, agent_name,
+    system_prompt, skills, allow_skill_tools, network:{mode, allow}`.
+  - Team template `data`: `name, cwd, provider, model, network, skills, allow_skill_tools,
+    agents:[{title, agent_name, system_prompt, is_master}]`.
+- `DELETE /api/templates/{id}` → deletes a template and returns `{ok, id}`; `404` if not found.
 - `GET /api/workspaces` → `{workspaces: WorkspaceView[]}`. Each workspace includes `archived: bool`.
 - `GET /api/workspaces/{id}/usage?from_ms=&to_ms=&bucket_ms=` → workspace token analytics:
   `{workspace, generated_at, from_ms, to_ms, bucket_ms, totals:{tokens,input,output,cache_read,
@@ -121,10 +167,12 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
 - Omit/empty `workspace_id` (or `"__new__"`) to create a new workspace; otherwise a tab is added to
   the existing workspace. `cwd` must be absolute or is resolved under `/workspace`.
 - `agent_name` is slugified (`[a-z0-9-]`), made unique against existing agents.
-- `provider`/`model` default to server config; `system_prompt` is appended to Pi's prompt.
-- `skills`: omit to load **all** discovered library skills; `[]` disables skills (`--no-skills`); a
-  non-empty list of library ids/names or uploaded session skill ids (`<upload_id>/<folder>`)
-  restricts the agent to exactly those skills. Unknown ids return `400`.
+- `provider`/`model`/`cwd` and the network policy default to the effective app **Settings**
+  (`GET /api/settings`), falling back to the server's `Config`/`.env`; `system_prompt` is appended
+  to Pi's prompt.
+- `skills`: omitted or `[]` adds **no** skills (`--no-skills`); a non-empty list of library
+  ids/names or uploaded session skill ids (`<upload_id>/<folder>`) restricts the agent to exactly
+  those skills. Unknown ids return `400`.
 - `allow_skill_tools` (boolean, default `false`): controls whether binaries/scripts bundled in the
   selected skills may execute. The app prepares per-agent runtime copies under
   `/data/agent-skills/<agent-name>/<skill>/` and passes those paths to Pi via `--skill`. When
@@ -166,8 +214,11 @@ Create a multi-agent session in one workspace. Body:
 - 2–16 agents required; exactly one `is_master: true` (if none, the first agent becomes master; more
   than one returns 400).
 - Each agent can override `provider`/`model`; otherwise team defaults are used.
-- `skills` at the top level applies to all agents (same semantics as `POST /api/chats`); an agent's
-  own `skills` array overrides it for that agent. The response includes `skills` per agent.
+- `provider`/`model`/`cwd` and network defaults come from effective **Settings** unless provided
+  on the request.
+- `skills` at the top level applies to all agents (same semantics as `POST /api/chats`: omitted/`[]`
+  means no skills); an agent's own `skills` array overrides it for that agent. The response includes
+  `skills` per agent.
 - `allow_skill_tools` at the top level applies to all agents (default `false`); an agent's own
   `allow_skill_tools` overrides it for that agent. Each agent gets its own runtime skill copy under
   `/data/agent-skills/<agent-name>/` with that agent's execution policy. The response includes
@@ -209,8 +260,9 @@ These endpoints use the shared team token injected as `HERDR_TEAM_TOKEN`; client
   per chat inside a single shared `herdr` container. The permission stripping, read-only mount,
   hidden originals, and Pi bash guard are practical app-level controls, but a determined root agent
   could still copy a binary to `/workspace` and chmod it, or inspect another agent's runtime copy.
-  For untrusted/hostile skills use a real execution boundary (per-agent container/VM such as
-  OpenShell or Docker Sandboxes, Landlock/seccomp wrappers, or noexec writable mounts).
+  For untrusted/hostile skills use a real execution boundary. See
+  `docs/network-policy.md#sandboxing-skill-code-open-shell-seccomp-noexec-landlock` for a comparison
+  of OpenShell, seccomp, noexec, Landlock, and per-agent containers.
 
 ### Other chat actions
 
@@ -225,15 +277,29 @@ These endpoints use the shared team token injected as `HERDR_TEAM_TOKEN`; client
     "timestamp": "2026-12-18T13:34:06.411Z", "timestamp_ms": 1766064846411,
     "text": "Hello", "thinking": "optional", 
     "tool_calls": [{"id":"...","name":"bash","arguments":"{...}"}],
+    "images": [{"mime_type":"image/png", "url":"/api/chats/.../attachments/.../0", "name":"red.png"}],
     "tool_call_id": "optional", "tool_name": "optional", "is_error": false,
     "model": "ollama/model", "usage": "↑1246 ↓121 · 1623 tok",
     "stop_reason": "stop"
   }
   ```
   Roles: `user`, `assistant`, `tool`, `system`. Tool messages include the tool name, error flag, and
-  output in `text`.
-- `POST /api/chats/{id}/messages` body `{text}` → calls Herdr `agent.prompt`. May return 409
-  `agent_blocked` if Pi is waiting for input.
+  output in `text`. `images` is omitted when empty; each entry has `mime_type` plus either
+  `data` (base64 image block from Pi's session, e.g. a `read` tool result) or `url` (user upload
+  served by the attachment endpoint). User attachment markers embedded in the prompt are removed
+  from `text` and replaced with attachment `images`.
+- `POST /api/chats/{id}/messages` body `{text, attachments?}` → calls Herdr `agent.prompt`. May
+  return 409 `agent_blocked` if Pi is waiting for input. `text` may be empty when `attachments` is
+  non-empty. Each attachment is `{filename, mime_type, data_base64}`; up to 8 images per message,
+  max 10 MB decoded each, MIME restricted to PNG/JPEG/GIF/WebP/BMP/AVIF (sniffed and validated). Files
+  are stored under `/workspace/.herdr-chat-uploads/<chat>/` and the prompt includes their absolute
+  paths for Pi's `read` tool plus an internal HTML marker. Response adds `attachments: <count>`.
+  Invalid base64/MIME returns `400`; oversized returns `413`.
+- `GET /api/chats/{id}/attachments/{group}/{index}` → streams the stored image with its
+  `Content-Type` and `Cache-Control: private, max-age=3600`.
+- `GET /api/chats/{id}/workspace-image?path=/workspace/file.png` → serves an image from inside the
+  workspace root for markdown image rendering. The path is canonicalized and must remain under the
+  workspace (`400` otherwise); missing/non-image files return `404`/`400`; size cap 25 MB (`413`).
 - `POST /api/chats/{id}/pause` → `agent.send_keys ["esc"]`.
 - `POST /api/chats/{id}/cancel` → `agent.send_keys ["esc"]`, 250 ms wait, `agent.send_keys
   ["ctrl+c"]`.

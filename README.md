@@ -567,21 +567,19 @@ containers are tiny Python scripts in `docker/`.
   `stormo-sandbox` launcher (`docker/landlock-exec.c`, invoked by the `pi` wrapper in the `herdr`
   image) that applies a Landlock filesystem allow-list and a companion seccomp filter. Inside the
   existing `herdr` container (no extra containers), an agent can:
-  - read/list the shared `/workspace` tree (so commands like `ls /workspace`, `find`, and `git`
-    work across parent paths),
-  - read/write/execute inside its Herdr workspace's working-directory subtree
-    (`STORMO_SANDBOX_ROOT`; the write isolation boundary), plus its actual launch cwd when that is
-    a different subdirectory of `/workspace` (self-healing against stale roots),
+  - read/write/execute the shared `/workspace` tree (so agents can always work in their workspace,
+    shared upload dirs, and parent paths even if a workspace id was reused or a directory was
+    recreated),
+  - read/write/execute `/tmp` (many CLI tools hard-code it instead of honoring `TMPDIR`),
   - read/write its own private Pi state under `/data/agent-state/<agent>` (sessions, `HOME`,
     `TMPDIR`, `models.json`, settings, extensions),
   - read its own runtime skill copy under `/data/agent-skills/<agent>` (execute only when that
-    skill's tools are enabled), read the shared `/data/agent-skills` tree read-only (for
-    diagnostics/metadata; other agents' skill scripts are not executable), and read its own chat
-    upload directory.
-  Other workspaces are read-only: writes and execution outside this agent's cwd subtree return
-  `EACCES`, as do other agents' private state and sessions. If Herdr launches an agent in a
-  directory other than its recorded root, that actual cwd is also made writable (including
-  `/workspace` itself) so stale workspace roots cannot wedge an agent.
+    skill's tools are enabled) and read the shared `/data/agent-skills` tree read-only (for
+    diagnostics/metadata; other agents' skill scripts are not executable).
+  Other agents' private state and sessions remain denied (`EACCES`). Workspace roots are still
+  recorded and used in the launch log, but workspace write isolation between agents is not enforced
+  because all agents share the mounted `/workspace` tree; use separate Stormo stacks/containers if
+  you need hard write isolation.
   A team shares its team workspace root, so teammates can still collaborate on the same files, while
   a different workspace/team cannot modify them **as long as they use distinct cwd subtrees** (for
   example `/workspace/project-a` and `/workspace/project-b`). Workspaces that share the same cwd

@@ -75,7 +75,7 @@
 #define DEV_RIGHTS                                                          \
     (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
 
-#define STORMO_SANDBOX_VERSION "5"
+#define STORMO_SANDBOX_VERSION "6"
 
 static int verbose = 0;
 static FILE *diag_file = NULL;
@@ -139,7 +139,7 @@ static int add_path_rule(int ruleset_fd, const char *path, uint64_t rights,
 
 static int apply_landlock(const char *root, const char *agent_dir,
                           const char *skill_dir, int skill_exec,
-                          const char *upload_dir, const char *cwd) {
+                          const char *upload_dir) {
     long abi = syscall(__NR_landlock_create_ruleset, NULL, 0,
                        LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1) {
@@ -188,33 +188,15 @@ static int apply_landlock(const char *root, const char *agent_dir,
         return -1;
     }
 
-    // The shared workspace mount is readable (list/read) even when the agent's
-    // own sandbox root is a subdirectory, so commands like `ls /workspace`,
-    // `find`, and `git` can inspect parent paths. Writes and execution remain
-    // confined to this agent's workspace subtree above. Add the rule whenever
-    // the root is not `/workspace` itself so a mismatched/legacy root cannot
-    // hide the shared workspace tree.
+    // The entire shared `/workspace` bind mount is writable/executable for
+    // agents. Workspace roots can become stale after Herdr reuses workspace
+    // ids or after a directory is recreated; making the whole mounted tree
+    // usable guarantees agents can always work in their team workspace while
+    // private state and skill copies stay isolated below.
     if (strcmp(root, "/workspace") != 0) {
         if (add_path_rule(ruleset_fd, "/workspace",
-                          LANDLOCK_ACCESS_FS_READ_FILE |
-                              LANDLOCK_ACCESS_FS_READ_DIR,
-                          1, "r-- (workspace tree)") != 0) {
-            close(ruleset_fd);
-            return -1;
-        }
-    }
-
-    // If Herdr launched the agent in a directory that differs from
-    // STORMO_SANDBOX_ROOT (for example a stale root left over from a reused
-    // workspace id), also allow its actual working directory. This self-heals
-    // launches where the configured root is stale; if the process really was
-    // launched in `/workspace` itself, that becomes writable so the agent can
-    // still do its work.
-    if (cwd && *cwd && strcmp(cwd, root) != 0 &&
-        (strcmp(cwd, "/workspace") == 0 || strncmp(cwd, "/workspace/", 11) == 0)) {
-        if (add_path_rule(ruleset_fd, cwd,
-                          write_dir | LANDLOCK_ACCESS_FS_EXECUTE, 1,
-                          "rwx (cwd)") != 0) {
+                          write_dir | LANDLOCK_ACCESS_FS_EXECUTE,
+                          1, "rwx (workspace tree)") != 0) {
             close(ruleset_fd);
             return -1;
         }
@@ -253,13 +235,12 @@ static int apply_landlock(const char *root, const char *agent_dir,
         }
     }
 
-    // Chat uploads live under the shared workspace root but outside a project
-    // cwd, so expose only this chat's upload directory read-only.
+    // Chat uploads live under the shared workspace root. Keep an explicit
+    // read/write rule for custom upload locations as well.
     if (upload_dir && *upload_dir) {
         if (add_path_rule(ruleset_fd, upload_dir,
-                          LANDLOCK_ACCESS_FS_READ_FILE |
-                              LANDLOCK_ACCESS_FS_READ_DIR,
-                          1, "r--") != 0) {
+                          write_dir | LANDLOCK_ACCESS_FS_EXECUTE,
+                          1, "rwx") != 0) {
             close(ruleset_fd);
             return -1;
         }
@@ -288,6 +269,15 @@ static int apply_landlock(const char *root, const char *agent_dir,
             close(ruleset_fd);
             return -1;
         }
+    }
+
+    // Many CLI tools hard-code /tmp instead of honoring TMPDIR; keep it
+    // writable so builds and helpers do not fail with EACCES.
+    if (add_path_rule(ruleset_fd, "/tmp",
+                      write_dir | LANDLOCK_ACCESS_FS_EXECUTE, 1, "rwx (tmp)") !=
+        0) {
+        close(ruleset_fd);
+        return -1;
     }
 
     // Essential devices.
@@ -336,6 +326,56 @@ static int apply_landlock(const char *root, const char *agent_dir,
                 abi, root);
     }
     return 0;
+}
+
+static void log_selftest(const char *cwd) {
+    if (!diag_file) {
+        return;
+    }
+    int fd = open("/workspace", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        fprintf(diag_file, "selftest workspace_read=ok\n");
+    } else {
+        fprintf(diag_file, "selftest workspace_read=error:%s\n",
+                strerror(errno));
+    }
+    fd = open("/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        fprintf(diag_file, "selftest tmp_read=ok\n");
+    } else {
+        fprintf(diag_file, "selftest tmp_read=error:%s\n", strerror(errno));
+    }
+    if (cwd && *cwd) {
+        char probe[4224];
+        snprintf(probe, sizeof(probe), "%s/.stormo-sandbox-probe-%d", cwd,
+                 (int)getpid());
+        int pfd = open(probe, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (pfd >= 0) {
+            const char ok[] = "ok\n";
+            (void)write(pfd, ok, sizeof(ok) - 1);
+            close(pfd);
+            unlink(probe);
+            fprintf(diag_file, "selftest workspace_write=ok\n");
+        } else {
+            fprintf(diag_file, "selftest workspace_write=error:%s\n",
+                    strerror(errno));
+        }
+        char tprobe[128];
+        snprintf(tprobe, sizeof(tprobe), "/tmp/.stormo-sandbox-probe-%d",
+                 (int)getpid());
+        pfd = open(tprobe, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (pfd >= 0) {
+            close(pfd);
+            unlink(tprobe);
+            fprintf(diag_file, "selftest tmp_write=ok\n");
+        } else {
+            fprintf(diag_file, "selftest tmp_write=error:%s\n",
+                    strerror(errno));
+        }
+    }
+    fflush(diag_file);
 }
 
 static int apply_seccomp(void) {
@@ -596,14 +636,14 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (apply_landlock(root, agent_dir, skill_dir, skill_exec, upload_dir,
-                       current_cwd) != 0) {
+    if (apply_landlock(root, agent_dir, skill_dir, skill_exec, upload_dir) != 0) {
         if (diag_file) {
             fclose(diag_file);
             diag_file = NULL;
         }
         return 126;
     }
+    log_selftest(current_cwd);
     if (diag_file) {
         fclose(diag_file);
         diag_file = NULL;

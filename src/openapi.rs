@@ -480,6 +480,23 @@ pub fn spec() -> Value {
                     }
                 }
             },
+            "/api/chats/{id}/usage": {
+                "get": {
+                    "tags": ["Chats"],
+                    "summary": "Agent-scoped token usage analytics",
+                    "description": "Returns token usage only for this agent/chat; includes the same totals, agents, series, and events shape as workspace usage.",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "from_ms", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "to_ms", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "bucket_ms", "in": "query", "schema": { "type": "integer" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Agent usage totals, agent row, series, and events", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
             "/api/chats/{id}/pause": {
                 "post": {
                     "tags": ["Chats"],
@@ -853,6 +870,23 @@ pub fn spec() -> Value {
                     }
                 }
             },
+            "/api/teams/{id}/usage": {
+                "get": {
+                    "tags": ["Teams"],
+                    "summary": "Team-scoped token usage analytics",
+                    "description": "Aggregates token usage only for agents belonging to this team; includes the same totals, agents, series, and events shape as workspace usage.",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "from_ms", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "to_ms", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "bucket_ms", "in": "query", "schema": { "type": "integer" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Team usage totals, agents, series, and events", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
             "/api/teams/{id}/pause": {
                 "post": {
                     "tags": ["Teams"],
@@ -1011,7 +1045,8 @@ pub fn spec() -> Value {
             "/api/workspaces/{id}/usage": {
                 "get": {
                     "tags": ["Workspaces"],
-                    "summary": "Token usage analytics",
+                    "summary": "Workspace token usage analytics",
+                    "description": "Aggregates token usage for every agent in the workspace, plus separate per-team and standalone breakdowns so workspace, team, and agent scopes can be inspected independently.",
                     "parameters": [
                         { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "from_ms", "in": "query", "schema": { "type": "integer" } },
@@ -1368,10 +1403,12 @@ mod tests {
             "/api/chats",
             "/api/chats/{id}/events",
             "/api/chats/{id}/messages",
+            "/api/chats/{id}/usage",
             "/api/chats/{id}/pause",
             "/api/chats/{id}/resume",
             "/api/teams",
             "/api/teams/plan",
+            "/api/teams/{id}/usage",
             "/api/teams/{id}/pause",
             "/api/teams/{id}/resume",
             "/api/teams/{id}/agents",

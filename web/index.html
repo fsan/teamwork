@@ -580,6 +580,7 @@
               <option value="30d">Last 30 days</option>
             </select>
           </label>
+          <button type="button" id="usageBackBtn" class="btn ghost small hidden">← Workspace usage</button>
           <button type="button" id="usageRefreshBtn" class="btn ghost small">↻ Refresh</button>
           <span class="usage-toolbar-spacer"></span>
           <button type="button" id="usageExportCsv" class="btn ghost small">⬇ Export CSV</button>
@@ -593,13 +594,24 @@
         </div>
         <div id="usagePlot" class="usage-plot"></div>
         <div id="usageLegend" class="usage-legend"></div>
-        <div class="section-title-row"><h4>Per agent</h4></div>
+        <div id="usageTeamsSection" class="hidden">
+          <div class="section-title-row"><h4>Per team</h4><span class="muted">Select a team to scope the usage stats</span></div>
+          <div class="log-table-wrap usage-table-wrap">
+            <table class="log-table usage-table">
+              <thead>
+                <tr><th>Team</th><th class="num">Agents</th><th class="num">Req</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Cache write</th><th class="num">Total tokens</th></tr>
+              </thead>
+              <tbody id="usageTeamsBody"><tr><td colspan="8" class="muted">No teams</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="section-title-row"><h4 id="usageAgentsTitle">Per agent</h4><span id="usageAgentsHint" class="muted">Select an agent to scope the usage stats</span></div>
         <div class="log-table-wrap usage-table-wrap">
           <table class="log-table usage-table">
             <thead>
-              <tr><th>Agent</th><th>Status</th><th class="num">Req</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Cache write</th><th class="num">Total tokens</th></tr>
+              <tr><th>Agent</th><th>Team</th><th>Status</th><th class="num">Req</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Cache write</th><th class="num">Total tokens</th></tr>
             </thead>
-            <tbody id="usageAgentsBody"><tr><td colspan="8" class="muted">No agents</td></tr></tbody>
+            <tbody id="usageAgentsBody"><tr><td colspan="9" class="muted">No agents</td></tr></tbody>
           </table>
         </div>
         <div class="section-title-row"><h4>Usage buckets</h4><span class="muted">Export CSV contains this table</span></div>

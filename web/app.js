@@ -177,6 +177,7 @@
     usageModal: $('usageModal'),
     usageTitle: $('usageTitle'),
     usageRange: $('usageRange'),
+    usageBackBtn: $('usageBackBtn'),
     usageRefreshBtn: $('usageRefreshBtn'),
     usageExportCsv: $('usageExportCsv'),
     usageExportJson: $('usageExportJson'),
@@ -185,6 +186,10 @@
     usagePlot: $('usagePlot'),
     usagePlotMeta: $('usagePlotMeta'),
     usageLegend: $('usageLegend'),
+    usageTeamsSection: $('usageTeamsSection'),
+    usageTeamsBody: $('usageTeamsBody'),
+    usageAgentsTitle: $('usageAgentsTitle'),
+    usageAgentsHint: $('usageAgentsHint'),
     usageAgentsBody: $('usageAgentsBody'),
     usageSeriesBody: $('usageSeriesBody'),
     settingsModal: $('settingsModal'),
@@ -284,8 +289,9 @@
   let chatModalEditingId = null;
   let teamModalMode = 'create';
   let teamModalEditingId = null;
-  let usageWorkspaceId = null;
+  let usageTarget = null; // { workspaceId, scope: 'workspace'|'team'|'agent', id }
   let usageData = null;
+  let usageRequestSeq = 0;
   let filesChatId = null;
   let filesPath = '';
   let filesData = null;
@@ -3006,9 +3012,10 @@
     contextMenuChatWorkspaceId = null;
   }
 
-  function workspaceActionItemsHtml(ws) {
+  function workspaceActionItemsHtml(ws, opts = {}) {
+    const includeUsage = opts.includeUsage !== false;
     return `
-      <button type="button" class="context-menu-item" data-ws-action="usage">📊 <span>Token usage &amp; plot</span></button>
+      ${includeUsage ? '<button type="button" class="context-menu-item" data-ws-action="usage">📊 <span>Token usage &amp; plot</span></button>' : ''}
       <button type="button" class="context-menu-item" data-ws-action="download-md">⬇ <span>Download conversations (.md)</span></button>
       <button type="button" class="context-menu-item" data-ws-action="download-json">⬇ <span>Download conversations (.json)</span></button>
       <div class="context-menu-sep"></div>
@@ -3035,14 +3042,17 @@
     const newTeamItem = target.type === 'team'
       ? '<button type="button" class="context-menu-item" data-chat-action="new-team-from-config">👥 <span>New team from this configuration</span></button>'
       : '';
+    const usageScopeText = target.type === 'team' ? 'this team' : 'this agent';
     els.chatMenu.innerHTML = `
       <div class="context-menu-title">${escapeHtml(title)}</div>
+      <button type="button" class="context-menu-item" data-chat-action="usage">📊 <span>Token usage &amp; plot (${usageScopeText})</span></button>
+      <div class="context-menu-sep"></div>
       <button type="button" class="context-menu-item" data-chat-action="pause" ${canPause ? '' : 'disabled'}>⏸ <span>Pause execution</span></button>
       <button type="button" class="context-menu-item" data-chat-action="resume" ${canResume ? '' : 'disabled'}>▶ <span>Resume execution</span></button>
       <div class="context-menu-sep"></div>
       ${newTeamItem}
       <button type="button" class="context-menu-item" data-chat-action="edit-settings">✎ <span>Edit settings</span></button>
-      ${ws ? `<div class="context-menu-sep"></div>${workspaceActionItemsHtml(ws)}` : ''}`;
+      ${ws ? `<div class="context-menu-sep"></div>${workspaceActionItemsHtml(ws, { includeUsage: false })}` : ''}`;
     els.chatMenu.classList.remove('hidden');
     const rect = els.chatMenu.getBoundingClientRect();
     const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
@@ -3055,7 +3065,14 @@
     const target = contextMenuChatTarget;
     if (!target) return;
     const chats = chatMenuChats(target);
+    const workspaceId = contextMenuChatWorkspaceId || chats[0]?.workspace_id || null;
     closeChatMenu();
+    if (action === 'usage') {
+      if (workspaceId) {
+        openUsageModal(workspaceId, target.type === 'team' ? 'team' : 'agent', target.id);
+      }
+      return;
+    }
     if (action === 'new-team-from-config') {
       await openNewTeamFromConfig(target.id);
       return;
@@ -3163,7 +3180,7 @@
     }
   }
 
-  // ---------- Workspace usage modal ----------
+  // ---------- Token usage modal (workspace / team / agent scope) ----------
   function formatBucketDuration(ms) {
     const m = Number(ms || 0);
     if (m < 3_600_000) return `${Math.max(1, Math.round(m / 60_000))}m`;
@@ -3183,6 +3200,32 @@
       return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
     }
     return d.toLocaleDateString([], { year: 'numeric', month: 'short' });
+  }
+
+  function usageScopeLabel(scope) {
+    if (scope === 'team') return 'Team';
+    if (scope === 'agent' || scope === 'chat') return 'Agent';
+    return 'Workspace';
+  }
+
+  function usageTargetLabel(target) {
+    if (!target) return '';
+    if (target.scope === 'team') {
+      const member = state.chats.find((c) => c.team_id === target.id);
+      return member?.team_name || target.id;
+    }
+    if (target.scope === 'agent') {
+      const chat = state.chats.find((c) => c.id === target.id);
+      return chat?.title || target.id;
+    }
+    const ws = workspaceById(target.workspaceId);
+    return ws?.label || target.workspaceId;
+  }
+
+  function usageEndpoint(target) {
+    if (target.scope === 'team') return `/api/teams/${encodeURIComponent(target.id)}/usage`;
+    if (target.scope === 'agent') return `/api/chats/${encodeURIComponent(target.id)}/usage`;
+    return `/api/workspaces/${encodeURIComponent(target.workspaceId)}/usage`;
   }
 
   const USAGE_SEGMENTS = [
@@ -3256,9 +3299,15 @@
     const totals = data.totals || {};
     const series = data.series || [];
     const agents = data.agents || [];
+    const teams = data.teams || [];
+    const standalone = data.standalone || null;
+    const scope = data.scope || (usageTarget?.scope || 'workspace');
     const bucketMs = data.bucket_ms || 0;
+    const scopeText = usageScopeLabel(scope).toLowerCase();
+    els.usageTitle.textContent = `${usageScopeLabel(scope)} usage · ${data.scope_label || usageTargetLabel(usageTarget)}`;
+    els.usageBackBtn.classList.toggle('hidden', scope === 'workspace');
     els.usageTotals.innerHTML = [
-      ['Total tokens', formatNumber(totals.tokens), 'all agents in range'],
+      ['Total tokens', formatNumber(totals.tokens), `all agents in this ${scopeText}`],
       ['Input', formatNumber(totals.input), 'prompt tokens'],
       ['Output', formatNumber(totals.output), 'completion tokens'],
       ['Cache read', formatNumber(totals.cache_read), 'cache hits'],
@@ -3276,11 +3325,60 @@
       els.usagePlot.innerHTML = '<div class="usage-empty">No token usage recorded in this range.</div>';
       els.usageLegend.innerHTML = '';
     }
-    if (!agents.length) {
-      els.usageAgentsBody.innerHTML = '<tr><td colspan="8" class="muted">No agents in this workspace</td></tr>';
+
+    const showTeams = scope === 'workspace';
+    els.usageTeamsSection.classList.toggle('hidden', !showTeams);
+    if (showTeams) {
+      const teamRows = teams.map((t) => `<tr class="usage-click-row" data-usage-team="${escapeHtml(t.team_id)}" title="Show token usage for this team">
+        <td class="agent-cell">${escapeHtml(t.name || t.team_id)}</td>
+        <td class="num">${formatNumber(t.used_agents)} / ${formatNumber(t.agents)}</td>
+        <td class="num">${formatNumber(t.requests)}</td>
+        <td class="num">${formatNumber(t.input)}</td>
+        <td class="num">${formatNumber(t.output)}</td>
+        <td class="num">${formatNumber(t.cache_read)}</td>
+        <td class="num">${formatNumber(t.cache_write)}</td>
+        <td class="num"><strong>${formatNumber(t.tokens)}</strong></td>
+      </tr>`);
+      if (standalone && Number(standalone.agents || 0) > 0) {
+        teamRows.push(`<tr>
+          <td class="agent-cell"><span class="muted">No team (standalone agents)</span></td>
+          <td class="num">${formatNumber(standalone.used_agents)} / ${formatNumber(standalone.agents)}</td>
+          <td class="num">${formatNumber(standalone.requests)}</td>
+          <td class="num">${formatNumber(standalone.input)}</td>
+          <td class="num">${formatNumber(standalone.output)}</td>
+          <td class="num">${formatNumber(standalone.cache_read)}</td>
+          <td class="num">${formatNumber(standalone.cache_write)}</td>
+          <td class="num"><strong>${formatNumber(standalone.tokens)}</strong></td>
+        </tr>`);
+      }
+      els.usageTeamsBody.innerHTML = teamRows.length
+        ? teamRows.join('')
+        : '<tr><td colspan="8" class="muted">No teams in this workspace</td></tr>';
+    }
+
+    if (scope === 'workspace') {
+      els.usageAgentsTitle.textContent = 'Per agent';
+      els.usageAgentsHint.textContent = 'Select an agent to scope the usage stats';
+      els.usageAgentsHint.classList.remove('hidden');
+    } else if (scope === 'team') {
+      els.usageAgentsTitle.textContent = 'Team agents';
+      els.usageAgentsHint.textContent = 'Select an agent to scope the usage stats';
+      els.usageAgentsHint.classList.remove('hidden');
     } else {
-      els.usageAgentsBody.innerHTML = agents.map((a) => `<tr>
+      els.usageAgentsTitle.textContent = 'Agent';
+      els.usageAgentsHint.textContent = '';
+      els.usageAgentsHint.classList.add('hidden');
+    }
+    if (!agents.length) {
+      els.usageAgentsBody.innerHTML = `<tr><td colspan="9" class="muted">${scope === 'agent' ? 'No agent' : 'No agents in this scope'}</td></tr>`;
+    } else {
+      els.usageAgentsBody.innerHTML = agents.map((a) => {
+        const teamCell = a.team_id
+          ? `${escapeHtml(a.team_name || a.team_id)}${a.team_role === 'master' ? ' <span class="muted">(master)</span>' : ''}`
+          : '<span class="muted">—</span>';
+        return `<tr class="usage-click-row" data-usage-agent="${escapeHtml(a.chat_id)}" title="Show token usage for this agent">
         <td class="agent-cell" title="${escapeHtml(a.title || a.agent_name || a.chat_id)}${a.model ? ` · ${escapeHtml(a.model)}` : ''}">${escapeHtml(a.title || a.chat_id)} <span class="muted">${escapeHtml(a.agent_name || '')}</span></td>
+        <td class="agent-cell">${teamCell}</td>
         <td>${escapeHtml(a.status || '')}</td>
         <td class="num">${formatNumber(a.requests)}</td>
         <td class="num">${formatNumber(a.input)}</td>
@@ -3288,8 +3386,10 @@
         <td class="num">${formatNumber(a.cache_read)}</td>
         <td class="num">${formatNumber(a.cache_write)}</td>
         <td class="num"><strong>${formatNumber(a.tokens)}</strong></td>
-      </tr>`).join('');
+      </tr>`;
+      }).join('');
     }
+
     if (!series.length) {
       els.usageSeriesBody.innerHTML = '<tr><td colspan="7" class="muted">No usage in this range</td></tr>';
     } else {
@@ -3306,7 +3406,9 @@
   }
 
   async function loadUsage() {
-    if (!usageWorkspaceId) return;
+    const target = usageTarget;
+    if (!target) return;
+    const seq = ++usageRequestSeq;
     els.usageError.classList.add('hidden');
     const params = new URLSearchParams();
     const range = els.usageRange.value || 'all';
@@ -3316,11 +3418,12 @@
     }
     const qs = params.toString();
     try {
-      const data = await api(`/api/workspaces/${encodeURIComponent(usageWorkspaceId)}/usage${qs ? `?${qs}` : ''}`);
-      if (!usageWorkspaceId) return;
+      const data = await api(`${usageEndpoint(target)}${qs ? `?${qs}` : ''}`);
+      if (seq !== usageRequestSeq || usageTarget !== target) return;
       usageData = data;
       renderUsage();
     } catch (err) {
+      if (seq !== usageRequestSeq || usageTarget !== target) return;
       usageData = null;
       els.usageError.textContent = err.message || 'Failed to load usage';
       els.usageError.classList.remove('hidden');
@@ -3332,29 +3435,39 @@
     }
   }
 
-  async function openUsageModal(workspaceId) {
-    const ws = workspaceById(workspaceId);
-    usageWorkspaceId = workspaceId;
+  async function openUsageModal(workspaceId, scope = 'workspace', id = null, keepRange = false) {
+    const normalizedScope = scope === 'chat' ? 'agent' : scope;
+    const target = {
+      workspaceId,
+      scope: normalizedScope,
+      id: normalizedScope === 'workspace' ? workspaceId : (id || workspaceId),
+    };
+    usageTarget = target;
     usageData = null;
-    els.usageTitle.textContent = `Usage · ${ws?.label || workspaceId}`;
-    els.usageRange.value = 'all';
+    usageRequestSeq += 1;
+    els.usageTitle.textContent = `${usageScopeLabel(normalizedScope)} usage · ${usageTargetLabel(target)}`;
+    els.usageBackBtn.classList.toggle('hidden', normalizedScope === 'workspace');
+    if (!keepRange) els.usageRange.value = 'all';
     els.usageError.classList.add('hidden');
     els.usageTotals.innerHTML = '';
     els.usagePlotMeta.textContent = '';
     els.usagePlot.innerHTML = '<div class="usage-empty">Loading usage…</div>';
     els.usageLegend.innerHTML = '';
-    els.usageAgentsBody.innerHTML = '<tr><td colspan="8" class="muted">Loading…</td></tr>';
+    els.usageTeamsSection.classList.add('hidden');
+    els.usageTeamsBody.innerHTML = '<tr><td colspan="8" class="muted">Loading…</td></tr>';
+    els.usageAgentsBody.innerHTML = '<tr><td colspan="9" class="muted">Loading…</td></tr>';
     els.usageSeriesBody.innerHTML = '<tr><td colspan="7" class="muted">Loading…</td></tr>';
     openModal(els.usageModal);
     await loadUsage();
   }
 
   function exportUsageCsv() {
-    if (!usageData) {
+    if (!usageData || !usageTarget) {
       toast('No usage data to export', 'error');
       return;
     }
-    const ws = workspaceById(usageWorkspaceId);
+    const label = usageData.scope_label || usageTargetLabel(usageTarget);
+    const scope = usageData.scope || usageTarget.scope;
     const series = usageData.series || [];
     const header = 'bucket_start_iso,bucket_start_ms,requests,input,output,cache_read,cache_write,tokens';
     const lines = series.map((row) => [
@@ -3369,7 +3482,7 @@
     ].join(','));
     const range = els.usageRange.value || 'all';
     downloadText(
-      `usage-${safeDownloadName(ws?.label || usageWorkspaceId)}-${range}.csv`,
+      `usage-${scope}-${safeDownloadName(label)}-${range}.csv`,
       `${header}\n${lines.join('\n')}${lines.length ? '\n' : ''}`,
       'text/csv',
     );
@@ -3377,14 +3490,15 @@
   }
 
   function exportUsageJson() {
-    if (!usageData) {
+    if (!usageData || !usageTarget) {
       toast('No usage data to export', 'error');
       return;
     }
-    const ws = workspaceById(usageWorkspaceId);
+    const label = usageData.scope_label || usageTargetLabel(usageTarget);
+    const scope = usageData.scope || usageTarget.scope;
     const range = els.usageRange.value || 'all';
     downloadText(
-      `usage-${safeDownloadName(ws?.label || usageWorkspaceId)}-${range}.json`,
+      `usage-${scope}-${safeDownloadName(label)}-${range}.json`,
       JSON.stringify(usageData, null, 2),
       'application/json',
     );
@@ -3400,7 +3514,11 @@
   }
   function closeAllModals() {
     [els.usageModal, els.newTeamModal, els.addTeamAgentModal, els.newChatModal, els.networkModal, els.terminalModal, els.filePreviewModal, els.renameModal, els.settingsModal].forEach(closeModal);
-    if (els.usageModal && !els.usageModal.classList.contains('hidden')) usageWorkspaceId = null;
+    if (els.usageModal && !els.usageModal.classList.contains('hidden')) {
+      usageTarget = null;
+      usageData = null;
+      usageRequestSeq += 1;
+    }
     closeWorkspaceMenu();
     closeChatMenu();
   }
@@ -4845,6 +4963,23 @@
     els.usageRefreshBtn.addEventListener('click', loadUsage);
     els.usageExportCsv.addEventListener('click', exportUsageCsv);
     els.usageExportJson.addEventListener('click', exportUsageJson);
+    els.usageBackBtn.addEventListener('click', () => {
+      if (usageTarget && usageTarget.scope !== 'workspace') {
+        openUsageModal(usageTarget.workspaceId, 'workspace', null, true);
+      }
+    });
+    els.usageTeamsBody.addEventListener('click', (event) => {
+      const row = event.target.closest('[data-usage-team]');
+      if (!row || !usageTarget) return;
+      const teamId = row.getAttribute('data-usage-team');
+      if (teamId) openUsageModal(usageTarget.workspaceId, 'team', teamId, true);
+    });
+    els.usageAgentsBody.addEventListener('click', (event) => {
+      const row = event.target.closest('[data-usage-agent]');
+      if (!row || !usageTarget) return;
+      const chatId = row.getAttribute('data-usage-agent');
+      if (chatId) openUsageModal(usageTarget.workspaceId, 'agent', chatId, true);
+    });
 
     els.backBtn.addEventListener('click', () => {
       document.body.classList.add('sidebar-open');
@@ -4961,7 +5096,11 @@
         const target = $(closer.getAttribute('data-close'));
         if (target) {
           closeModal(target);
-          if (target === els.usageModal) usageWorkspaceId = null;
+          if (target === els.usageModal) {
+            usageTarget = null;
+            usageData = null;
+            usageRequestSeq += 1;
+          }
         }
         return;
       }

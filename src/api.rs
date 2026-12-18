@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
@@ -32,7 +32,7 @@ use crate::state::{
     unix_ms, write_policy_file, AgentTemplate, AttachmentFile, AttachmentGroup,
     ChatMeta, ChatView, ExecutionLimits, LimitHit, NetworkPolicy, Store, TeamMeta, WorkspaceView,
 };
-use crate::usage::{iso8601_from_ms, parse_usage_events};
+use crate::usage::{iso8601_from_ms, parse_usage_events, UsageEvent};
 use crate::Shared;
 
 pub fn router(shared: std::sync::Arc<Shared>) -> Router {
@@ -67,6 +67,7 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/teams", get(list_teams).post(create_team))
         .route("/api/teams/plan", post(plan_team))
         .route("/api/teams/{id}", get(get_team_detail).patch(update_team))
+        .route("/api/teams/{id}/usage", get(team_usage))
         .route("/api/teams/{id}/pause", post(pause_team))
         .route("/api/teams/{id}/resume", post(resume_team))
         .route("/api/teams/{id}/agents", post(add_team_agent))
@@ -75,6 +76,7 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/team/message", post(team_message))
         .route("/api/chats/{id}", get(get_chat_detail).patch(update_chat))
         .route("/api/chats/{id}", delete(delete_chat))
+        .route("/api/chats/{id}/usage", get(chat_usage))
         .route("/api/chats/{id}/events", get(chat_events))
         .route("/api/chats/{id}/messages", get(get_messages))
         .route("/api/chats/{id}/messages", post(send_message))
@@ -496,25 +498,106 @@ fn choose_usage_bucket_ms(span_ms: u64) -> u64 {
     }
 }
 
-async fn workspace_usage(
-    State(shared): State<std::sync::Arc<Shared>>,
-    Path(id): Path<String>,
-    Query(q): Query<UsageQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let ws = find_workspace(&view, &id)?;
-    let chats: Vec<ChatView> = view
-        .chats
-        .iter()
-        .filter(|c| c.workspace_id == id)
-        .cloned()
-        .collect();
+#[derive(Debug, Clone, Default)]
+struct UsageAggregate {
+    tokens: u64,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    requests: u64,
+    agents: u64,
+    used_agents: u64,
+    first_ts: Option<u64>,
+    last_ts: Option<u64>,
+}
 
-    let mut totals = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64); // tokens, input, output, cache_read, cache_write, requests
+impl UsageAggregate {
+    fn record_event(&mut self, ev: &UsageEvent) {
+        self.tokens += ev.tokens;
+        self.input += ev.input;
+        self.output += ev.output;
+        self.cache_read += ev.cache_read;
+        self.cache_write += ev.cache_write;
+        self.requests += 1;
+        self.first_ts = Some(self.first_ts.map(|v| v.min(ev.ts)).unwrap_or(ev.ts));
+        self.last_ts = Some(self.last_ts.map(|v| v.max(ev.ts)).unwrap_or(ev.ts));
+    }
+
+    fn record_agent(&mut self, events: &[UsageEvent]) {
+        self.agents += 1;
+        if !events.is_empty() {
+            self.used_agents += 1;
+        }
+        for ev in events {
+            self.record_event(ev);
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "tokens": self.tokens,
+            "input": self.input,
+            "output": self.output,
+            "cache_read": self.cache_read,
+            "cache_write": self.cache_write,
+            "requests": self.requests,
+            "agents": self.agents,
+            "used_agents": self.used_agents,
+            "first_ts": self.first_ts,
+            "last_ts": self.last_ts,
+        })
+    }
+}
+
+fn usage_team_names(
+    shared: &Shared,
+    workspace_id: &str,
+    chats: &[ChatView],
+) -> BTreeMap<String, String> {
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let mut teams: BTreeMap<String, String> = store
+        .teams
+        .values()
+        .filter(|t| t.workspace_id == workspace_id)
+        .map(|t| (t.id.clone(), t.name.clone()))
+        .collect();
+    for chat in chats {
+        if let Some(team_id) = &chat.team_id {
+            teams
+                .entry(team_id.clone())
+                .or_insert_with(|| chat.team_name.clone().unwrap_or_else(|| team_id.clone()));
+        }
+    }
+    teams
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_usage_payload(
+    scope: &str,
+    scope_id: &str,
+    scope_label: &str,
+    ws: &WorkspaceView,
+    chats: Vec<ChatView>,
+    team_names: &BTreeMap<String, String>,
+    visible_team_ids: Option<&[String]>,
+    team_meta: Option<Value>,
+    chat_meta: Option<Value>,
+    q: &UsageQuery,
+) -> Value {
+    let mut totals = UsageAggregate::default();
+    let mut standalone = UsageAggregate::default();
+    let mut team_aggs: BTreeMap<String, UsageAggregate> = BTreeMap::new();
     let mut agents: Vec<Value> = Vec::new();
-    let mut all_events: Vec<(String, String, String, crate::usage::UsageEvent)> = Vec::new();
-    let mut min_ts: Option<u64> = None;
-    let mut max_ts: Option<u64> = None;
+    let mut all_events: Vec<(
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        UsageEvent,
+    )> = Vec::new();
 
     for chat in &chats {
         let mut events = chat
@@ -526,53 +609,60 @@ async fn workspace_usage(
             q.from_ms.map(|f| e.ts >= f).unwrap_or(true)
                 && q.to_ms.map(|t| e.ts <= t).unwrap_or(true)
         });
-        let mut a_tokens = 0u64;
-        let mut a_input = 0u64;
-        let mut a_output = 0u64;
-        let mut a_cache_read = 0u64;
-        let mut a_cache_write = 0u64;
-        let mut a_first: Option<u64> = None;
-        let mut a_last: Option<u64> = None;
+        let team_id = chat.team_id.clone();
+        let team_name = team_id
+            .as_deref()
+            .and_then(|tid| team_names.get(tid))
+            .cloned()
+            .or_else(|| chat.team_name.clone());
+        let team_role = chat.team_role.clone();
+        let mut agent_agg = UsageAggregate::default();
+        agent_agg.record_agent(&events);
+        totals.record_agent(&events);
+        match &team_id {
+            Some(tid) => team_aggs
+                .entry(tid.clone())
+                .or_default()
+                .record_agent(&events),
+            None => standalone.record_agent(&events),
+        }
+        let agent_name = chat
+            .agent_name
+            .clone()
+            .unwrap_or_else(|| chat.id.clone());
         for ev in &events {
-            a_tokens += ev.tokens;
-            a_input += ev.input;
-            a_output += ev.output;
-            a_cache_read += ev.cache_read;
-            a_cache_write += ev.cache_write;
-            a_first = Some(a_first.map(|v| v.min(ev.ts)).unwrap_or(ev.ts));
-            a_last = Some(a_last.map(|v| v.max(ev.ts)).unwrap_or(ev.ts));
-            min_ts = Some(min_ts.map(|v| v.min(ev.ts)).unwrap_or(ev.ts));
-            max_ts = Some(max_ts.map(|v| v.max(ev.ts)).unwrap_or(ev.ts));
             all_events.push((
                 chat.id.clone(),
                 chat.title.clone(),
-                chat.agent_name.clone().unwrap_or_else(|| chat.id.clone()),
+                agent_name.clone(),
+                team_id.clone(),
+                team_name.clone(),
+                team_role.clone(),
                 ev.clone(),
             ));
         }
-        let a_requests = events.len() as u64;
-        totals.0 += a_tokens;
-        totals.1 += a_input;
-        totals.2 += a_output;
-        totals.3 += a_cache_read;
-        totals.4 += a_cache_write;
-        totals.5 += a_requests;
         agents.push(json!({
             "chat_id": chat.id,
+            "pane_id": chat.pane_id,
             "title": chat.title,
             "agent_name": chat.agent_name,
+            "workspace_id": chat.workspace_id,
+            "workspace_label": chat.workspace_label,
+            "team_id": team_id,
+            "team_name": team_name,
+            "team_role": team_role,
             "model": chat.model,
             "status": chat.status,
             "has_session": chat.has_session,
             "session_path": chat.session_path,
-            "tokens": a_tokens,
-            "input": a_input,
-            "output": a_output,
-            "cache_read": a_cache_read,
-            "cache_write": a_cache_write,
-            "requests": a_requests,
-            "first_ts": a_first,
-            "last_ts": a_last,
+            "tokens": agent_agg.tokens,
+            "input": agent_agg.input,
+            "output": agent_agg.output,
+            "cache_read": agent_agg.cache_read,
+            "cache_write": agent_agg.cache_write,
+            "requests": agent_agg.requests,
+            "first_ts": agent_agg.first_ts,
+            "last_ts": agent_agg.last_ts,
         }));
     }
     agents.sort_by(|a, b| {
@@ -584,11 +674,44 @@ async fn workspace_usage(
         })
     });
 
+    let mut teams_json: Vec<Value> = visible_team_ids
+        .unwrap_or(&[])
+        .iter()
+        .map(|team_id| {
+            let name = team_names
+                .get(team_id)
+                .cloned()
+                .unwrap_or_else(|| team_id.clone());
+            let agg = team_aggs.get(team_id).cloned().unwrap_or_default();
+            let mut row = agg.to_json();
+            if let Value::Object(ref mut map) = row {
+                map.insert("team_id".into(), json!(team_id));
+                map.insert("name".into(), json!(name));
+                map.insert("workspace_id".into(), json!(ws.id));
+            }
+            row
+        })
+        .collect();
+    teams_json.sort_by(|a, b| {
+        let at = a.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+        let bt = b.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+        bt.cmp(&at).then_with(|| {
+            a.get("name").and_then(Value::as_str).unwrap_or("")
+                .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+
+    let min_ts = totals.first_ts;
+    let max_ts = totals.last_ts;
     let now = unix_ms();
     let start = q.from_ms.unwrap_or(min_ts.unwrap_or(0));
-    let end = q
-        .to_ms
-        .unwrap_or_else(|| if q.from_ms.is_some() { now.max(max_ts.unwrap_or(0)) } else { max_ts.unwrap_or(now) });
+    let end = q.to_ms.unwrap_or_else(|| {
+        if q.from_ms.is_some() {
+            now.max(max_ts.unwrap_or(0))
+        } else {
+            max_ts.unwrap_or(now)
+        }
+    });
     let mut bucket_ms = q
         .bucket_ms
         .filter(|b| *b >= 1000)
@@ -603,10 +726,13 @@ async fn workspace_usage(
     let mut series: Vec<Value> = Vec::new();
     if !all_events.is_empty() {
         let range_start = q.from_ms.unwrap_or(min_ts.unwrap_or(start));
-        let range_end = q.to_ms.unwrap_or(if q.from_ms.is_some() { end } else { max_ts.unwrap_or(end) });
+        let range_end = q.to_ms.unwrap_or(if q.from_ms.is_some() {
+            end
+        } else {
+            max_ts.unwrap_or(end)
+        });
         let first_bucket = (range_start / bucket_ms) * bucket_ms;
         let last_bucket = (range_end / bucket_ms) * bucket_ms;
-        use std::collections::BTreeMap;
         let mut buckets: BTreeMap<u64, [u64; 6]> = BTreeMap::new();
         let mut t = first_bucket;
         loop {
@@ -619,7 +745,7 @@ async fn workspace_usage(
                 _ => break,
             }
         }
-        for (_, _, _, ev) in &all_events {
+        for (_, _, _, _, _, _, ev) in &all_events {
             let b = (ev.ts / bucket_ms) * bucket_ms;
             let entry = buckets.entry(b).or_insert([0; 6]);
             entry[0] += ev.tokens;
@@ -644,16 +770,19 @@ async fn workspace_usage(
         }
     }
 
-    all_events.sort_by_key(|(_, _, _, ev)| ev.ts);
+    all_events.sort_by_key(|(_, _, _, _, _, _, ev)| ev.ts);
     let events_json: Vec<Value> = all_events
         .iter()
-        .map(|(chat_id, title, agent, ev)| {
+        .map(|(chat_id, title, agent, team_id, team_name, team_role, ev)| {
             json!({
                 "ts": ev.ts,
                 "iso": iso8601_from_ms(ev.ts),
                 "chat_id": chat_id,
                 "title": title,
                 "agent_name": agent,
+                "team_id": team_id,
+                "team_name": team_name,
+                "team_role": team_role,
                 "tokens": ev.tokens,
                 "input": ev.input,
                 "output": ev.output,
@@ -663,28 +792,154 @@ async fn workspace_usage(
         })
         .collect();
 
-    Ok(Json(json!({
-        "workspace": ws,
-        "generated_at": now,
-        "from_ms": q.from_ms,
-        "to_ms": q.to_ms,
-        "bucket_ms": bucket_ms,
-        "totals": {
-            "tokens": totals.0,
-            "input": totals.1,
-            "output": totals.2,
-            "cache_read": totals.3,
-            "cache_write": totals.4,
-            "requests": totals.5,
-            "agents": chats.len(),
-            "used_agents": agents.iter().filter(|a| a.get("requests").and_then(Value::as_u64).unwrap_or(0) > 0).count(),
-            "first_ts": min_ts,
-            "last_ts": max_ts,
-        },
-        "agents": agents,
-        "series": series,
-        "events": events_json,
-    })))
+    let mut payload: serde_json::Map<String, Value> = serde_json::Map::new();
+    payload.insert("scope".into(), json!(scope));
+    payload.insert("scope_id".into(), json!(scope_id));
+    payload.insert("scope_label".into(), json!(scope_label));
+    payload.insert("workspace".into(), json!(ws));
+    if let Some(team) = team_meta {
+        payload.insert("team".into(), team);
+    }
+    if let Some(chat) = chat_meta {
+        payload.insert("chat".into(), chat);
+    }
+    payload.insert("generated_at".into(), json!(now));
+    payload.insert("from_ms".into(), json!(q.from_ms));
+    payload.insert("to_ms".into(), json!(q.to_ms));
+    payload.insert("bucket_ms".into(), json!(bucket_ms));
+    payload.insert("totals".into(), totals.to_json());
+    if scope == "workspace" {
+        payload.insert("standalone".into(), standalone.to_json());
+    }
+    payload.insert("teams".into(), json!(teams_json));
+    payload.insert("agents".into(), json!(agents));
+    payload.insert("series".into(), json!(series));
+    payload.insert("events".into(), json!(events_json));
+    Value::Object(payload)
+}
+
+async fn workspace_usage(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<UsageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let ws = find_workspace(&view, &id)?;
+    let chats: Vec<ChatView> = view
+        .chats
+        .iter()
+        .filter(|c| c.workspace_id == id)
+        .cloned()
+        .collect();
+    let team_names = usage_team_names(&shared, &id, &chats);
+    let team_ids: Vec<String> = team_names.keys().cloned().collect();
+    Ok(Json(build_usage_payload(
+        "workspace",
+        &ws.id,
+        &ws.label,
+        &ws,
+        chats,
+        &team_names,
+        Some(&team_ids),
+        None,
+        None,
+        &q,
+    )))
+}
+
+async fn team_usage(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<UsageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let team = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .teams
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("team {id} not found")))?
+    };
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let ws = find_workspace(&view, &team.workspace_id)?;
+    let chats: Vec<ChatView> = view
+        .chats
+        .iter()
+        .filter(|c| {
+            c.workspace_id == team.workspace_id && c.team_id.as_deref() == Some(id.as_str())
+        })
+        .cloned()
+        .collect();
+    let team_names = usage_team_names(&shared, &team.workspace_id, &chats);
+    let master_agent = chats
+        .iter()
+        .find(|c| c.team_role.as_deref() == Some("master"))
+        .and_then(|c| c.agent_name.clone());
+    let team_meta = json!({
+        "id": team.id.clone(),
+        "name": team.name.clone(),
+        "workspace_id": team.workspace_id.clone(),
+        "master_agent": master_agent,
+    });
+    let visible = vec![team.id.clone()];
+    Ok(Json(build_usage_payload(
+        "team",
+        &team.id,
+        &team.name,
+        &ws,
+        chats,
+        &team_names,
+        Some(&visible),
+        Some(team_meta),
+        None,
+        &q,
+    )))
+}
+
+async fn chat_usage(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<UsageQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let chat = view
+        .find_chat(&id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("chat {id} not found")))?;
+    let ws = find_workspace(&view, &chat.workspace_id)?;
+    let chats = vec![chat.clone()];
+    let team_names = usage_team_names(&shared, &chat.workspace_id, &chats);
+    let team_name = chat
+        .team_id
+        .as_deref()
+        .and_then(|tid| team_names.get(tid))
+        .cloned()
+        .or_else(|| chat.team_name.clone());
+    let chat_meta = json!({
+        "chat_id": chat.id.clone(),
+        "pane_id": chat.pane_id.clone(),
+        "title": chat.title.clone(),
+        "agent_name": chat.agent_name.clone(),
+        "workspace_id": chat.workspace_id.clone(),
+        "workspace_label": chat.workspace_label.clone(),
+        "team_id": chat.team_id.clone(),
+        "team_name": team_name,
+        "team_role": chat.team_role.clone(),
+        "model": chat.model.clone(),
+        "status": chat.status.clone(),
+    });
+    Ok(Json(build_usage_payload(
+        "agent",
+        &chat.id,
+        &chat.title,
+        &ws,
+        chats,
+        &team_names,
+        None,
+        None,
+        Some(chat_meta),
+        &q,
+    )))
 }
 
 fn safe_filename_part(raw: &str) -> String {
@@ -2136,7 +2391,7 @@ async fn plan_team(
         .normalized()
     };
 
-    let mut catalog = scan_library_skills(cfg);
+    let mut catalog = scan_library_skills(&cfg);
     for skill in scan_skills(&cfg.session_skills_dir) {
         if !catalog.iter().any(|s| s.id == skill.id) {
             catalog.push(skill);
@@ -5737,6 +5992,166 @@ mod tests {
             active_since: None,
             limit_hit: None,
         }
+    }
+
+    fn usage_test_chat(
+        id: &str,
+        team_id: Option<&str>,
+        team_role: Option<&str>,
+        session_path: &str,
+    ) -> ChatView {
+        ChatView {
+            id: id.to_string(),
+            pane_id: id.to_string(),
+            terminal_id: format!("term-{id}"),
+            workspace_id: "w1".into(),
+            workspace_label: "Workspace".into(),
+            workspace_number: 1,
+            tab_id: format!("tab-{id}"),
+            tab_label: id.to_string(),
+            title: id.to_string(),
+            agent_name: Some(id.to_string()),
+            agent_kind: None,
+            status: "idle".into(),
+            status_label: "Idle".into(),
+            interactive_ready: true,
+            launch_pending: false,
+            cwd: None,
+            focused: false,
+            session_path: Some(session_path.to_string()),
+            session_id: None,
+            model: None,
+            provider: None,
+            system_prompt: None,
+            message_revision: String::new(),
+            message_count: 0,
+            preview: String::new(),
+            last_activity: None,
+            last_activity_ms: None,
+            created_at: 0,
+            network: NetworkPolicy::default(),
+            has_session: true,
+            team_id: team_id.map(ToOwned::to_owned),
+            team_name: team_id.map(|_| "Alpha".to_string()),
+            team_role: team_role.map(ToOwned::to_owned),
+            skills: Vec::new(),
+            allow_skill_tools: false,
+            restore_state: None,
+            limits: ExecutionLimits::default(),
+            execution_ms: 0,
+            active_since: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            limit_hit: None,
+        }
+    }
+
+    fn write_usage_fixture(name: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "stormo-usage-{}-{}-{}.jsonl",
+            name,
+            std::process::id(),
+            unix_ms()
+        ));
+        let line = serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "timestamp": 1000u64,
+                "usage": {
+                    "input": 10,
+                    "output": 5,
+                    "cacheRead": 2,
+                    "cacheWrite": 1,
+                    "totalTokens": 18
+                }
+            }
+        });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn usage_payload_keeps_workspace_team_and_agent_scopes_separate() {
+        let a = write_usage_fixture("a");
+        let b = write_usage_fixture("b");
+        let c = write_usage_fixture("c");
+        let ws = WorkspaceView {
+            id: "w1".into(),
+            label: "Workspace".into(),
+            number: 1,
+            focused: false,
+            active_tab_id: "tab-a".into(),
+            chat_count: 3,
+            cwd: None,
+            agent_status: "idle".into(),
+            archived: false,
+        };
+        let chats = vec![
+            usage_test_chat("a", Some("t1"), Some("master"), &a),
+            usage_test_chat("b", Some("t1"), Some("member"), &b),
+            usage_test_chat("c", None, None, &c),
+        ];
+        let team_names: BTreeMap<String, String> =
+            [("t1".to_string(), "Alpha".to_string())].into_iter().collect();
+        let q = UsageQuery::default();
+
+        let workspace_payload = build_usage_payload(
+            "workspace",
+            "w1",
+            "Workspace",
+            &ws,
+            chats.clone(),
+            &team_names,
+            Some(&["t1".to_string()]),
+            None,
+            None,
+            &q,
+        );
+        assert_eq!(workspace_payload["scope"], "workspace");
+        assert_eq!(workspace_payload["totals"]["tokens"], 54);
+        assert_eq!(workspace_payload["teams"][0]["tokens"], 36);
+        assert_eq!(workspace_payload["standalone"]["tokens"], 18);
+        assert_eq!(workspace_payload["agents"].as_array().unwrap().len(), 3);
+
+        let team_payload = build_usage_payload(
+            "team",
+            "t1",
+            "Alpha",
+            &ws,
+            chats[..2].to_vec(),
+            &team_names,
+            Some(&["t1".to_string()]),
+            None,
+            None,
+            &q,
+        );
+        assert_eq!(team_payload["scope"], "team");
+        assert_eq!(team_payload["totals"]["tokens"], 36);
+        assert_eq!(team_payload["agents"].as_array().unwrap().len(), 2);
+        assert_eq!(team_payload["events"].as_array().unwrap().len(), 2);
+
+        let agent_payload = build_usage_payload(
+            "agent",
+            "c",
+            "c",
+            &ws,
+            vec![chats[2].clone()],
+            &team_names,
+            None,
+            None,
+            None,
+            &q,
+        );
+        assert_eq!(agent_payload["scope"], "agent");
+        assert_eq!(agent_payload["totals"]["tokens"], 18);
+        assert_eq!(agent_payload["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(agent_payload["events"].as_array().unwrap().len(), 1);
+        assert_eq!(agent_payload["teams"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_file(a);
+        let _ = std::fs::remove_file(b);
+        let _ = std::fs::remove_file(c);
     }
 
     #[test]

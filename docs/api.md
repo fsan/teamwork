@@ -115,10 +115,21 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
 - `DELETE /api/templates/{id}` → deletes a template and returns `{ok, id}`; `404` if not found.
 - `GET /api/workspaces` → `{workspaces: WorkspaceView[]}`. Each workspace includes `archived: bool`.
 - `GET /api/workspaces/{id}/usage?from_ms=&to_ms=&bucket_ms=` → workspace token analytics:
-  `{workspace, generated_at, from_ms, to_ms, bucket_ms, totals:{tokens,input,output,cache_read,
-  cache_write,requests,agents,used_agents,first_ts,last_ts}, agents:[{chat_id,title,agent_name,
-  model,status,tokens,input,output,cache_read,cache_write,requests,first_ts,last_ts}],
-  series:[{start,end,iso,tokens,input,output,cache_read,cache_write,requests}], events:[...]}`.
+  `{scope:"workspace", scope_id, scope_label, workspace, generated_at, from_ms, to_ms, bucket_ms,
+  totals:{tokens,input,output,cache_read,cache_write,requests,agents,used_agents,first_ts,last_ts},
+  standalone:{...same totals...}, teams:[{team_id,name,workspace_id,tokens,input,output,cache_read,
+  cache_write,requests,agents,used_agents,first_ts,last_ts}], agents:[{chat_id,pane_id,title,
+  agent_name,workspace_id,team_id,team_name,team_role,model,status,tokens,input,output,cache_read,
+  cache_write,requests,first_ts,last_ts}], series:[{start,end,iso,tokens,input,output,cache_read,
+  cache_write,requests}], events:[{ts,iso,chat_id,title,agent_name,team_id,team_name,team_role,...}]}`.
+  `teams` and `standalone` partition every workspace agent so team and ungrouped numbers are not
+  mixed with workspace totals.
+- `GET /api/teams/{id}/usage?from_ms=&to_ms=&bucket_ms=` → same payload shape with
+  `scope:"team"`, `team:{id,name,workspace_id,master_agent}`, and only that team's agents in
+  `totals`, `agents`, `series`, and `events`.
+- `GET /api/chats/{id}/usage?from_ms=&to_ms=&bucket_ms=` → same payload shape with
+  `scope:"agent"`, `chat:{...}`, and only that agent's usage in `totals`, `agents`, `series`,
+  and `events` (plus `team_id`/`team_name`/`team_role` metadata).
   Usage is parsed from Pi JSONL assistant messages; `bucket_ms` is chosen automatically from the
   requested/observed time span (5m/1h/1d/7d/30d style) and capped to ~400 buckets.
 

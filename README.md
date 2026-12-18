@@ -198,9 +198,12 @@ modal; those overrides are stored in the app state and take precedence over `.en
   further prompts/resumes with `409 limit_reached`. Team limits are stored on `TeamMeta` and
   applied per agent, including agents added via `POST /api/teams/{id}/agents`.
 - **Workspace context menu** — right-click a workspace group (or click its `⋯` button) for:
-  - **Token usage & plot** — totals (tokens, input/output, cache read/write, requests, used agents),
-    per-agent breakdown, a stacked SVG plot of usage over time with selectable time ranges
-    (all / 24h / 7d / 30d), and export as CSV (bucket table) or JSON (full usage payload).
+  - **Token usage & plot** — can be opened at workspace, team, or agent scope (from the
+    corresponding context menu, or by clicking a team/agent row in the workspace breakdown). Each
+    scope returns only its own agents so totals, plot, buckets, and exports are not mixed. The
+    workspace view also shows a per-team breakdown plus standalone agents; totals cover tokens,
+    input/output, cache read/write, requests, and used agents, with a stacked SVG plot over time
+    (all / 24h / 7d / 30d) and CSV/JSON export.
   - **Download conversations** — export every agent conversation in the workspace as a readable
     Markdown transcript (`.md`) or structured JSON (`.json`).
   - **Archive / Unarchive workspace** — archived workspaces move into a collapsible "Archived
@@ -432,7 +435,9 @@ All endpoints return JSON (except static assets and SSE). Errors use
 | GET | `/api/skills/template` | Download a starter skill folder as `skill-template.zip`. |
 | POST | `/api/skills/upload?save=true\|false` | Upload a `.zip`/`.tar`/`.tar.gz` skill archive (multipart `file`); optionally save it to the library for future sessions. |
 | GET | `/api/workspaces` | Workspace list from current snapshot (includes `archived` flag). |
-| GET | `/api/workspaces/{id}/usage` | Token usage totals, per-agent breakdown, time series and events (`?from_ms=&to_ms=&bucket_ms=`). |
+| GET | `/api/workspaces/{id}/usage` | Workspace token usage totals with separate per-team/per-agent breakdown, time series and events (`?from_ms=&to_ms=&bucket_ms=`). |
+| GET | `/api/teams/{id}/usage` | Team-scoped token usage totals, member breakdown, time series and events (`?from_ms=&to_ms=&bucket_ms=`). |
+| GET | `/api/chats/{id}/usage` | Agent-scoped token usage totals, time series and events (`?from_ms=&to_ms=&bucket_ms=`). |
 | GET | `/api/workspaces/{id}/export?format=md\|json` | Download conversations for all agents in the workspace. |
 | POST | `/api/workspaces/{id}/archive` | Archive/unarchive workspace (`{"archived": true\|false}`). |
 | DELETE | `/api/workspaces/{id}` | Close the Herdr workspace and remove its chat/team metadata. |

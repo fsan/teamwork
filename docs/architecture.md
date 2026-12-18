@@ -177,12 +177,16 @@
 
 The sidebar workspace header supports right-click and an explicit `⋯` context menu:
 
-- **Usage & plot** calls `GET /api/workspaces/{id}/usage`. The backend scans each chat's Pi JSONL
-  session for assistant-message `usage` objects (`input`, `output`, `cacheRead`, `cacheWrite`,
-  `totalTokens`), aggregates totals per agent and per time bucket, and returns a time series. The
-  browser renders a stacked SVG bar chart (input / cache read / cache write / output), a totals
-  card row, per-agent and per-bucket tables, and exports the plotted buckets as CSV or the full
-  payload as JSON.
+- **Usage & plot** supports workspace, team, and agent scopes via
+  `GET /api/workspaces/{id}/usage`, `GET /api/teams/{id}/usage`, and
+  `GET /api/chats/{id}/usage`. The backend scans only the chats in the selected scope for Pi JSONL
+  assistant-message `usage` objects (`input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens`)
+  and aggregates totals per team, per agent, and per time bucket. Workspace usage also returns
+  separate per-team and standalone-agent breakdowns; team and agent endpoints filter every number
+  (totals, plot series, buckets, events, exports) to that specific team or agent. The browser
+  renders a stacked SVG bar chart (input / cache read / cache write / output), a totals card row,
+  clickable per-team/per-agent breakdowns that switch scope, a per-bucket table, a back-to-
+  workspace control when scoped, and exports as CSV or JSON.
 - **Download conversations** calls `/api/workspaces/{id}/export?format=md|json`; Markdown renders a
   readable transcript per agent, JSON includes metadata + structured messages.
 - **Archive** stores the workspace id in `Store.archived_workspaces`; `WorkspaceView.archived`

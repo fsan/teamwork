@@ -201,6 +201,8 @@
     settingsAllowWrap: $('settingsAllowWrap'),
     settingsAllow: $('settingsAllow'),
     settingsSaveBtn: $('settingsSaveBtn'),
+    settingsAddProvider: $('settingsAddProvider'),
+    settingsProvidersList: $('settingsProvidersList'),
     settingsSkillsList: $('settingsSkillsList'),
     settingsSkillUpload: $('settingsSkillUpload'),
     settingsSkillStatus: $('settingsSkillStatus'),
@@ -3523,22 +3525,182 @@
     closeChatMenu();
   }
 
+  const MODEL_OPTION_IDS = {
+    thinking_level: 'ThinkingLevel',
+    reasoning: 'Reasoning',
+    supports_images: 'SupportsImages',
+    context_window: 'ContextWindow',
+    max_tokens: 'MaxTokens',
+    temperature: 'Temperature',
+    top_p: 'TopP',
+    extra: 'ExtraModelOptions',
+  };
+
+  function providerTemplates() {
+    return Array.isArray(modelsInfo && modelsInfo.providers) ? modelsInfo.providers : [];
+  }
+
+  function findProviderTemplate(id) {
+    const key = String(id || '').trim().toLowerCase();
+    if (!key) return null;
+    return providerTemplates().find((p) => (
+      String(p.id || '').toLowerCase() === key
+      || String(p.provider || '').toLowerCase() === key
+      || String(p.name || '').toLowerCase() === key
+    )) || null;
+  }
+
+  function findProviderModel(template, modelId) {
+    const key = String(modelId || '').trim().toLowerCase();
+    if (!template || !key) return null;
+    return (template.models || []).find((m) => String(m.id || '').toLowerCase() === key) || null;
+  }
+
+  function providerOptionsHtml(selected, allowEmpty = false) {
+    const list = providerTemplates();
+    const selectedValue = String(selected || '');
+    let html = allowEmpty ? '<option value="">Use team default</option>' : '';
+    let found = false;
+    for (const p of list) {
+      const id = p.id || p.provider || '';
+      if (!id) continue;
+      const name = p.name || id;
+      const sub = p.provider && p.provider !== id ? ` (${p.provider})` : '';
+      if (id === selectedValue) found = true;
+      html += `<option value="${escapeHtml(id)}"${id === selectedValue ? ' selected' : ''}>${escapeHtml(name + sub)}</option>`;
+    }
+    if (selectedValue && !found) {
+      html = `<option value="${escapeHtml(selectedValue)}" selected>${escapeHtml(selectedValue)}</option>` + html;
+    }
+    return html;
+  }
+
+  function fillProviderSelect(select, selected, allowEmpty = false) {
+    if (!select) return;
+    const list = providerTemplates();
+    const fallback = !allowEmpty && list.length ? (list[0].id || list[0].provider || '') : '';
+    const value = selected || fallback;
+    select.innerHTML = providerOptionsHtml(value, allowEmpty);
+    select.value = value;
+  }
+
+  function modelOptionControl(scope, prefix, key) {
+    const suffix = MODEL_OPTION_IDS[key];
+    if (prefix) return document.getElementById(`${prefix}${suffix}`);
+    return scope ? scope.querySelector(`[data-opt="${key}"]`) : null;
+  }
+
+  function extraJsonFromOptions(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const extra = {};
+    if (o.extra && typeof o.extra === 'object' && !Array.isArray(o.extra)) Object.assign(extra, o.extra);
+    if (o.compat && typeof o.compat === 'object' && !extra.compat) extra.compat = o.compat;
+    if (o.sampling_params && typeof o.sampling_params === 'object' && !extra.samplingParams) extra.samplingParams = o.sampling_params;
+    return Object.keys(extra).length ? JSON.stringify(extra, null, 2) : '';
+  }
+
+  function fillModelOptions(scope, prefix, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const setVal = (key, value) => {
+      const control = modelOptionControl(scope, prefix, key);
+      if (control) control.value = value === undefined || value === null ? '' : String(value);
+    };
+    setVal('thinking_level', o.thinking_level || '');
+    setVal('reasoning', o.reasoning === true ? 'true' : (o.reasoning === false ? 'false' : ''));
+    setVal('supports_images', o.supports_images === true ? 'true' : (o.supports_images === false ? 'false' : ''));
+    setVal('context_window', o.context_window ?? '');
+    setVal('max_tokens', o.max_tokens ?? '');
+    setVal('temperature', o.temperature ?? '');
+    setVal('top_p', o.top_p ?? '');
+    setVal('extra', extraJsonFromOptions(o));
+  }
+
+  function collectModelOptions(scope, prefix) {
+    const out = {};
+    const read = (key) => modelOptionControl(scope, prefix, key);
+    const thinking = read('thinking_level');
+    if (thinking && thinking.value) out.thinking_level = thinking.value;
+    const reasoning = read('reasoning');
+    if (reasoning && reasoning.value) out.reasoning = reasoning.value === 'true';
+    const images = read('supports_images');
+    if (images && images.value) out.supports_images = images.value === 'true';
+    const readNumber = (key, integer = false) => {
+      const control = read(key);
+      if (!control) return undefined;
+      const raw = control.value.trim();
+      if (!raw) return undefined;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) throw new Error('Model options must contain valid numbers');
+      return integer ? Math.trunc(value) : value;
+    };
+    const contextWindow = readNumber('context_window', true);
+    if (contextWindow !== undefined) out.context_window = contextWindow;
+    const maxTokens = readNumber('max_tokens', true);
+    if (maxTokens !== undefined) out.max_tokens = maxTokens;
+    const temperature = readNumber('temperature');
+    if (temperature !== undefined) out.temperature = temperature;
+    const topP = readNumber('top_p');
+    if (topP !== undefined) out.top_p = topP;
+    const extraControl = read('extra');
+    const extraRaw = extraControl ? extraControl.value.trim() : '';
+    if (extraRaw) {
+      let parsed;
+      try {
+        parsed = JSON.parse(extraRaw);
+      } catch {
+        throw new Error('Advanced model JSON is invalid');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Advanced model JSON must be an object');
+      }
+      out.extra = parsed;
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
+  function applyModelDefaultsForSelection(scope, prefix, providerId, modelId) {
+    const template = findProviderTemplate(providerId);
+    const model = findProviderModel(template, modelId);
+    fillModelOptions(scope, prefix, model && model.options ? model.options : {});
+  }
+
   function populateModelInputs() {
     const providerList = $('providerList');
     const modelList = $('modelList');
-    const providers = modelsInfo.providers || [];
-    providerList.innerHTML = providers
-      .map((p) => `<option value="${escapeHtml(p.provider)}"></option>`)
-      .join('');
+    const providers = providerTemplates();
+    if (providerList) {
+      providerList.innerHTML = providers
+        .map((p) => `<option value="${escapeHtml(p.id || p.provider)}"></option>`)
+        .join('');
+    }
     const models = [];
     for (const p of providers) {
       for (const m of p.models || []) {
         models.push(`${m.id}`);
       }
     }
-    modelList.innerHTML = [...new Set(models)]
+    const datalistHtml = [...new Set(models)]
       .map((m) => `<option value="${escapeHtml(m)}"></option>`)
       .join('');
+    if (modelList) modelList.innerHTML = datalistHtml;
+    for (const id of ['ntModelList', 'settingsModelList']) {
+      const list = $(id);
+      if (list) list.innerHTML = datalistHtml;
+    }
+    for (const [select, keep] of [
+      [els.ncProvider, els.ncProvider?.value || ''],
+      [els.ntProvider, els.ntProvider?.value || ''],
+      [els.daProvider, els.daProvider?.value || ''],
+      [els.settingsProvider, els.settingsProvider?.value || ''],
+    ]) {
+      if (select) fillProviderSelect(select, keep || settingsDefaults().provider || '');
+    }
+    document.querySelectorAll('[data-field="provider"]').forEach((select) => {
+      const current = select.value || '';
+      select.innerHTML = providerOptionsHtml(current, true);
+      select.value = current;
+    });
+    if (els.settingsModal && !els.settingsModal.classList.contains('hidden')) renderSettingsProvidersList();
   }
 
   function workspaceOptions() {
@@ -3588,8 +3750,13 @@
     const defaults = settingsDefaults();
     els.ncWorkspace.value = firstExisting ? firstExisting.id : '__new__';
     els.ncCwd.value = firstExisting?.cwd || defaults.cwd || '/workspace';
-    els.ncProvider.value = defaults.provider || '';
+    fillProviderSelect(els.ncProvider, defaults.provider || '');
     els.ncModel.value = defaults.model || '';
+    const defaultTpl = findProviderTemplate(els.ncProvider.value);
+    const defaultTplModel = findProviderModel(defaultTpl, els.ncModel.value);
+    fillModelOptions(document, 'nc', (defaults.model_options && Object.keys(defaults.model_options).length)
+      ? defaults.model_options
+      : (defaultTplModel && defaultTplModel.options ? defaultTplModel.options : {}));
     els.ncNetworkPolicy.value = defaults.network_policy || 'allowlist';
     els.ncAllow.value = (defaults.network_allow || []).join('\n');
     updateNewChatNetworkFields();
@@ -3615,10 +3782,16 @@
     els.ncWorkspaceLabel.value = '';
     els.ncTitle.value = chat.title || '';
     els.ncCwd.value = chat.cwd || defaults.cwd || '/workspace';
-    els.ncProvider.value = chat.provider || defaults.provider || '';
+    fillProviderSelect(els.ncProvider, chat.provider || defaults.provider || '');
     let model = chat.model || '';
     if (chat.provider && model.startsWith(`${chat.provider}/`)) model = model.slice(chat.provider.length + 1);
     els.ncModel.value = model || defaults.model || '';
+    const editTpl = findProviderTemplate(els.ncProvider.value);
+    const editTplModel = findProviderModel(editTpl, els.ncModel.value);
+    const savedOpts = chat.model_options && Object.keys(chat.model_options).length
+      ? chat.model_options
+      : (editTplModel && editTplModel.options ? editTplModel.options : {});
+    fillModelOptions(document, 'nc', savedOpts);
     const net = chat.network || { mode: defaults.network_policy, allow: defaults.network_allow };
     els.ncNetworkPolicy.value = net.mode || 'allowlist';
     els.ncAllow.value = (net.allow || []).join('\n');
@@ -3665,6 +3838,14 @@
       .split(/[\n,;]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    let modelOptions;
+    try {
+      modelOptions = collectModelOptions(document, 'nc');
+    } catch (err) {
+      els.newChatError.textContent = err.message;
+      els.newChatError.classList.remove('hidden');
+      return;
+    }
     const payload = {
       title,
       workspace_id: workspaceId === '__new__' ? null : workspaceId,
@@ -3672,6 +3853,7 @@
       cwd: els.ncCwd.value.trim(),
       provider: els.ncProvider.value.trim(),
       model: els.ncModel.value.trim(),
+      model_options: modelOptions || {},
       agent_name: els.ncAgentName.value.trim(),
       system_prompt: els.ncSystemPrompt.value.trim(),
       skills: selectedSkillIds(els.ncSkills),
@@ -3763,7 +3945,75 @@
       <label class="field">
         <span>System prompt / role instructions</span>
         <textarea data-field="system_prompt" rows="2" placeholder="What should this agent focus on? e.g. You own frontend files and report to the master."></textarea>
-      </label>`;
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>Provider template</span>
+          <select data-field="provider"></select>
+        </label>
+        <label class="field">
+          <span>Model</span>
+          <input data-field="model" maxlength="160" list="modelList" placeholder="Use team default model" autocomplete="off">
+        </label>
+      </div>
+      <details class="model-options agent-model-options">
+        <summary>Model options <span class="muted">(thinking level, limits, sampling)</span></summary>
+        <div class="field-row">
+          <label class="field">
+            <span>Thinking level</span>
+            <select data-opt="thinking_level">
+              <option value="">Inherit / default</option>
+              <option value="off">off</option>
+              <option value="minimal">minimal</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Reasoning capable</span>
+            <select data-opt="reasoning">
+              <option value="">Inherit / default</option>
+              <option value="true">Yes</option>
+              <option value="false">No</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Image input</span>
+            <select data-opt="supports_images">
+              <option value="">Inherit / default</option>
+              <option value="true">Supported</option>
+              <option value="false">Text only</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>Context window (tokens)</span>
+            <input data-opt="context_window" type="number" min="1" step="1" placeholder="Inherit / default" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Max output tokens</span>
+            <input data-opt="max_tokens" type="number" min="1" step="1" placeholder="Inherit / default" autocomplete="off">
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>Temperature</span>
+            <input data-opt="temperature" type="number" min="0" max="2" step="0.01" placeholder="Inherit / default" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Top P</span>
+            <input data-opt="top_p" type="number" min="0" max="1" step="0.01" placeholder="Inherit / default" autocomplete="off">
+          </label>
+        </div>
+        <label class="field">
+          <span>Advanced model JSON (optional)</span>
+          <textarea data-opt="extra" rows="2" placeholder='{"thinkingLevelMap": {"off": "off"}}'></textarea>
+        </label>
+      </details>`;
     els.teamAgentRows.appendChild(row);
     const titleInput = row.querySelector('[data-field="title"]');
     const nameInput = row.querySelector('[data-field="agent_name"]');
@@ -3771,6 +4021,15 @@
     titleInput.value = opts.title || `Member ${existingCount + 1}`;
     nameInput.value = opts.agent_name || '';
     promptInput.value = opts.system_prompt ?? DEFAULT_MEMBER_PROMPT;
+    const rowProvider = row.querySelector('[data-field="provider"]');
+    const rowModel = row.querySelector('[data-field="model"]');
+    fillProviderSelect(rowProvider, opts.provider || '', true);
+    rowModel.value = opts.model || '';
+    fillModelOptions(row, null, opts.model_options || {});
+    rowModel.addEventListener('change', () => {
+      const provider = rowProvider.value || els.ntProvider.value;
+      applyModelDefaultsForSelection(row, null, provider, rowModel.value.trim());
+    });
     if (opts.master) {
       const radio = row.querySelector('input[name="teamMaster"]');
       radio.checked = true;
@@ -3878,8 +4137,13 @@
     const defaults = settingsDefaults();
     els.ntWorkspace.value = firstExisting ? firstExisting.id : '__new__';
     els.ntCwd.value = firstExisting?.cwd || defaults.cwd || '/workspace';
-    els.ntProvider.value = defaults.provider || '';
+    fillProviderSelect(els.ntProvider, defaults.provider || '');
     els.ntModel.value = defaults.model || '';
+    const ntDefaultTpl = findProviderTemplate(els.ntProvider.value);
+    const ntDefaultModel = findProviderModel(ntDefaultTpl, els.ntModel.value);
+    fillModelOptions(document, 'nt', (defaults.model_options && Object.keys(defaults.model_options).length)
+      ? defaults.model_options
+      : (ntDefaultModel && ntDefaultModel.options ? ntDefaultModel.options : {}));
     els.ntNetworkPolicy.value = defaults.network_policy || 'allowlist';
     els.ntAllow.value = (defaults.network_allow || []).join('\n');
     updateNewTeamNetworkFields();
@@ -3938,10 +4202,16 @@
     const defaults = settingsDefaults();
     els.ntName.value = team.name || '';
     els.ntCwd.value = team.cwd || defaults.cwd || '/workspace';
-    els.ntProvider.value = team.provider || defaults.provider || '';
+    fillProviderSelect(els.ntProvider, team.provider || defaults.provider || '');
     let model = team.model || '';
     if (team.provider && model.startsWith(`${team.provider}/`)) model = model.slice(team.provider.length + 1);
     els.ntModel.value = model || defaults.model || '';
+    const teamTpl = findProviderTemplate(els.ntProvider.value);
+    const teamTplModel = findProviderModel(teamTpl, els.ntModel.value);
+    const teamOpts = team.model_options && Object.keys(team.model_options).length
+      ? team.model_options
+      : (teamTplModel && teamTplModel.options ? teamTplModel.options : {});
+    fillModelOptions(document, 'nt', teamOpts);
     const net = team.network || { mode: defaults.network_policy, allow: defaults.network_allow };
     els.ntNetworkPolicy.value = net.mode || 'allowlist';
     els.ntAllow.value = (net.allow || []).join('\n');
@@ -3961,12 +4231,20 @@
     });
     const agents = Array.isArray(team.agents) ? team.agents.slice(0, MAX_TEAM_MEMBERS) : [];
     agents.forEach((agent, idx) => {
+      const sameProvider = !agent.provider || agent.provider === (team.provider || '');
+      const sameModel = !agent.model || agent.model === model;
+      const agentOpts = agent.model_options && Object.keys(agent.model_options).length
+        && JSON.stringify(agent.model_options) !== JSON.stringify(teamOpts)
+        ? agent.model_options : null;
       addTeamAgentRow({
         title: agent.title || `Agent ${idx + 1}`,
         agent_name: agent.agent_name || '',
         system_prompt: agent.system_prompt ?? DEFAULT_MEMBER_PROMPT,
         master: Boolean(agent.is_master || agent.role === 'master'),
         chat_id: agent.chat_id || '',
+        provider: sameProvider ? '' : (agent.provider || ''),
+        model: sameModel ? '' : (agent.model || ''),
+        model_options: agentOpts || {},
       });
     });
     if (!els.teamAgentRows.querySelector('input[name="teamMaster"]:checked')) {
@@ -4136,6 +4414,7 @@
           max_agents: maxAgents,
           provider: els.ntProvider.value.trim() || null,
           model: els.ntModel.value.trim() || null,
+          model_options: collectModelOptions(document, 'nt'),
         },
       });
       const proposal = result.proposal || {};
@@ -4175,13 +4454,23 @@
       els.newTeamError.classList.remove('hidden');
       return;
     }
-    const agents = rows.map((row) => ({
-      chat_id: row.getAttribute('data-chat-id') || null,
-      title: row.querySelector('[data-field="title"]').value.trim(),
-      agent_name: row.querySelector('[data-field="agent_name"]').value.trim() || null,
-      system_prompt: row.querySelector('[data-field="system_prompt"]').value.trim() || null,
-      is_master: row.querySelector('input[name="teamMaster"]').checked,
-    }));
+    let agents;
+    try {
+      agents = rows.map((row) => ({
+        chat_id: row.getAttribute('data-chat-id') || null,
+        title: row.querySelector('[data-field="title"]').value.trim(),
+        agent_name: row.querySelector('[data-field="agent_name"]').value.trim() || null,
+        system_prompt: row.querySelector('[data-field="system_prompt"]').value.trim() || null,
+        provider: row.querySelector('[data-field="provider"]').value.trim() || null,
+        model: row.querySelector('[data-field="model"]').value.trim() || null,
+        model_options: collectModelOptions(row, null),
+        is_master: row.querySelector('input[name="teamMaster"]').checked,
+      }));
+    } catch (err) {
+      els.newTeamError.textContent = err.message;
+      els.newTeamError.classList.remove('hidden');
+      return;
+    }
     if (agents.some((a) => !a.title)) {
       els.newTeamError.textContent = 'Every agent needs a title.';
       els.newTeamError.classList.remove('hidden');
@@ -4209,6 +4498,7 @@
       cwd: els.ntCwd.value.trim(),
       provider: els.ntProvider.value.trim(),
       model: els.ntModel.value.trim(),
+      model_options: collectModelOptions(document, 'nt') || {},
       network: {
         mode: els.ntNetworkPolicy.value,
         allow,
@@ -4276,8 +4566,13 @@
     els.daTitle.value = `Member ${members.length + 1}`;
     els.daAgentName.value = '';
     els.daSystemPrompt.value = DEFAULT_MEMBER_PROMPT;
-    els.daProvider.value = defaults.provider || '';
+    fillProviderSelect(els.daProvider, defaults.provider || '');
     els.daModel.value = defaults.model || '';
+    const daTpl = findProviderTemplate(els.daProvider.value);
+    const daTplModel = findProviderModel(daTpl, els.daModel.value);
+    fillModelOptions(document, 'da', (defaults.model_options && Object.keys(defaults.model_options).length)
+      ? defaults.model_options
+      : (daTplModel && daTplModel.options ? daTplModel.options : {}));
     els.daAllowSkillTools.checked = false;
     populateModelInputs();
     sessionSkills = [];
@@ -4306,12 +4601,21 @@
       els.addTeamAgentError.classList.remove('hidden');
       return;
     }
+    let modelOptions;
+    try {
+      modelOptions = collectModelOptions(document, 'da');
+    } catch (err) {
+      els.addTeamAgentError.textContent = err.message;
+      els.addTeamAgentError.classList.remove('hidden');
+      return;
+    }
     const payload = {
       title,
       agent_name: els.daAgentName.value.trim() || null,
       system_prompt: els.daSystemPrompt.value.trim() || null,
       provider: els.daProvider.value.trim() || null,
       model: els.daModel.value.trim() || null,
+      model_options: modelOptions,
       skills: selectedSkillIds(els.daSkills),
       allow_skill_tools: Boolean(els.daAllowSkillTools?.checked),
     };
@@ -4558,6 +4862,7 @@
       cwd: els.ncCwd.value.trim() || null,
       provider: els.ncProvider.value.trim() || null,
       model: els.ncModel.value.trim() || null,
+      model_options: collectModelOptions(document, 'nc') || {},
       agent_name: els.ncAgentName.value.trim() || null,
       system_prompt: els.ncSystemPrompt.value.trim() || null,
       skills: selectedSkillIds(els.ncSkills),
@@ -4574,8 +4879,9 @@
     const d = tpl.data || {};
     if (typeof d.title === 'string') els.ncTitle.value = d.title;
     if (typeof d.cwd === 'string') els.ncCwd.value = d.cwd;
-    if (typeof d.provider === 'string') els.ncProvider.value = d.provider;
+    if (typeof d.provider === 'string') fillProviderSelect(els.ncProvider, d.provider);
     if (typeof d.model === 'string') els.ncModel.value = d.model;
+    if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nc', d.model_options);
     if (typeof d.agent_name === 'string') els.ncAgentName.value = d.agent_name;
     if (typeof d.system_prompt === 'string') els.ncSystemPrompt.value = d.system_prompt;
     if (typeof d.allow_skill_tools === 'boolean' && els.ncAllowSkillTools) els.ncAllowSkillTools.checked = d.allow_skill_tools;
@@ -4593,6 +4899,9 @@
       title: row.querySelector('[data-field="title"]').value.trim(),
       agent_name: row.querySelector('[data-field="agent_name"]').value.trim() || null,
       system_prompt: row.querySelector('[data-field="system_prompt"]').value.trim() || null,
+      provider: row.querySelector('[data-field="provider"]').value.trim() || null,
+      model: row.querySelector('[data-field="model"]').value.trim() || null,
+      model_options: collectModelOptions(row, null),
       is_master: row.querySelector('input[name="teamMaster"]').checked,
     }));
     return {
@@ -4600,6 +4909,7 @@
       cwd: els.ntCwd.value.trim() || null,
       provider: els.ntProvider.value.trim() || null,
       model: els.ntModel.value.trim() || null,
+      model_options: collectModelOptions(document, 'nt') || {},
       network: {
         mode: els.ntNetworkPolicy.value || 'allowlist',
         allow: splitListInput(els.ntAllow.value),
@@ -4615,8 +4925,9 @@
     const d = tpl.data || {};
     if (typeof d.name === 'string') els.ntName.value = d.name;
     if (typeof d.cwd === 'string') els.ntCwd.value = d.cwd;
-    if (typeof d.provider === 'string') els.ntProvider.value = d.provider;
+    if (typeof d.provider === 'string') fillProviderSelect(els.ntProvider, d.provider);
     if (typeof d.model === 'string') els.ntModel.value = d.model;
+    if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nt', d.model_options);
     if (typeof d.allow_skill_tools === 'boolean' && els.ntAllowSkillTools) els.ntAllowSkillTools.checked = d.allow_skill_tools;
     applyLimitsToForm('nt', d.limits);
     if (d.network && typeof d.network === 'object') {
@@ -4635,6 +4946,9 @@
           title: data.title || `Agent ${idx + 1}`,
           agent_name: data.agent_name || '',
           system_prompt: data.system_prompt ?? DEFAULT_MEMBER_PROMPT,
+          provider: data.provider || '',
+          model: data.model || '',
+          model_options: data.model_options || {},
           master: idx === masterIdx,
         });
       });
@@ -4714,14 +5028,261 @@
   }
 
   // ---------- Settings ----------
+  function selectedAttr(value, expected) {
+    return value === expected ? ' selected' : '';
+  }
+
+  function modelOptionSelectHtml(key, label, options) {
+    return `<label class="field"><span>${label}</span><select data-opt="${key}">${options}</select></label>`;
+  }
+
+  function providerModelRowHtml(model = {}) {
+    const o = model.options && typeof model.options === 'object' ? model.options : {};
+    const thinking = o.thinking_level || '';
+    const reasoning = o.reasoning === true ? 'true' : (o.reasoning === false ? 'false' : '');
+    const images = o.supports_images === true ? 'true' : (o.supports_images === false ? 'false' : '');
+    const thinkingOptions = ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+      .map((v) => `<option value="${v}"${selectedAttr(thinking, v)}>${v || 'Inherit / default'}</option>`).join('');
+    const boolOptions = (value) => `<option value=""${selectedAttr(value, '')}>Inherit / default</option>`
+      + `<option value="true"${selectedAttr(value, 'true')}>Yes</option>`
+      + `<option value="false"${selectedAttr(value, 'false')}>No</option>`;
+    return `<div class="provider-model-row" data-provider-model>
+      <div class="provider-model-row-head">
+        <div class="field-row provider-model-fields">
+          <label class="field"><span>Model ID</span><input data-model-field="id" value="${escapeHtml(model.id || '')}" placeholder="e.g. gpt-4.1" autocomplete="off"></label>
+          <label class="field"><span>Display name</span><input data-model-field="name" value="${escapeHtml(model.name || '')}" placeholder="Optional" autocomplete="off"></label>
+        </div>
+        <button type="button" class="btn ghost small danger" data-remove-provider-model>Remove</button>
+      </div>
+      <details class="model-options">
+        <summary>Model options <span class="muted">(thinking, limits, sampling)</span></summary>
+        <div class="field-row">
+          ${modelOptionSelectHtml('thinking_level', 'Thinking level', thinkingOptions)}
+          ${modelOptionSelectHtml('reasoning', 'Reasoning capable', boolOptions(reasoning))}
+          ${modelOptionSelectHtml('supports_images', 'Image input', `<option value=""${selectedAttr(images, '')}>Inherit / default</option><option value="true"${selectedAttr(images, 'true')}>Supported</option><option value="false"${selectedAttr(images, 'false')}>Text only</option>`)}
+        </div>
+        <div class="field-row">
+          <label class="field"><span>Context window (tokens)</span><input data-opt="context_window" type="number" min="1" step="1" value="${escapeHtml(o.context_window ?? '')}" placeholder="Default" autocomplete="off"></label>
+          <label class="field"><span>Max output tokens</span><input data-opt="max_tokens" type="number" min="1" step="1" value="${escapeHtml(o.max_tokens ?? '')}" placeholder="Default" autocomplete="off"></label>
+        </div>
+        <div class="field-row">
+          <label class="field"><span>Temperature</span><input data-opt="temperature" type="number" min="0" max="2" step="0.01" value="${escapeHtml(o.temperature ?? '')}" placeholder="Default" autocomplete="off"></label>
+          <label class="field"><span>Top P</span><input data-opt="top_p" type="number" min="0" max="1" step="0.01" value="${escapeHtml(o.top_p ?? '')}" placeholder="Default" autocomplete="off"></label>
+        </div>
+        <label class="field"><span>Advanced model JSON (optional)</span><textarea data-opt="extra" rows="2">${escapeHtml(extraJsonFromOptions(o))}</textarea></label>
+      </details>
+    </div>`;
+  }
+
+  function providerCardHtml(p) {
+    const apiOptions = ['', 'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'bedrock-converse-stream', 'mistral-conversations'];
+    const api = p.api || '';
+    if (api && !apiOptions.includes(api)) apiOptions.push(api);
+    const apiHtml = apiOptions.map((v) => `<option value="${escapeHtml(v)}"${selectedAttr(api, v)}>${escapeHtml(v || 'Provider default')}</option>`).join('');
+    const envText = Object.entries(p.env || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+    const compatText = p.compat && typeof p.compat === 'object' ? JSON.stringify(p.compat, null, 2) : '';
+    const models = Array.isArray(p.models) ? p.models : [];
+    const viaRelay = p.via_relay !== false;
+    return `<div class="provider-card" data-provider-id="${escapeHtml(p.id || '')}">
+      <div class="provider-card-head">
+        <div><strong>${escapeHtml(p.name || p.id || 'Provider')}</strong> <span class="muted">${escapeHtml(p.id || '')}</span></div>
+        <div class="provider-card-actions">
+          <button type="button" class="btn primary small" data-save-provider>Save</button>
+          <button type="button" class="btn ghost small danger" data-delete-provider>Delete</button>
+        </div>
+      </div>
+      <div class="field-row">
+        <label class="field"><span>Display name</span><input data-provider-field="name" value="${escapeHtml(p.name || '')}" placeholder="OpenAI" autocomplete="off"></label>
+        <label class="field"><span>Provider ID</span><input data-provider-field="provider" value="${escapeHtml(p.provider || '')}" placeholder="openai" autocomplete="off"></label>
+        <label class="field"><span>API type</span><select data-provider-field="api">${apiHtml}</select></label>
+      </div>
+      <div class="field-row">
+        <label class="field"><span>Base URL</span><input data-provider-field="base_url" value="${escapeHtml(p.base_url || '')}" placeholder="https://api.openai.com/v1" autocomplete="off"></label>
+        <label class="field"><span>API key / secret</span><input data-provider-field="api_key" value="${escapeHtml(p.api_key || '')}" placeholder="$OPENAI_API_KEY, literal, or !command" autocomplete="off"></label>
+      </div>
+      <label class="skill-save-check provider-relay-check"><input type="checkbox" data-provider-field="via_relay"${viaRelay ? ' checked' : ''}> Route through internal model-relay (recommended for OpenAI-compatible providers)</label>
+      <details class="provider-advanced">
+        <summary>Advanced: environment variables, compatibility</summary>
+        <div class="field-row">
+          <label class="field"><span>Environment variables (KEY=VALUE per line)</span><textarea data-provider-field="env" rows="3" placeholder="AWS_REGION=us-east-1&#10;AWS_BEARER_TOKEN_BEDROCK=...">${escapeHtml(envText)}</textarea></label>
+          <label class="field"><span>Provider compatibility JSON (optional)</span><textarea data-provider-field="compat" rows="3" placeholder='{"supportsDeveloperRole": false}'>${escapeHtml(compatText)}</textarea></label>
+        </div>
+        <span class="help">Bedrock authenticates with AWS credentials from the container environment or the env vars above. OpenAI can use the API key above or OPENAI_API_KEY from .env.</span>
+      </details>
+      <div class="provider-models-head">
+        <span>Models</span>
+        <button type="button" class="btn ghost small" data-add-provider-model>＋ Add model</button>
+      </div>
+      <div class="provider-models-list" data-provider-models>
+        ${models.map((m) => providerModelRowHtml(m)).join('')}
+      </div>
+    </div>`;
+  }
+
+  function showSettingsError(message) {
+    if (!els.settingsError) return;
+    els.settingsError.textContent = message || '';
+    els.settingsError.classList.toggle('hidden', !message);
+  }
+
+  function bindProviderModelRow(row) {
+    const removeBtn = row.querySelector('[data-remove-provider-model]');
+    if (removeBtn) removeBtn.addEventListener('click', () => row.remove());
+  }
+
+  function readProviderCard(card) {
+    const field = (name) => card.querySelector(`[data-provider-field="${name}"]`);
+    const env = {};
+    for (const line of field('env').value.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const idx = trimmed.indexOf('=');
+      if (idx <= 0) throw new Error('Environment variables must use KEY=VALUE format');
+      env[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim();
+    }
+    let compat = null;
+    const compatRaw = field('compat').value.trim();
+    if (compatRaw) {
+      try {
+        compat = JSON.parse(compatRaw);
+      } catch {
+        throw new Error('Provider compatibility JSON is invalid');
+      }
+      if (!compat || typeof compat !== 'object' || Array.isArray(compat)) {
+        throw new Error('Provider compatibility JSON must be an object');
+      }
+    }
+    const models = [...card.querySelectorAll('[data-provider-model]')].map((row) => {
+      const id = row.querySelector('[data-model-field="id"]').value.trim();
+      const name = row.querySelector('[data-model-field="name"]').value.trim();
+      if (!id) return null;
+      const options = collectModelOptions(row, null) || {};
+      return { id, name: name || null, options };
+    }).filter(Boolean);
+    return {
+      name: field('name').value.trim(),
+      provider: field('provider').value.trim(),
+      api: field('api').value.trim(),
+      base_url: field('base_url').value.trim(),
+      api_key: field('api_key').value.trim(),
+      via_relay: Boolean(field('via_relay').checked),
+      env,
+      compat: compat || null,
+      models,
+    };
+  }
+
+  async function saveProviderCard(card) {
+    showSettingsError('');
+    const id = card.getAttribute('data-provider-id');
+    if (!id) return;
+    let payload;
+    try {
+      payload = readProviderCard(card);
+    } catch (err) {
+      showSettingsError(err.message);
+      return;
+    }
+    const saveBtn = card.querySelector('[data-save-provider]');
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving…'; }
+    try {
+      await api(`/api/providers/${encodeURIComponent(id)}`, { method: 'PUT', body: payload });
+      await fetchModels();
+      renderSettingsProvidersList();
+      fillSettingsForm();
+      toast(`Saved provider template "${payload.name || id}"`, 'success');
+    } catch (err) {
+      showSettingsError(err.message || 'Failed to save provider template');
+    } finally {
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
+    }
+  }
+
+  async function deleteProviderCard(card) {
+    const id = card.getAttribute('data-provider-id');
+    if (!id) return;
+    const name = card.querySelector('[data-provider-field="name"]')?.value.trim() || id;
+    if (!confirm(`Delete provider template "${name}"? Agents using it will need another provider template.`)) return;
+    showSettingsError('');
+    try {
+      await api(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await fetchModels();
+      renderSettingsProvidersList();
+      fillSettingsForm();
+      toast(`Deleted provider template "${name}"`, 'success');
+    } catch (err) {
+      showSettingsError(err.message || 'Failed to delete provider template');
+    }
+  }
+
+  async function addProviderTemplate() {
+    showSettingsError('');
+    const suffix = Date.now().toString(36).slice(-5);
+    try {
+      const providerId = `custom-${suffix}`;
+      await api('/api/providers', {
+        method: 'POST',
+        body: {
+          name: 'New provider',
+          provider: providerId,
+          api: 'openai-completions',
+          base_url: '',
+          api_key: '',
+          via_relay: true,
+          models: [],
+        },
+      });
+      await fetchModels();
+      renderSettingsProvidersList();
+      fillSettingsForm();
+      toast('Added provider template — edit it and click Save', 'success');
+    } catch (err) {
+      showSettingsError(err.message || 'Failed to add provider template');
+    }
+  }
+
+  function renderSettingsProvidersList() {
+    if (!els.settingsProvidersList) return;
+    const list = providerTemplates();
+    if (!list.length) {
+      els.settingsProvidersList.innerHTML = '<span class="skill-empty">No provider templates. Add one to configure Ollama, OpenAI, Bedrock or a custom endpoint.</span>';
+      return;
+    }
+    els.settingsProvidersList.innerHTML = list.map(providerCardHtml).join('');
+    els.settingsProvidersList.querySelectorAll('.provider-card').forEach((card) => {
+      card.querySelectorAll('[data-provider-model]').forEach(bindProviderModelRow);
+      const addModelBtn = card.querySelector('[data-add-provider-model]');
+      if (addModelBtn) {
+        addModelBtn.addEventListener('click', () => {
+          const listEl = card.querySelector('[data-provider-models]');
+          if (!listEl) return;
+          const wrapper = document.createElement('div');
+          wrapper.innerHTML = providerModelRowHtml({});
+          const row = wrapper.firstElementChild;
+          listEl.appendChild(row);
+          bindProviderModelRow(row);
+          row.querySelector('[data-model-field="id"]')?.focus();
+        });
+      }
+      card.querySelector('[data-save-provider]')?.addEventListener('click', () => saveProviderCard(card));
+      card.querySelector('[data-delete-provider]')?.addEventListener('click', () => deleteProviderCard(card));
+    });
+  }
+
   function updateSettingsNetworkFields() {
     els.settingsAllowWrap.classList.toggle('hidden', els.settingsNetworkPolicy.value !== 'allowlist');
   }
 
   function fillSettingsForm() {
     const d = settingsDefaults();
-    els.settingsProvider.value = d.provider || '';
+    fillProviderSelect(els.settingsProvider, d.provider || '');
     els.settingsModel.value = d.model || '';
+    const tpl = findProviderTemplate(els.settingsProvider.value);
+    const tplModel = findProviderModel(tpl, els.settingsModel.value);
+    const opts = d.model_options && Object.keys(d.model_options).length
+      ? d.model_options
+      : (tplModel && tplModel.options ? tplModel.options : {});
+    fillModelOptions(document, 'settings', opts);
     els.settingsCwd.value = d.cwd || '/workspace';
     els.settingsNetworkPolicy.value = d.network_policy || 'allowlist';
     els.settingsAllow.value = (d.network_allow || []).join('\n');
@@ -4749,6 +5310,7 @@
     els.settingsSkillStatus.textContent = '';
     populateModelInputs();
     fillSettingsForm();
+    renderSettingsProvidersList();
     renderSettingsSkillsList();
     openModal(els.settingsModal);
     fetchSkills(true).then(() => {
@@ -4765,6 +5327,7 @@
         defaults: {
           provider: els.settingsProvider.value.trim(),
           model: els.settingsModel.value.trim(),
+          model_options: collectModelOptions(document, 'settings') || {},
           cwd: els.settingsCwd.value.trim(),
           network_policy: els.settingsNetworkPolicy.value,
           network_allow: splitListInput(els.settingsAllow.value),
@@ -5398,6 +5961,16 @@
     });
 
     els.settingsForm.addEventListener('submit', submitSettings);
+    if (els.settingsAddProvider) els.settingsAddProvider.addEventListener('click', addProviderTemplate);
+    for (const prefix of ['nc', 'nt', 'da', 'settings']) {
+      const providerEl = $(`${prefix}Provider`);
+      const modelEl = $(`${prefix}Model`);
+      if (modelEl) {
+        modelEl.addEventListener('change', () => {
+          applyModelDefaultsForSelection(document, prefix, providerEl ? providerEl.value : '', modelEl.value.trim());
+        });
+      }
+    }
     els.settingsNetworkPolicy.addEventListener('change', updateSettingsNetworkFields);
     els.settingsSkillUpload.addEventListener('change', () => {
       if (els.settingsSkillUpload.files && els.settingsSkillUpload.files.length) {

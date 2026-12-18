@@ -22,7 +22,15 @@ pub struct Config {
     pub network_backend: String,
     pub max_terminal_lines: u32,
     pub llm_base_url: String,
+    pub llm_upstream_url: String,
+    pub llm_api: String,
     pub llm_api_key: String,
+    pub llm_context_window: u64,
+    pub llm_supports_images: bool,
+    pub llm_compat_no_developer_role: bool,
+    pub llm_compat_no_reasoning_effort: bool,
+    pub model_relay_url: String,
+    pub relay_routes_file: PathBuf,
     pub llm_plan_timeout_secs: u64,
 }
 
@@ -64,7 +72,20 @@ impl Config {
             network_backend: env_or("NETWORK_BACKEND", "egress-proxy"),
             max_terminal_lines,
             llm_base_url: env_or("LLM_BASE_URL", "http://model-relay:18999/v1"),
+            llm_upstream_url: env_or("LLM_UPSTREAM_URL", "http://host.docker.internal:11434"),
+            llm_api: env_or("LLM_API", "openai-completions"),
             llm_api_key: env_or("LLM_API_KEY", "ollama"),
+            llm_context_window: env_or("LLM_CONTEXT_WINDOW", "262144")
+                .parse()
+                .unwrap_or(262144),
+            llm_supports_images: env_or("LLM_SUPPORTS_IMAGES", "1") != "0",
+            llm_compat_no_developer_role: env_or("LLM_COMPAT_NO_DEVELOPER_ROLE", "1") != "0",
+            llm_compat_no_reasoning_effort: env_or("LLM_COMPAT_NO_REASONING_EFFORT", "1") != "0",
+            model_relay_url: env_or("MODEL_RELAY_URL", "http://model-relay:18999"),
+            relay_routes_file: PathBuf::from(env_or(
+                "RELAY_ROUTES_FILE",
+                "/data/relay/routes.json",
+            )),
             llm_plan_timeout_secs,
         }
     }

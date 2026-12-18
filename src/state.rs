@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -102,6 +102,223 @@ pub struct LimitHit {
     pub triggered_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ModelOptions {
+    /// Pi thinking level: off | minimal | low | medium | high | xhigh | max
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_params: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<Value>,
+    /// Advanced fields merged directly into the Pi model entry
+    /// (for example inputLimits, thinkingLevelMap, headers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
+}
+
+pub fn normalize_thinking_level(raw: &str) -> Option<String> {
+    let value = raw.trim().to_ascii_lowercase();
+    if matches!(
+        value.as_str(),
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+impl ModelOptions {
+    pub fn normalized(self) -> Self {
+        let sampling_params = self.sampling_params.filter(|v| v.is_object());
+        let compat = self.compat.filter(|v| v.is_object());
+        let extra = self.extra.filter(|v| v.is_object());
+        Self {
+            thinking_level: self
+                .thinking_level
+                .as_deref()
+                .and_then(normalize_thinking_level),
+            context_window: self
+                .context_window
+                .filter(|v| *v > 0)
+                .map(|v| v.min(20_000_000)),
+            max_tokens: self
+                .max_tokens
+                .filter(|v| *v > 0)
+                .map(|v| v.min(2_000_000)),
+            reasoning: self.reasoning,
+            supports_images: self.supports_images,
+            temperature: self
+                .temperature
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 2.0)),
+            top_p: self
+                .top_p
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0)),
+            sampling_params,
+            compat,
+            extra,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.thinking_level.is_none()
+            && self.context_window.is_none()
+            && self.max_tokens.is_none()
+            && self.reasoning.is_none()
+            && self.supports_images.is_none()
+            && self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.sampling_params.is_none()
+            && self.compat.is_none()
+            && self.extra.is_none()
+    }
+
+    pub fn without_thinking(&self) -> Self {
+        let mut out = self.clone();
+        out.thinking_level = None;
+        out
+    }
+
+    /// Model-level options (everything except thinking_level) are equal?
+    pub fn model_level_eq(&self, other: &Self) -> bool {
+        self.without_thinking() == other.without_thinking()
+    }
+
+    /// Overlay this options object on top of a template/base options object.
+    /// Only fields explicitly set here replace base values.
+    pub fn merge_over(&self, base: &Self) -> Self {
+        Self {
+            thinking_level: self.thinking_level.clone().or_else(|| base.thinking_level.clone()),
+            context_window: self.context_window.or(base.context_window),
+            max_tokens: self.max_tokens.or(base.max_tokens),
+            reasoning: self.reasoning.or(base.reasoning),
+            supports_images: self.supports_images.or(base.supports_images),
+            temperature: self.temperature.or(base.temperature),
+            top_p: self.top_p.or(base.top_p),
+            sampling_params: self.sampling_params.clone().or_else(|| base.sampling_params.clone()),
+            compat: self.compat.clone().or_else(|| base.compat.clone()),
+            extra: self.extra.clone().or_else(|| base.extra.clone()),
+        }
+        .normalized()
+    }
+
+    pub fn fingerprint(&self) -> String {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        let serialized = serde_json::to_string(&self.without_thinking()).unwrap_or_default();
+        serialized.hash(&mut hasher);
+        format!("{:x}", hasher.finish())
+    }
+
+    pub fn to_model_entry(&self, id: &str, name: Option<&str>) -> Value {
+        let mut entry = serde_json::Map::new();
+        entry.insert("id".into(), Value::String(id.to_string()));
+        if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.insert("name".into(), Value::String(name.to_string()));
+        }
+        if let Some(extra) = self.extra.as_ref().and_then(Value::as_object) {
+            for (key, value) in extra {
+                entry.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(ctx) = self.context_window {
+            entry.insert("contextWindow".into(), Value::from(ctx));
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            entry.insert("maxTokens".into(), Value::from(max_tokens));
+        }
+        if let Some(reasoning) = self.reasoning {
+            entry.insert("reasoning".into(), Value::Bool(reasoning));
+        }
+        if let Some(images) = self.supports_images {
+            entry.insert(
+                "input".into(),
+                if images {
+                    serde_json::json!(["text", "image"])
+                } else {
+                    serde_json::json!(["text"])
+                },
+            );
+        }
+        let mut sampling = serde_json::Map::new();
+        if let Some(params) = self.sampling_params.as_ref().and_then(Value::as_object) {
+            for (key, value) in params {
+                sampling.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(temperature) = self.temperature {
+            sampling.insert("temperature".into(), Value::from(temperature));
+        }
+        if let Some(top_p) = self.top_p {
+            sampling.insert("top_p".into(), Value::from(top_p));
+        }
+        if !sampling.is_empty() {
+            entry.insert("samplingParams".into(), Value::Object(sampling));
+        }
+        if let Some(compat) = self.compat.clone() {
+            entry.insert("compat".into(), compat);
+        }
+        Value::Object(entry)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProviderModel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "ModelOptions::is_empty")]
+    pub options: ModelOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProviderTemplate {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Pi provider ID (for example ollama, openai or amazon-bedrock).
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_relay: Option<bool>,
+    #[serde(default)]
+    pub models: Vec<ProviderModel>,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +331,8 @@ pub struct AppSettings {
     pub default_network_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_network_allow: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "ModelOptions::is_empty")]
+    pub default_model_options: ModelOptions,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +391,8 @@ pub struct ChatMeta {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "ModelOptions::is_empty")]
+    pub model_options: ModelOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,6 +436,8 @@ pub struct TeamMeta {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "ModelOptions::is_empty")]
+    pub model_options: ModelOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -237,6 +460,10 @@ pub struct Store {
     pub templates: Vec<AgentTemplate>,
     #[serde(default)]
     pub settings: AppSettings,
+    #[serde(default)]
+    pub providers: Vec<ProviderTemplate>,
+    #[serde(default)]
+    pub providers_initialized: bool,
 }
 
 impl Store {
@@ -278,6 +505,7 @@ impl Store {
             allow_skill_tools: false,
             provider: None,
             model: None,
+            model_options: ModelOptions::default(),
             cwd: None,
             system_prompt: None,
             attachment_groups: Vec::new(),
@@ -329,6 +557,7 @@ pub struct ChatView {
     pub session_id: Option<String>,
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub model_options: ModelOptions,
     pub system_prompt: Option<String>,
     pub message_revision: String,
     pub message_count: usize,
@@ -537,6 +766,7 @@ pub fn build_view_observed(
                 allow_skill_tools: false,
                 provider: None,
                 model: None,
+                model_options: ModelOptions::default(),
                 cwd: None,
                 system_prompt: None,
                 attachment_groups: Vec::new(),
@@ -709,6 +939,7 @@ pub fn build_view_observed(
                 .or_else(|| reported_id.map(ToOwned::to_owned)),
             model,
             provider: meta.provider.clone(),
+            model_options: meta.model_options.clone().normalized(),
             system_prompt: meta.system_prompt.clone(),
             message_revision: session_summary_revision(&summary, session_path_string.as_deref()),
             message_count: summary.message_count,
@@ -896,6 +1127,9 @@ pub struct PolicyFile {
     pub updated_at: u64,
     pub tokens: HashMap<String, PolicyToken>,
     pub always_allow: Vec<String>,
+    /// Hosts required for model API traffic; allowed for every chat policy.
+    #[serde(default)]
+    pub model_hosts: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -927,6 +1161,7 @@ pub fn write_policy_file(cfg: &Config, store: &Store) {
         updated_at: unix_ms(),
         tokens,
         always_allow: cfg.network_default_allow.clone(),
+        model_hosts: crate::providers::model_hosts(store),
     };
     if let Some(parent) = cfg.policy_file.parent() {
         let _ = std::fs::create_dir_all(parent);

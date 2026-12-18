@@ -48,8 +48,12 @@ provider_cfg = {
 }
 if compat:
     provider_cfg["compat"] = compat
-with open("/data/pi-agent/models.json", "w", encoding="utf-8") as fh:
-    json.dump({"providers": {provider: provider_cfg}}, fh, indent=2)
+models_path = "/data/pi-agent/models.json"
+if not os.path.exists(models_path):
+    # Stormo's app owns models.json and rewrites it from provider templates.
+    # Only seed the legacy single-provider file if the app has not written one.
+    with open(models_path, "w", encoding="utf-8") as fh:
+        json.dump({"providers": {provider: provider_cfg}}, fh, indent=2)
 skills_dirs = [
     d
     for d in (

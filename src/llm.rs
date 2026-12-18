@@ -5,6 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::config::Config;
+use crate::state::ModelOptions;
 
 struct HttpUrl {
     host: String,
@@ -119,8 +120,11 @@ fn value_to_text(v: &Value) -> Option<String> {
 /// to the actual upstream LLM (including TLS if needed).
 pub async fn chat_completion(
     cfg: &Config,
+    base_url: &str,
+    api_key: &str,
     provider: &str,
     model: &str,
+    options: &ModelOptions,
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String, String> {
@@ -128,24 +132,40 @@ pub async fn chat_completion(
     if model.is_empty() {
         return Err("no LLM model configured (set a model in Settings or LLM_MODEL)".to_string());
     }
-    let base = cfg.llm_base_url.trim().trim_end_matches('/');
+    let base = base_url.trim().trim_end_matches('/');
     let url = parse_http_url(&format!("{base}/chat/completions"))?;
-    let payload = json!({
+    let mut payload = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
         ],
-        "temperature": 0.2,
         "stream": false
     });
+    if let Some(map) = payload.as_object_mut() {
+        if let Some(params) = options.sampling_params.as_ref().and_then(Value::as_object) {
+            for (key, value) in params {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+        map.insert(
+            "temperature".into(),
+            Value::from(options.temperature.unwrap_or(0.2)),
+        );
+        if let Some(top_p) = options.top_p {
+            map.insert("top_p".into(), Value::from(top_p));
+        }
+        if let Some(max_tokens) = options.max_tokens {
+            map.insert("max_tokens".into(), Value::from(max_tokens));
+        }
+    }
     let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
     let host_header = if url.port == 80 {
         url.host.clone()
     } else {
         format!("{}:{}", url.host, url.port)
     };
-    let api_key = cfg.llm_api_key.trim();
+    let api_key = api_key.trim();
     let mut request = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         url.path,

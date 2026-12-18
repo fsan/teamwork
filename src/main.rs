@@ -6,6 +6,7 @@ mod herdr;
 mod llm;
 mod openapi;
 mod pi_session;
+mod providers;
 mod skill_tools;
 mod skill_upload;
 mod skills;
@@ -52,7 +53,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let store_path = cfg.data_dir.join("state.json");
-    let store = Store::load(&store_path);
+    let mut store = Store::load(&store_path);
+    providers::seed_default_providers(&mut store, &cfg);
+    store.save(&store_path);
+    providers::sync_pi_models(&cfg, &store);
     write_policy_file(&cfg, &store);
 
     let herdr = HerdrClient::new(cfg.herdr_socket.clone());

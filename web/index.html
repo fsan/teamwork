@@ -189,14 +189,74 @@
         </label>
         <div class="field-row">
           <label class="field">
-            <span>Provider</span>
-            <input id="ntProvider" name="provider" placeholder="ollama" list="providerList" autocomplete="off">
+            <span>Provider template (team default)</span>
+            <select id="ntProvider" name="provider"></select>
           </label>
           <label class="field">
-            <span>Model</span>
+            <span>Model (team default)</span>
             <input id="ntModel" name="model" placeholder="model-id" list="modelList" autocomplete="off">
           </label>
         </div>
+        <details class="model-options">
+          <summary>Model options <span class="muted">(thinking level, limits, sampling)</span></summary>
+          <div class="field-row">
+            <label class="field">
+              <span>Thinking level</span>
+              <select id="ntThinkingLevel">
+                <option value="">Default</option>
+                <option value="off">off</option>
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Reasoning capable</span>
+              <select id="ntReasoning">
+                <option value="">Default</option>
+                <option value="true">Yes</option>
+                <option value="false">No</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Image input</span>
+              <select id="ntSupportsImages">
+                <option value="">Default</option>
+                <option value="true">Supported</option>
+                <option value="false">Text only</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Context window (tokens)</span>
+              <input id="ntContextWindow" type="number" min="1" step="1" placeholder="Default" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Max output tokens</span>
+              <input id="ntMaxTokens" type="number" min="1" step="1" placeholder="Default" autocomplete="off">
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Temperature</span>
+              <input id="ntTemperature" type="number" min="0" max="2" step="0.01" placeholder="Default" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Top P</span>
+              <input id="ntTopP" type="number" min="0" max="1" step="0.01" placeholder="Default" autocomplete="off">
+            </label>
+          </div>
+          <label class="field">
+            <span>Advanced model JSON (optional)</span>
+            <textarea id="ntExtraModelOptions" rows="2" placeholder='{"thinkingLevelMap": {"off": "off"}}'></textarea>
+            <span class="help">Merged into the Pi model entry, e.g. inputLimits, thinkingLevelMap or compat.</span>
+          </label>
+        </details>
+        <datalist id="ntModelList"></datalist>
         <div class="field-row">
           <label class="field">
             <span>Internet access (applies to all agents)</span>
@@ -294,14 +354,73 @@
         </label>
         <div class="field-row">
           <label class="field">
-            <span>Provider</span>
-            <input id="daProvider" placeholder="ollama" list="providerList" autocomplete="off">
+            <span>Provider template</span>
+            <select id="daProvider"></select>
           </label>
           <label class="field">
             <span>Model</span>
             <input id="daModel" placeholder="model-id" list="modelList" autocomplete="off">
           </label>
         </div>
+        <details class="model-options">
+          <summary>Model options <span class="muted">(thinking level, limits, sampling)</span></summary>
+          <div class="field-row">
+            <label class="field">
+              <span>Thinking level</span>
+              <select id="daThinkingLevel">
+                <option value="">Default</option>
+                <option value="off">off</option>
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Reasoning capable</span>
+              <select id="daReasoning">
+                <option value="">Default</option>
+                <option value="true">Yes</option>
+                <option value="false">No</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Image input</span>
+              <select id="daSupportsImages">
+                <option value="">Default</option>
+                <option value="true">Supported</option>
+                <option value="false">Text only</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Context window (tokens)</span>
+              <input id="daContextWindow" type="number" min="1" step="1" placeholder="Default" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Max output tokens</span>
+              <input id="daMaxTokens" type="number" min="1" step="1" placeholder="Default" autocomplete="off">
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Temperature</span>
+              <input id="daTemperature" type="number" min="0" max="2" step="0.01" placeholder="Default" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Top P</span>
+              <input id="daTopP" type="number" min="0" max="1" step="0.01" placeholder="Default" autocomplete="off">
+            </label>
+          </div>
+          <label class="field">
+            <span>Advanced model JSON (optional)</span>
+            <textarea id="daExtraModelOptions" rows="2" placeholder='{"thinkingLevelMap": {"off": "off"}}'></textarea>
+            <span class="help">Merged into the Pi model entry, e.g. inputLimits, thinkingLevelMap or compat.</span>
+          </label>
+        </details>
         <div class="field skills-field">
           <div class="skills-field-head">
             <span>Skills <span class="muted">(loaded into this agent)</span></span>
@@ -360,14 +479,73 @@
         </label>
         <div class="field-row">
           <label class="field">
-            <span>Provider</span>
-            <input id="ncProvider" name="provider" placeholder="ollama" list="providerList" autocomplete="off">
+            <span>Provider template</span>
+            <select id="ncProvider" name="provider"></select>
           </label>
           <label class="field">
             <span>Model</span>
             <input id="ncModel" name="model" placeholder="model-id" list="modelList" autocomplete="off">
           </label>
         </div>
+        <details class="model-options">
+          <summary>Model options <span class="muted">(thinking level, limits, sampling)</span></summary>
+          <div class="field-row">
+            <label class="field">
+              <span>Thinking level</span>
+              <select id="ncThinkingLevel">
+                <option value="">Default</option>
+                <option value="off">off</option>
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Reasoning capable</span>
+              <select id="ncReasoning">
+                <option value="">Default</option>
+                <option value="true">Yes</option>
+                <option value="false">No</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Image input</span>
+              <select id="ncSupportsImages">
+                <option value="">Default</option>
+                <option value="true">Supported</option>
+                <option value="false">Text only</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Context window (tokens)</span>
+              <input id="ncContextWindow" type="number" min="1" step="1" placeholder="Default" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Max output tokens</span>
+              <input id="ncMaxTokens" type="number" min="1" step="1" placeholder="Default" autocomplete="off">
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Temperature</span>
+              <input id="ncTemperature" type="number" min="0" max="2" step="0.01" placeholder="Default" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Top P</span>
+              <input id="ncTopP" type="number" min="0" max="1" step="0.01" placeholder="Default" autocomplete="off">
+            </label>
+          </div>
+          <label class="field">
+            <span>Advanced model JSON (optional)</span>
+            <textarea id="ncExtraModelOptions" rows="2" placeholder='{"thinkingLevelMap": {"off": "off"}}'></textarea>
+            <span class="help">Merged into the Pi model entry, e.g. inputLimits, thinkingLevelMap or compat.</span>
+          </label>
+        </details>
         <datalist id="providerList"></datalist>
         <datalist id="modelList"></datalist>
         <div class="field-row">
@@ -639,14 +817,74 @@
           <div class="section-title-row"><h4>Defaults for new agents and teams</h4></div>
           <div class="field-row">
             <label class="field">
-              <span>Provider</span>
-              <input id="settingsProvider" list="providerList" placeholder="ollama" autocomplete="off">
+              <span>Default provider template</span>
+              <select id="settingsProvider"></select>
             </label>
             <label class="field">
-              <span>Model</span>
+              <span>Default model</span>
               <input id="settingsModel" list="modelList" placeholder="model-id" autocomplete="off">
             </label>
           </div>
+          <details class="model-options">
+              <summary>Model options <span class="muted">(thinking level, limits, sampling)</span></summary>
+              <div class="field-row">
+                <label class="field">
+                  <span>Thinking level</span>
+                  <select id="settingsThinkingLevel">
+                    <option value="">Default</option>
+                    <option value="off">off</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Reasoning capable</span>
+                  <select id="settingsReasoning">
+                    <option value="">Default</option>
+                    <option value="true">Yes</option>
+                    <option value="false">No</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Image input</span>
+                  <select id="settingsSupportsImages">
+                    <option value="">Default</option>
+                    <option value="true">Supported</option>
+                    <option value="false">Text only</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Context window (tokens)</span>
+                  <input id="settingsContextWindow" type="number" min="1" step="1" placeholder="Default" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span>Max output tokens</span>
+                  <input id="settingsMaxTokens" type="number" min="1" step="1" placeholder="Default" autocomplete="off">
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Temperature</span>
+                  <input id="settingsTemperature" type="number" min="0" max="2" step="0.01" placeholder="Default" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span>Top P</span>
+                  <input id="settingsTopP" type="number" min="0" max="1" step="0.01" placeholder="Default" autocomplete="off">
+                </label>
+              </div>
+              <label class="field">
+                <span>Advanced model JSON (optional)</span>
+                <textarea id="settingsExtraModelOptions" rows="2" placeholder='{"thinkingLevelMap": {"off": "off"}}'></textarea>
+                <span class="help">Merged into the Pi model entry, e.g. inputLimits, thinkingLevelMap or compat.</span>
+              </label>
+            </details>
+          <datalist id="settingsModelList"></datalist>
           <div class="field-row">
             <label class="field">
               <span>Default working directory</span>
@@ -670,6 +908,14 @@
             <button type="submit" id="settingsSaveBtn" class="btn primary">Save defaults</button>
           </div>
         </form>
+        <div class="section-title-row">
+          <h4>Provider / model templates</h4>
+          <div class="provider-template-actions">
+            <span class="muted">Reusable provider connections and model options (Bedrock, OpenAI, Ollama, custom)</span>
+            <button type="button" id="settingsAddProvider" class="btn ghost small">＋ Add provider template</button>
+          </div>
+        </div>
+        <div id="settingsProvidersList" class="providers-list"><span class="skill-empty">Loading provider templates…</span></div>
         <div class="section-title-row">
           <h4>Skill library</h4>
           <span class="muted">Available to new agents and teams</span>

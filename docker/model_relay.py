@@ -11,6 +11,7 @@ failure), the relay falls back to alternate host gateways such as the
 works both with Docker Desktop and on plain Linux Docker where
 `host.docker.internal` may not be defined.
 """
+import json
 import os
 import socket
 import socketserver
@@ -21,6 +22,10 @@ import urllib.parse
 PORT = int(os.environ.get("PORT", "18999"))
 PRIMARY_URL = os.environ.get("UPSTREAM_URL", "http://host.docker.internal:11434").strip()
 FALLBACK_URLS_ENV = os.environ.get("UPSTREAM_FALLBACKS", "")
+ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/relay/routes.json").strip()
+
+_routes_lock = threading.Lock()
+_routes_cache = {"mtime": None, "data": {}}
 
 
 def parse_upstream(raw):
@@ -31,13 +36,14 @@ def parse_upstream(raw):
     return {"url": raw, "scheme": scheme, "host": host, "port": port}
 
 
-def build_candidates():
-    raws = [PRIMARY_URL]
-    for raw in FALLBACK_URLS_ENV.split(","):
-        raw = raw.strip()
-        if raw:
-            raws.append(raw)
-    primary = parse_upstream(PRIMARY_URL)
+def candidates_for_url(raw_url, include_env_fallbacks=False):
+    primary = parse_upstream(raw_url)
+    raws = [raw_url]
+    if include_env_fallbacks:
+        for raw in FALLBACK_URLS_ENV.split(","):
+            raw = raw.strip()
+            if raw:
+                raws.append(raw)
     # Automatic gateway fallbacks for the default local-LLM setup.
     if primary["host"] == "host.docker.internal":
         default_port = 443 if primary["scheme"] == "https" else 80
@@ -55,29 +61,40 @@ def build_candidates():
     return candidates
 
 
-CANDIDATES = build_candidates()
-_active_candidate = None
-_active_lock = threading.Lock()
+CANDIDATES = candidates_for_url(PRIMARY_URL, include_env_fallbacks=True)
 
 
-def connect_upstream():
-    global _active_candidate
-    with _active_lock:
-        active = _active_candidate
-    order = []
-    if active is not None:
-        order.append(active)
-    order.extend(c for c in CANDIDATES if c is not active)
+def load_routes():
+    if not ROUTES_FILE:
+        return {}
+    try:
+        mtime = os.stat(ROUTES_FILE).st_mtime_ns
+    except OSError:
+        return {}
+    with _routes_lock:
+        if _routes_cache["mtime"] == mtime:
+            return _routes_cache["data"]
+        try:
+            with open(ROUTES_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        _routes_cache["mtime"] = mtime
+        _routes_cache["data"] = data
+        return data
+
+
+def connect_upstream(candidates):
     errors = []
-    for cand in order:
+    for cand in candidates:
         try:
             raw = socket.create_connection((cand["host"], cand["port"]), timeout=10)
             if cand["scheme"] == "https":
                 ctx = ssl.create_default_context()
                 raw = ctx.wrap_socket(raw, server_hostname=cand["host"])
             raw.settimeout(None)
-            with _active_lock:
-                _active_candidate = cand
             return raw, cand
         except Exception as exc:
             errors.append(f"{cand['url']}: {exc}")
@@ -201,10 +218,38 @@ class RelayHandler(socketserver.BaseRequestHandler):
             elif content_length and len(body) > content_length:
                 body = body[:content_length]
 
+            parsed = urllib.parse.urlsplit(path)
+            forward_path = path
+            candidates = CANDIDATES
+            if parsed.path.startswith("/r/"):
+                segment = parsed.path[3:]
+                route_key, sep, remainder = segment.partition("/")
+                route_key = urllib.parse.unquote(route_key)
+                base_url = load_routes().get(route_key)
+                if not isinstance(base_url, str) or not base_url.strip():
+                    send_simple_error(
+                        client,
+                        "502 Bad Gateway",
+                        f"unknown model route: {route_key}",
+                    )
+                    return
+                remainder_path = "/" + remainder if sep else "/"
+                if parsed.query:
+                    remainder_path += "?" + parsed.query
+                target = base_url.strip().rstrip("/") + remainder_path
+                target_parts = urllib.parse.urlsplit(target)
+                forward_path = target_parts.path or "/"
+                if target_parts.query:
+                    forward_path += "?" + target_parts.query
+                candidates = candidates_for_url(target)
+            else:
+                target = PRIMARY_URL.rstrip("/") + path
+                candidates = CANDIDATES
+
             try:
-                raw, cand = connect_upstream()
+                raw, cand = connect_upstream(candidates)
             except Exception as exc:
-                send_simple_error(client, "502 Bad Gateway", f"model upstream unavailable: {exc}")
+                send_simple_error(client, "502 Bad Gateway", f"model upstream unavailable for {target}: {exc}")
                 return
 
             try:
@@ -222,7 +267,7 @@ class RelayHandler(socketserver.BaseRequestHandler):
                 out_headers.append(("Connection", "close"))
                 if body or method in ("POST", "PUT", "PATCH"):
                     out_headers.append(("Content-Length", str(len(body))))
-                out = f"{method} {path} {version}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in out_headers) + "\r\n"
+                out = f"{method} {forward_path} {version}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in out_headers) + "\r\n"
                 raw.sendall(out.encode("iso-8859-1", "replace"))
                 if body:
                     raw.sendall(body)

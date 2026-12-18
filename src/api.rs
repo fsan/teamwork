@@ -28,9 +28,11 @@ use crate::skill_tools::{
 };
 use crate::skill_upload::{build_template_zip, create_library_skill, store_uploaded_skills};
 use crate::skills::{scan_skills, search_skills, SkillInfo};
+use crate::providers;
 use crate::state::{
     unix_ms, write_policy_file, AgentTemplate, AttachmentFile, AttachmentGroup,
-    ChatMeta, ChatView, ExecutionLimits, LimitHit, NetworkPolicy, Store, TeamMeta, WorkspaceView,
+    ChatMeta, ChatView, ExecutionLimits, LimitHit, ModelOptions, NetworkPolicy, ProviderModel,
+    ProviderTemplate, Store, TeamMeta, WorkspaceView,
 };
 use crate::usage::{iso8601_from_ms, parse_usage_events, UsageEvent};
 use crate::Shared;
@@ -53,6 +55,8 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/events", get(events))
         .route("/api/models", get(get_models))
         .route("/api/settings", get(get_settings).put(update_settings))
+        .route("/api/providers", get(get_providers).post(create_provider))
+        .route("/api/providers/{id}", put(update_provider).delete(delete_provider))
         .route("/api/templates", get(get_templates).post(create_template))
         .route("/api/templates/{id}", delete(delete_template))
         .route("/api/skills", get(get_skills).post(create_skill).delete(delete_skill))
@@ -152,6 +156,12 @@ impl IntoResponse for ApiError {
         )
             .into_response()
     }
+}
+
+fn persist_store(shared: &Shared, store: &Store) {
+    store.save(&shared.cfg.data_dir.join("state.json"));
+    providers::sync_pi_models(&shared.cfg, store);
+    write_policy_file(&shared.cfg, store);
 }
 
 async fn index() -> impl IntoResponse {
@@ -254,6 +264,7 @@ async fn events(State(shared): State<std::sync::Arc<Shared>>) -> impl IntoRespon
 struct EffectiveDefaults {
     provider: String,
     model: String,
+    model_options: ModelOptions,
     cwd: String,
     network_policy: String,
     network_allow: Vec<String>,
@@ -302,6 +313,7 @@ fn effective_defaults(cfg: &Config, store: &Store) -> EffectiveDefaults {
     EffectiveDefaults {
         provider,
         model,
+        model_options: s.default_model_options.clone().normalized(),
         cwd,
         network_policy,
         network_allow,
@@ -311,87 +323,172 @@ fn effective_defaults(cfg: &Config, store: &Store) -> EffectiveDefaults {
 async fn get_models(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
     let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
     let d = effective_defaults(&shared.cfg, &store);
-    let app_provider = store
+    let templates: Vec<Value> = store
+        .providers
+        .iter()
+        .map(|p| serde_json::to_value(p).unwrap_or(Value::Null))
+        .collect();
+    Json(json!({
+        "default_provider": d.provider,
+        "default_model": d.model,
+        "default_model_options": store.settings.default_model_options.clone().normalized(),
+        "providers": templates,
+        "network_backend": shared.cfg.network_backend,
+    }))
+}
+
+async fn get_providers(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    Json(providers::providers_payload(&store))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ProviderInput {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    api: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    auth_header: Option<bool>,
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    compat: Option<Value>,
+    #[serde(default)]
+    via_relay: Option<bool>,
+    #[serde(default)]
+    models: Option<Vec<ProviderModel>>,
+}
+
+fn normalize_provider_input(
+    input: ProviderInput,
+    id: String,
+    existing: Option<&ProviderTemplate>,
+) -> Result<ProviderTemplate, ApiError> {
+    let base = existing.cloned().unwrap_or_default();
+    let models = match input.models {
+        Some(list) => list,
+        None => base.models.clone(),
+    };
+    let template = ProviderTemplate {
+        id,
+        name: input.name.unwrap_or(base.name),
+        provider: input.provider.unwrap_or(base.provider),
+        api: input.api.or(base.api),
+        base_url: input.base_url.or(base.base_url),
+        api_key: input.api_key.or(base.api_key),
+        auth_header: input.auth_header.or(base.auth_header),
+        headers: input.headers.unwrap_or(base.headers),
+        env: input.env.unwrap_or(base.env),
+        compat: input.compat.or(base.compat),
+        via_relay: input.via_relay.or(base.via_relay),
+        models,
+        created_at: base.created_at,
+        updated_at: base.updated_at,
+    };
+    providers::normalize_provider_template(template)
+        .map_err(|e| ApiError::bad_request(e))
+}
+
+fn check_provider_unique(
+    store: &Store,
+    template: &ProviderTemplate,
+) -> Result<(), ApiError> {
+    let provider_id = providers::template_provider_id(template);
+    let duplicate = store.providers.iter().any(|p| {
+        !p.id.eq_ignore_ascii_case(&template.id)
+            && providers::template_provider_id(p).eq_ignore_ascii_case(&provider_id)
+    });
+    if duplicate {
+        return Err(ApiError::bad_request(format!(
+            "another provider template already uses provider ID \"{provider_id}\""
+        )));
+    }
+    Ok(())
+}
+
+async fn create_provider(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Json(input): Json<ProviderInput>,
+) -> Result<Json<Value>, ApiError> {
+    let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("prov_{}", uuid::Uuid::new_v4().simple().to_string().chars().take(10).collect::<String>()));
+    if store
+        .providers
+        .iter()
+        .any(|p| p.id.eq_ignore_ascii_case(&id))
+    {
+        return Err(ApiError::bad_request(format!(
+            "provider template \"{id}\" already exists"
+        )));
+    }
+    let template = normalize_provider_input(input, id, None)?;
+    check_provider_unique(&store, &template)?;
+    store.providers.push(template.clone());
+    persist_store(&shared, &store);
+    Ok(Json(json!({"ok": true, "provider": template, "providers": store.providers})))
+}
+
+async fn update_provider(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Json(input): Json<ProviderInput>,
+) -> Result<Json<Value>, ApiError> {
+    let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = store
+        .providers
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("provider template not found: {id}")))?;
+    let template = normalize_provider_input(input, id.clone(), Some(&existing))?;
+    check_provider_unique(&store, &template)?;
+    if let Some(slot) = store.providers.iter_mut().find(|p| p.id == id) {
+        *slot = template.clone();
+    }
+    persist_store(&shared, &store);
+    Ok(Json(json!({"ok": true, "provider": template, "providers": store.providers})))
+}
+
+async fn delete_provider(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let before = store.providers.len();
+    store.providers.retain(|p| p.id != id);
+    if store.providers.len() == before {
+        return Err(ApiError::not_found(format!(
+            "provider template not found: {id}"
+        )));
+    }
+    if store
         .settings
         .default_provider
         .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    let app_model = store
-        .settings
-        .default_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    Json(load_models_info(&shared.cfg, d.provider.as_str(), d.model.as_str(), app_provider.is_some(), app_model.is_some()))
-}
-
-fn load_models_info(
-    cfg: &Config,
-    effective_provider: &str,
-    effective_model: &str,
-    provider_overridden: bool,
-    model_overridden: bool,
-) -> Value {
-    let agent_dir = &cfg.pi_agent_dir;
-    let mut default_provider = effective_provider.to_string();
-    let mut default_model = effective_model.to_string();
-    if let Ok(text) = std::fs::read_to_string(agent_dir.join("settings.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if !provider_overridden {
-                if let Some(p) = v.get("defaultProvider").and_then(Value::as_str) {
-                    default_provider = p.to_string();
-                }
-            }
-            if !model_overridden {
-                if let Some(m) = v.get("defaultModel").and_then(Value::as_str) {
-                    default_model = m.to_string();
-                }
-            }
-        }
+        .map(|p| p.eq_ignore_ascii_case(&id))
+        .unwrap_or(false)
+    {
+        store.settings.default_provider = None;
     }
-    let mut providers: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Ok(text) = std::fs::read_to_string(agent_dir.join("models.json")) {
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if let Some(map) = v.get("providers").and_then(Value::as_object) {
-                for (provider, provider_cfg) in map {
-                    let mut models = Vec::new();
-                    if let Some(list) = provider_cfg.get("models").and_then(Value::as_array) {
-                        for model in list {
-                            let id = model
-                                .get("id")
-                                .or_else(|| model.get("model"))
-                                .and_then(Value::as_str);
-                            if let Some(id) = id {
-                                let name = model.get("name").and_then(Value::as_str);
-                                models.push(json!({"id": id, "name": name}));
-                            }
-                        }
-                    }
-                    seen.insert(provider.clone());
-                    providers.push(json!({
-                        "provider": provider,
-                        "base_url": provider_cfg.get("baseUrl").and_then(Value::as_str),
-                        "api": provider_cfg.get("api").and_then(Value::as_str),
-                        "models": models,
-                    }));
-                }
-            }
-        }
-    }
-    if !seen.contains(&default_provider) {
-        providers.push(json!({
-            "provider": default_provider,
-            "models": if default_model.is_empty() { Vec::<Value>::new() } else { vec![json!({"id": default_model, "name": default_model})] },
-        }));
-    }
-    json!({
-        "default_provider": default_provider,
-        "default_model": default_model,
-        "providers": providers,
-        "network_backend": cfg.network_backend,
-    })
+    persist_store(&shared, &store);
+    Ok(Json(json!({"ok": true, "id": id, "providers": store.providers})))
 }
 
 async fn get_workspaces(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
@@ -1282,8 +1379,7 @@ async fn delete_workspace(
             }
         }
         store.archived_workspaces.retain(|w| w != &id);
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
     }
     Ok(Json(json!({
         "ok": true,
@@ -1441,6 +1537,7 @@ fn settings_json(cfg: &Config, store: &Store) -> Value {
         "defaults": {
             "provider": d.provider,
             "model": d.model,
+            "model_options": store.settings.default_model_options.clone().normalized(),
             "cwd": d.cwd,
             "network_policy": d.network_policy,
             "network_allow": d.network_allow,
@@ -1462,6 +1559,8 @@ struct SettingsDefaultsInput {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    model_options: Option<ModelOptions>,
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
@@ -1490,6 +1589,9 @@ async fn update_settings(
         if let Some(model) = input.model {
             let trimmed = model.trim();
             store.settings.default_model = if trimmed.is_empty() { None } else { Some(trimmed.chars().take(160).collect()) };
+        }
+        if let Some(options) = input.model_options {
+            store.settings.default_model_options = options.normalized();
         }
         if let Some(cwd) = input.cwd {
             let trimmed = cwd.trim();
@@ -1520,7 +1622,7 @@ async fn update_settings(
             }
             store.settings.default_network_allow = Some(normalized);
         }
-        store.save(&cfg.data_dir.join("state.json"));
+        persist_store(&shared, &store);
         return Ok(Json(settings_json(&cfg, &store)));
     }
     let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -1812,6 +1914,7 @@ fn build_pi_args(
     title: &str,
     provider: &str,
     model: &str,
+    model_options: &ModelOptions,
     system_prompt: &str,
     skills: &[SkillInfo],
     session_id: &str,
@@ -1828,6 +1931,12 @@ fn build_pi_args(
         }
         args.push("--model".into());
         args.push(model.trim().to_string());
+    }
+    if let Some(level) = model_options.thinking_level.as_deref() {
+        if !level.trim().is_empty() {
+            args.push("--thinking".into());
+            args.push(level.trim().to_string());
+        }
     }
     if !system_prompt.is_empty() {
         args.push("--append-system-prompt".into());
@@ -1876,6 +1985,8 @@ struct CreateChatRequest {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    model_options: Option<ModelOptions>,
     #[serde(default)]
     system_prompt: Option<String>,
     #[serde(default)]
@@ -1969,10 +2080,35 @@ async fn create_chat(
     let token = uuid::Uuid::new_v4().simple().to_string();
     let proxy_url = cfg.proxy_url_for_token(&token);
 
+    let provider_raw = req
+        .provider
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| defaults.provider.clone());
+    let model = req
+        .model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| defaults.model.clone());
+    let requested_model_options = req
+        .model_options
+        .clone()
+        .unwrap_or_else(|| defaults.model_options.clone());
+    let resolved = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        providers::resolve_provider(&cfg, &store, &provider_raw, &model, &requested_model_options)
+    };
+    let provider = resolved.template_id.clone();
+    let model = resolved.model.clone();
+    let model_options = resolved.options.clone();
+
     let mut env_map = serde_json::Map::new();
     let mut set_env = |k: &str, v: &str| {
         env_map.insert(k.to_string(), Value::String(v.to_string()));
     };
+    for (k, v) in &resolved.env {
+        set_env(k, v);
+    }
     set_env("PI_CODING_AGENT_DIR", &cfg.pi_agent_dir.to_string_lossy());
     set_env("PI_SKIP_VERSION_CHECK", "1");
     set_env("NODE_USE_ENV_PROXY", "1");
@@ -1998,18 +2134,8 @@ async fn create_chat(
     )
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
 
-    let provider = req
-        .provider
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| defaults.provider.clone());
-    let model = req
-        .model
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| defaults.model.clone());
-    if !provider.trim().is_empty() {
-        set_env("PI_PROVIDER", provider.trim());
+    if !resolved.provider_key.trim().is_empty() {
+        set_env("PI_PROVIDER", resolved.provider_key.trim());
     }
     if !model.trim().is_empty() {
         set_env("PI_MODEL", model.trim());
@@ -2037,8 +2163,9 @@ async fn create_chat(
     let env_json = Value::Object(env_map);
     let args = build_pi_args(
         &safe_title,
-        &provider,
+        &resolved.provider_key,
         &model,
+        &model_options,
         &system_prompt,
         prepared_skills.skills(),
         &session_id,
@@ -2135,6 +2262,7 @@ async fn create_chat(
                 allow_skill_tools,
                 provider: if provider.trim().is_empty() { None } else { Some(provider.trim().to_string()) },
                 model: if model.trim().is_empty() { None } else { Some(model.trim().to_string()) },
+                model_options: model_options.clone(),
                 cwd: Some(chat_cwd.clone()),
                 system_prompt: if system_prompt.trim().is_empty() { None } else { Some(system_prompt.clone()) },
                 attachment_groups: Vec::new(),
@@ -2146,8 +2274,7 @@ async fn create_chat(
                 limit_hit: None,
             },
         );
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
     }
 
     match shared
@@ -2175,8 +2302,7 @@ async fn create_chat(
             let _ = shared.herdr.close_tab(&tab_id).await;
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
             store.chats.remove(&pane_id);
-            store.save(&shared.cfg.data_dir.join("state.json"));
-            write_policy_file(&shared.cfg, &store);
+            persist_store(&shared, &store);
             Err(ApiError::from(err))
         }
     }
@@ -2192,6 +2318,8 @@ struct PlanTeamRequest {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    model_options: Option<ModelOptions>,
     #[serde(default)]
     network: Option<NetworkPolicy>,
 }
@@ -2381,6 +2509,26 @@ async fn plan_team(
             "no LLM model configured for team planning (set a model in Settings or LLM_MODEL)",
         ));
     }
+    let requested_model_options = req
+        .model_options
+        .clone()
+        .unwrap_or_else(|| defaults.model_options.clone());
+    let (resolved, planner_endpoint) = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = providers::resolve_provider(
+            &cfg,
+            &store,
+            &provider,
+            &model,
+            &requested_model_options,
+        );
+        let endpoint =
+            providers::planner_endpoint(&cfg, &store, &provider).map_err(ApiError::bad_request)?;
+        (resolved, endpoint)
+    };
+    let provider = resolved.template_id.clone();
+    let model = resolved.model.clone();
+    let model_options = resolved.options.clone();
     let fallback_network = if let Some(net) = req.network.clone() {
         net.normalized()
     } else {
@@ -2425,8 +2573,11 @@ async fn plan_team(
 
     let raw = crate::llm::chat_completion(
         &cfg,
+        &planner_endpoint.0,
+        &planner_endpoint.1,
         &provider,
         &model,
+        &model_options,
         TEAM_PLANNER_SYSTEM_PROMPT,
         &user_prompt,
     )
@@ -2567,6 +2718,7 @@ async fn plan_team(
         "ok": true,
         "provider": provider,
         "model": model,
+        "model_options": model_options,
         "max_agents": max_agents,
         "proposal": {
             "name": team_name,
@@ -2600,6 +2752,8 @@ struct TeamAgentRequest {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    model_options: Option<ModelOptions>,
+    #[serde(default)]
     skills: Option<Vec<String>>,
     #[serde(default)]
     allow_skill_tools: Option<bool>,
@@ -2622,6 +2776,8 @@ struct CreateTeamRequest {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    model_options: Option<ModelOptions>,
+    #[serde(default)]
     network: Option<NetworkPolicy>,
     #[serde(default)]
     network_policy: Option<String>,
@@ -2643,7 +2799,10 @@ struct PlannedTeamAgent {
     agent_name: String,
     role: String,
     provider: String,
+    provider_key: String,
     model: String,
+    model_options: ModelOptions,
+    env: BTreeMap<String, String>,
     system_prompt: String,
     skills: Vec<SkillInfo>,
     allow_skill_tools: bool,
@@ -2699,6 +2858,9 @@ fn build_team_agent_env(
     let mut set_env = |k: &str, v: &str| {
         env_map.insert(k.to_string(), Value::String(v.to_string()));
     };
+    for (k, v) in &agent.env {
+        set_env(k, v);
+    }
     set_env("PI_CODING_AGENT_DIR", &cfg.pi_agent_dir.to_string_lossy());
     set_env("PI_SKIP_VERSION_CHECK", "1");
     set_env("PI_OFFLINE", "1");
@@ -2710,8 +2872,8 @@ fn build_team_agent_env(
     for key in ["NO_PROXY", "no_proxy"] {
         set_env(key, no_proxy);
     }
-    if !agent.provider.trim().is_empty() {
-        set_env("PI_PROVIDER", agent.provider.trim());
+    if !agent.provider_key.trim().is_empty() {
+        set_env("PI_PROVIDER", agent.provider_key.trim());
     }
     if !agent.model.trim().is_empty() {
         set_env("PI_MODEL", agent.model.trim());
@@ -2898,6 +3060,11 @@ async fn create_team(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| defaults.model.clone());
+    let team_model_options = req
+        .model_options
+        .clone()
+        .unwrap_or_else(|| defaults.model_options.clone())
+        .normalized();
 
     let team_skill_ids: Vec<String> = match req.skills.clone() {
         Some(selection) => resolve_skill_selection(&cfg, Some(selection))?
@@ -2940,6 +3107,14 @@ async fn create_team(
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| default_model.clone());
+        let requested_options = a
+            .model_options
+            .clone()
+            .unwrap_or_else(|| team_model_options.clone());
+        let resolved = {
+            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            providers::resolve_provider(&cfg, &store, &provider, &model, &requested_options)
+        };
         let system_prompt = a
             .system_prompt
             .as_deref()
@@ -2954,8 +3129,11 @@ async fn create_team(
             title,
             agent_name,
             role: if idx == master_idx { "master".into() } else { "member".into() },
-            provider,
-            model,
+            provider: resolved.template_id,
+            provider_key: resolved.provider_key,
+            model: resolved.model,
+            model_options: resolved.options,
+            env: resolved.env,
             system_prompt,
             skills,
             allow_skill_tools,
@@ -3063,8 +3241,9 @@ async fn create_team(
         .map(|agent| {
             build_pi_args(
                 &agent.title,
-                &agent.provider,
+                &agent.provider_key,
                 &agent.model,
+                &agent.model_options,
                 &agent.system_prompt,
                 agent.skills.as_slice(),
                 &agent.session_id,
@@ -3143,6 +3322,7 @@ async fn create_team(
                 limits: limits.clone(),
                 provider: if default_provider.trim().is_empty() { None } else { Some(default_provider.trim().to_string()) },
                 model: if default_model.trim().is_empty() { None } else { Some(default_model.trim().to_string()) },
+                model_options: team_model_options.clone(),
                 cwd: Some(cwd.clone()),
                 network: network.clone(),
                 skills: team_skill_ids.clone(),
@@ -3165,6 +3345,7 @@ async fn create_team(
                     allow_skill_tools: agent.allow_skill_tools,
                     provider: if agent.provider.trim().is_empty() { None } else { Some(agent.provider.trim().to_string()) },
                     model: if agent.model.trim().is_empty() { None } else { Some(agent.model.trim().to_string()) },
+                    model_options: agent.model_options.clone(),
                     cwd: Some(cwd.clone()),
                     system_prompt: if agent.system_prompt.trim().is_empty() { None } else { Some(agent.system_prompt.clone()) },
                     attachment_groups: Vec::new(),
@@ -3177,8 +3358,7 @@ async fn create_team(
                 },
             );
         }
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
     }
 
     let mut started: Vec<Value> = Vec::new();
@@ -3208,8 +3388,7 @@ async fn create_team(
                     store.chats.remove(pid);
                 }
                 store.teams.remove(&team_id);
-                store.save(&shared.cfg.data_dir.join("state.json"));
-                write_policy_file(&shared.cfg, &store);
+                persist_store(&shared, &store);
                 return Err(ApiError::from(err));
             }
         }
@@ -3300,6 +3479,13 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
         .clone()
         .or_else(|| first.and_then(|(_, m)| m.model.clone()))
         .unwrap_or_else(|| defaults.model.clone());
+    let model_options = if !team.model_options.is_empty() {
+        team.model_options.clone().normalized()
+    } else {
+        first
+            .map(|(_, m)| m.model_options.clone().normalized())
+            .unwrap_or_else(|| defaults.model_options.clone())
+    };
     let cwd = team
         .cwd
         .clone()
@@ -3335,6 +3521,7 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
                 "is_master": meta.team_role.as_deref() == Some("master"),
                 "provider": meta.provider.clone().unwrap_or_else(|| provider.clone()),
                 "model": meta.model.clone().or_else(|| chat.and_then(|c| c.model.clone())).unwrap_or_else(|| model.clone()),
+                "model_options": meta.model_options.clone().normalized(),
                 "system_prompt": meta.system_prompt.clone().unwrap_or_default(),
                 "skills": meta.skills.clone(),
                 "allow_skill_tools": meta.allow_skill_tools,
@@ -3350,6 +3537,7 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
         "created_at": team.created_at,
         "provider": provider,
         "model": model,
+        "model_options": model_options,
         "cwd": cwd,
         "network": network,
         "skills": skills,
@@ -3445,6 +3633,8 @@ async fn update_team(
             Some(t.chars().take(160).collect())
         }
     });
+    let model_options_update: Option<ModelOptions> =
+        req.model_options.clone().map(ModelOptions::normalized);
     let cwd_update: Option<Option<String>> = match req.cwd.as_ref() {
         Some(raw) => {
             let t = raw.trim();
@@ -3539,6 +3729,9 @@ async fn update_team(
             if let Some(model) = model_update.clone() {
                 meta.model = model;
             }
+            if let Some(options) = &model_options_update {
+                meta.model_options = options.clone();
+            }
             if let Some(cwd) = cwd_update.clone() {
                 meta.cwd = cwd;
             }
@@ -3564,6 +3757,9 @@ async fn update_team(
             }
             if let Some(model) = model_update.clone() {
                 meta.model = model;
+            }
+            if let Some(options) = &model_options_update {
+                meta.model_options = options.clone();
             }
             if let Some(cwd) = cwd_update.clone() {
                 meta.cwd = cwd;
@@ -3617,6 +3813,9 @@ async fn update_team(
                         Some(t.chars().take(160).collect())
                     };
                 }
+                if let Some(options) = &update.model_options {
+                    meta.model_options = options.clone().normalized();
+                }
                 if let Some(selection) = update.skills.clone() {
                     let resolved = resolve_skill_selection(&cfg, Some(selection))?;
                     meta.skills = resolved.iter().map(|s| s.id.clone()).collect();
@@ -3640,8 +3839,7 @@ async fn update_team(
                 }
             }
         }
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
     }
     for (agent_name, skills, allow) in runtime_updates {
         let _ = refresh_agent_skills_runtime(&cfg, &agent_name, &skills, allow);
@@ -3762,6 +3960,21 @@ async fn add_team_agent(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| team.model.clone().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| defaults.model.clone());
+    let requested_options = req
+        .model_options
+        .clone()
+        .or_else(|| {
+            if team.model_options.is_empty() {
+                None
+            } else {
+                Some(team.model_options.clone())
+            }
+        })
+        .unwrap_or_else(|| defaults.model_options.clone());
+    let resolved = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        providers::resolve_provider(&cfg, &store, &provider, &model, &requested_options)
+    };
     let system_prompt = req
         .system_prompt
         .as_deref()
@@ -3781,8 +3994,11 @@ async fn add_team_agent(
         title: title.clone(),
         agent_name: agent_name.clone(),
         role: role.clone(),
-        provider,
-        model,
+        provider: resolved.template_id,
+        provider_key: resolved.provider_key,
+        model: resolved.model,
+        model_options: resolved.options,
+        env: resolved.env,
         system_prompt,
         skills,
         allow_skill_tools,
@@ -3853,8 +4069,9 @@ async fn add_team_agent(
     let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
     let args = build_pi_args(
         &planned.title,
-        &planned.provider,
+        &planned.provider_key,
         &planned.model,
+        &planned.model_options,
         &planned.system_prompt,
         prepared.skills(),
         &planned.session_id,
@@ -3890,6 +4107,7 @@ async fn add_team_agent(
                 allow_skill_tools: planned.allow_skill_tools,
                 provider: if planned.provider.trim().is_empty() { None } else { Some(planned.provider.trim().to_string()) },
                 model: if planned.model.trim().is_empty() { None } else { Some(planned.model.trim().to_string()) },
+                model_options: planned.model_options.clone(),
                 cwd: Some(cwd.clone()),
                 system_prompt: if planned.system_prompt.trim().is_empty() { None } else { Some(planned.system_prompt.clone()) },
                 attachment_groups: Vec::new(),
@@ -3901,8 +4119,7 @@ async fn add_team_agent(
                 limit_hit: None,
             },
         );
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
     }
 
     match shared
@@ -3945,8 +4162,7 @@ async fn add_team_agent(
             let _ = shared.herdr.close_tab(&tab_id).await;
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
             store.chats.remove(&pane_id);
-            store.save(&shared.cfg.data_dir.join("state.json"));
-            write_policy_file(&shared.cfg, &store);
+            persist_store(&shared, &store);
             Err(ApiError::from(err))
         }
     }
@@ -4041,8 +4257,7 @@ async fn remove_team_agent(
         if !still_used {
             store.teams.remove(&team_id);
         }
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
         promoted
     };
 
@@ -4313,6 +4528,8 @@ struct UpdateChatRequest {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    model_options: Option<ModelOptions>,
+    #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
     system_prompt: Option<String>,
@@ -4461,6 +4678,9 @@ async fn update_chat(
                 Some(t.chars().take(160).collect())
             };
         }
+        if let Some(options) = &req.model_options {
+            meta.model_options = options.clone().normalized();
+        }
         if let Some(cwd) = new_cwd {
             meta.cwd = cwd;
         }
@@ -4488,8 +4708,7 @@ async fn update_chat(
         if updated_title.is_none() {
             updated_title = meta.title.clone();
         }
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
     }
     Ok(Json(json!({
         "ok": true,
@@ -4534,8 +4753,7 @@ async fn delete_chat(
                 promote_team_master(&mut store, &team_id, &id);
             }
         }
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
     }
     Ok(Json(json!({"ok": true, "result": result})))
 }
@@ -5827,8 +6045,7 @@ async fn update_network(
             return Err(ApiError::not_found("chat metadata not found"));
         };
         meta.network = network.clone();
-        store.save(&shared.cfg.data_dir.join("state.json"));
-        write_policy_file(&shared.cfg, &store);
+        persist_store(&shared, &store);
     }
     Ok(Json(json!({
         "ok": true,
@@ -5982,6 +6199,7 @@ mod tests {
             allow_skill_tools: false,
             provider: None,
             model: None,
+            model_options: ModelOptions::default(),
             cwd: None,
             system_prompt: None,
             attachment_groups: Vec::new(),
@@ -6022,6 +6240,7 @@ mod tests {
             session_id: None,
             model: None,
             provider: None,
+            model_options: ModelOptions::default(),
             system_prompt: None,
             message_revision: String::new(),
             message_count: 0,

@@ -29,8 +29,11 @@ services:
     environment:
       PORT: "18999"
       UPSTREAM_URL: ${LLM_UPSTREAM_URL:-http://host.docker.internal:11434}
+      ROUTES_FILE: /data/relay/routes.json
     extra_hosts:
       - "docker-host:host-gateway"
+    volumes:
+      - relay-data:/data/relay
     networks:
       - agentnet
       - egressnet
@@ -64,6 +67,14 @@ services:
       LLM_SUPPORTS_IMAGES: ${LLM_SUPPORTS_IMAGES:-1}
       LLM_COMPAT_NO_DEVELOPER_ROLE: ${LLM_COMPAT_NO_DEVELOPER_ROLE:-1}
       LLM_COMPAT_NO_REASONING_EFFORT: ${LLM_COMPAT_NO_REASONING_EFFORT:-1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_BEARER_TOKEN_BEDROCK: ${AWS_BEARER_TOKEN_BEDROCK:-}
+      AWS_PROFILE: ${AWS_PROFILE:-}
       PI_SKIP_VERSION_CHECK: "1"
       PI_OFFLINE: "1"
       NODE_USE_ENV_PROXY: "1"
@@ -101,7 +112,23 @@ services:
       PI_PROVIDER: ${LLM_PROVIDER:-ollama}
       PI_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
       LLM_BASE_URL: ${LLM_BASE_URL:-http://model-relay:18999/v1}
+      LLM_UPSTREAM_URL: ${LLM_UPSTREAM_URL:-http://host.docker.internal:11434}
+      LLM_API: ${LLM_API:-openai-completions}
       LLM_API_KEY: ${LLM_API_KEY:-ollama}
+      LLM_CONTEXT_WINDOW: ${LLM_CONTEXT_WINDOW:-262144}
+      LLM_SUPPORTS_IMAGES: ${LLM_SUPPORTS_IMAGES:-1}
+      LLM_COMPAT_NO_DEVELOPER_ROLE: ${LLM_COMPAT_NO_DEVELOPER_ROLE:-1}
+      LLM_COMPAT_NO_REASONING_EFFORT: ${LLM_COMPAT_NO_REASONING_EFFORT:-1}
+      MODEL_RELAY_URL: ${MODEL_RELAY_URL:-http://model-relay:18999}
+      RELAY_ROUTES_FILE: /data/relay/routes.json
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      AWS_BEARER_TOKEN_BEDROCK: ${AWS_BEARER_TOKEN_BEDROCK:-}
+      AWS_PROFILE: ${AWS_PROFILE:-}
       LLM_PLAN_TIMEOUT_SECS: ${LLM_PLAN_TIMEOUT_SECS:-90}
       EGRESS_PROXY_HOST: egress-proxy
       EGRESS_PROXY_PORT: "8888"
@@ -112,7 +139,8 @@ services:
       - "${PORT:-3000}:3000"
     volumes:
       - herdr-run:/run/herdr
-      - pi-agent:/data/pi-agent:ro
+      - pi-agent:/data/pi-agent
+      - relay-data:/data/relay
       - ./workspace:/workspace
       - ./skills:/data/skills:ro
       - ./user-skills:/data/user-skills
@@ -139,6 +167,7 @@ networks:
 volumes:
   herdr-run: {}
   pi-agent: {}
+  relay-data: {}
   herdr-data: {}
   policy-data: {}
   app-data: {}

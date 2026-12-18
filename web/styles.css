@@ -1586,3 +1586,89 @@ a.file-row-name:hover { color: var(--accent); text-decoration: underline; }
 .file-preview-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .file-preview-actions .btn { text-decoration: none; }
 .file-preview-body { min-height: 140px; }
+
+/* Model options and provider template editor */
+.model-options {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #2a2f3a);
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.04);
+}
+.model-options > summary {
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+}
+.model-options[open] > summary {
+  margin-bottom: 10px;
+}
+.agent-model-options {
+  margin-top: 8px;
+}
+.providers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.provider-card {
+  border: 1px solid var(--border, #2a2f3a);
+  border-radius: 10px;
+  padding: 12px;
+  background: rgba(127, 127, 127, 0.035);
+}
+.provider-card-head,
+.provider-model-row-head,
+.provider-models-head,
+.provider-template-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.provider-card-head {
+  margin-bottom: 10px;
+}
+.provider-card-actions {
+  display: flex;
+  gap: 6px;
+}
+.provider-relay-check {
+  margin: 6px 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.provider-advanced {
+  margin: 8px 0;
+}
+.provider-advanced > summary {
+  cursor: pointer;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.provider-models-head {
+  margin: 12px 0 8px;
+  font-weight: 600;
+}
+.provider-models-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.provider-model-row {
+  border: 1px dashed var(--border, #2a2f3a);
+  border-radius: 8px;
+  padding: 10px;
+}
+.provider-model-row-head {
+  align-items: flex-end;
+}
+.provider-model-fields {
+  flex: 1;
+}
+.provider-template-actions {
+  justify-content: flex-end;
+}

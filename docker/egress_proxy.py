@@ -6,6 +6,7 @@ proxy token in HTTP_PROXY/HTTPS_PROXY. The proxy enforces `none`, `allowlist`, o
 `unrestricted` per token and logs every decision for the web UI.
 """
 import base64
+import fnmatch
 import json
 import os
 import select
@@ -23,7 +24,7 @@ LOG_FILE = os.environ.get("LOG_FILE", "/data/policy/access.log.jsonl")
 MAX_LOG_BYTES = 5 * 1024 * 1024
 
 _policy_lock = threading.Lock()
-_policy_cache = {"mtime": None, "data": {"tokens": {}, "always_allow": []}}
+_policy_cache = {"mtime": None, "data": {"tokens": {}, "always_allow": [], "model_hosts": []}}
 _log_lock = threading.Lock()
 
 
@@ -31,7 +32,7 @@ def load_policy():
     try:
         mtime = os.stat(POLICY_FILE).st_mtime_ns
     except OSError:
-        return {"tokens": {}, "always_allow": []}
+        return {"tokens": {}, "always_allow": [], "model_hosts": []}
     with _policy_lock:
         if _policy_cache["mtime"] == mtime:
             return _policy_cache["data"]
@@ -41,9 +42,10 @@ def load_policy():
             if not isinstance(data, dict):
                 data = {}
         except Exception:
-            data = {"tokens": {}, "always_allow": []}
+            data = {"tokens": {}, "always_allow": [], "model_hosts": []}
         data.setdefault("tokens", {})
         data.setdefault("always_allow", [])
+        data.setdefault("model_hosts", [])
         _policy_cache["mtime"] = mtime
         _policy_cache["data"] = data
         return data
@@ -69,6 +71,9 @@ def host_matches(host, entries):
         if entry.startswith("*."):
             base = entry[2:]
             if host == base or host.endswith("." + base):
+                return True
+        elif "*" in entry:
+            if fnmatch.fnmatchcase(host, entry):
                 return True
         elif entry.startswith("."):
             base = entry.lstrip(".")
@@ -119,7 +124,11 @@ def authorize(token, host, port):
         return False, {"policy": "unknown", "reason": "unknown_or_missing_token", "token": token or "", "agent": None}
     policy_mode = entry.get("policy", "allowlist")
     allow = entry.get("allow", [])
-    if policy_mode == "unrestricted":
+    model_hosts = data.get("model_hosts", [])
+    if host_matches(host_norm, model_hosts):
+        allowed = True
+        reason = "model_endpoint"
+    elif policy_mode == "unrestricted":
         allowed = True
         reason = "unrestricted"
     elif policy_mode == "none":

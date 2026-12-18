@@ -113,6 +113,55 @@ pub fn spec() -> Value {
                     }
                 }
             },
+            "/api/providers": {
+                "get": {
+                    "tags": ["Settings & templates"],
+                    "summary": "List provider templates",
+                    "responses": {
+                        "200": {
+                            "description": "Provider templates",
+                            "content": { "application/json": { "schema": { "type": "object", "properties": { "providers": { "type": "array", "items": { "$ref": "#/components/schemas/ProviderTemplate" } } } } } }
+                        }
+                    }
+                },
+                "post": {
+                    "tags": ["Settings & templates"],
+                    "summary": "Create a provider template",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProviderTemplate" } } }
+                    },
+                    "responses": {
+                        "200": { "description": "Created provider template" },
+                        "400": { "$ref": "#/components/responses/BadRequest" }
+                    }
+                }
+            },
+            "/api/providers/{id}": {
+                "put": {
+                    "tags": ["Settings & templates"],
+                    "summary": "Update a provider template",
+                    "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ProviderTemplate" } } }
+                    },
+                    "responses": {
+                        "200": { "description": "Updated provider template" },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                },
+                "delete": {
+                    "tags": ["Settings & templates"],
+                    "summary": "Delete a provider template",
+                    "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                    "responses": {
+                        "200": { "description": "Deleted provider template" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
             "/api/templates": {
                 "get": {
                     "tags": ["Settings & templates"],
@@ -1183,6 +1232,7 @@ pub fn spec() -> Value {
                             "properties": {
                                 "provider": { "type": "string" },
                                 "model": { "type": "string" },
+                                "model_options": { "$ref": "#/components/schemas/ModelOptions" },
                                 "cwd": { "type": "string" },
                                 "network_policy": { "type": "string" },
                                 "network_allow": { "type": "array", "items": { "type": "string" } }
@@ -1192,6 +1242,47 @@ pub fn spec() -> Value {
                         "skills_dir": { "type": "string" },
                         "user_skills_dir": { "type": "string" }
                     }
+                },
+                "ModelOptions": {
+                    "type": "object",
+                    "properties": {
+                        "thinking_level": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+                        "context_window": { "type": "integer" },
+                        "max_tokens": { "type": "integer" },
+                        "reasoning": { "type": "boolean" },
+                        "supports_images": { "type": "boolean" },
+                        "temperature": { "type": "number" },
+                        "top_p": { "type": "number" },
+                        "sampling_params": { "type": "object" },
+                        "compat": { "type": "object" },
+                        "extra": { "type": "object" }
+                    }
+                },
+                "ProviderModel": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "name": { "type": "string", "nullable": true },
+                        "options": { "$ref": "#/components/schemas/ModelOptions" }
+                    }
+                },
+                "ProviderTemplate": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "provider": { "type": "string", "description": "Pi provider ID: ollama, openai, amazon-bedrock, ..." },
+                        "api": { "type": "string" },
+                        "base_url": { "type": "string", "nullable": true },
+                        "api_key": { "type": "string", "nullable": true },
+                        "via_relay": { "type": "boolean", "nullable": true },
+                        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "compat": { "type": "object", "nullable": true },
+                        "models": { "type": "array", "items": { "$ref": "#/components/schemas/ProviderModel" } }
+                    },
+                    "additionalProperties": true
                 },
                 "SettingsUpdateRequest": {
                     "type": "object",
@@ -1263,6 +1354,7 @@ pub fn spec() -> Value {
                         "max_agents": { "type": "integer", "minimum": 2, "maximum": 16, "default": 4 },
                         "provider": { "type": "string" },
                         "model": { "type": "string" },
+                        "model_options": { "$ref": "#/components/schemas/ModelOptions" },
                         "network": { "$ref": "#/components/schemas/NetworkPolicy" }
                     }
                 },
@@ -1277,6 +1369,7 @@ pub fn spec() -> Value {
                         "cwd": { "type": "string" },
                         "provider": { "type": "string" },
                         "model": { "type": "string" },
+                        "model_options": { "$ref": "#/components/schemas/ModelOptions" },
                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },
                         "network_policy": { "type": "string" },
                         "network_allow": { "type": "array", "items": { "type": "string" } },
@@ -1298,6 +1391,7 @@ pub fn spec() -> Value {
                                     "master": { "type": "boolean" },
                                     "provider": { "type": "string" },
                                     "model": { "type": "string" },
+                                    "model_options": { "$ref": "#/components/schemas/ModelOptions" },
                                     "skills": { "type": "array", "items": { "type": "string" } },
                                     "allow_skill_tools": { "type": "boolean" }
                                 }

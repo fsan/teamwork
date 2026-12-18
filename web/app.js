@@ -4120,7 +4120,10 @@
           <input type="radio" name="teamMaster" value="${escapeHtml(rowId)}">
           <span>Master / main agent</span>
         </label>
-        <button type="button" class="btn ghost small" data-remove-agent>Remove</button>
+        <div class="team-agent-row-actions">
+          <button type="button" class="btn ghost icon-btn small" data-duplicate-agent title="Duplicate agent" aria-label="Duplicate agent">⧉</button>
+          <button type="button" class="btn ghost small" data-remove-agent>Remove</button>
+        </div>
       </div>
       <div class="field-row">
         <label class="field">
@@ -4224,6 +4227,12 @@
       const radio = row.querySelector('input[name="teamMaster"]');
       radio.checked = true;
     }
+    const duplicateBtn = row.querySelector('[data-duplicate-agent]');
+    if (!isTeamRosterEditable()) duplicateBtn.disabled = true;
+    duplicateBtn.addEventListener('click', () => {
+      if (!isTeamRosterEditable()) return;
+      duplicateTeamAgentRow(row);
+    });
     const removeBtn = row.querySelector('[data-remove-agent]');
     if (!isTeamRosterEditable()) removeBtn.disabled = true;
     removeBtn.addEventListener('click', () => {
@@ -4243,6 +4252,36 @@
     });
     updateTeamMemberCount();
     return row;
+  }
+
+  function duplicateTeamAgentRow(row) {
+    if (!isTeamRosterEditable()) return null;
+    if (els.teamAgentRows.querySelectorAll('[data-team-agent]').length >= MAX_TEAM_MEMBERS) {
+      toast(`A team can have at most ${MAX_TEAM_MEMBERS} agents`, 'error');
+      return null;
+    }
+    const field = (name) => row.querySelector(`[data-field="${name}"]`)?.value ?? '';
+    const sourceTitle = field('title') || 'Agent';
+    const titleSuffix = ' (copy)';
+    const maxTitle = 80;
+    const title = `${sourceTitle.slice(0, maxTitle - titleSuffix.length)}${titleSuffix}`;
+    const copy = addTeamAgentRow({
+      title,
+      agent_name: field('agent_name'),
+      system_prompt: field('system_prompt'),
+      provider: row.querySelector('[data-field="provider"]')?.value || '',
+      model: field('model'),
+    });
+    if (!copy) return null;
+    row.querySelectorAll('[data-opt]').forEach((control) => {
+      const target = copy.querySelector(`[data-opt="${control.dataset.opt}"]`);
+      if (target) target.value = control.value;
+    });
+    const openDetails = row.querySelector('details')?.open;
+    const copyDetails = copy.querySelector('details');
+    if (openDetails && copyDetails) copyDetails.open = true;
+    copy.querySelector('[data-field="title"]')?.focus();
+    return copy;
   }
 
   function addTeamAgents(count) {
@@ -4313,7 +4352,7 @@
     els.ntWorkspace.disabled = editing;
     const addControls = els.newTeamForm.querySelector('.team-add-controls');
     if (addControls) addControls.classList.toggle('hidden', editing);
-    els.teamAgentRows.querySelectorAll('[data-remove-agent]').forEach((btn) => {
+    els.teamAgentRows.querySelectorAll('[data-remove-agent], [data-duplicate-agent]').forEach((btn) => {
       btn.disabled = editing;
     });
     updateTeamMemberCount();

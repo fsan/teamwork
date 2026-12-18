@@ -1385,7 +1385,7 @@
     }
     const selected = st.selected;
     if (!skills.length) {
-      el.innerHTML = `<span class="skill-empty">No skills found. Upload an archive or add a folder containing SKILL.md to ./skills on the host${skillsLoaded ? '' : ' (loading…)'}.</span>`;
+      el.innerHTML = `<span class="skill-empty">No skills found. Upload an archive or add a folder containing SKILL.md to ./user-skills on the host${skillsLoaded ? '' : ' (loading…)'}.</span>`;
       return;
     }
     const query = st.query.trim();
@@ -4418,7 +4418,7 @@
           <strong>📁 ${escapeHtml(skill.name || skill.id)} <span class="muted">· ${escapeHtml(skill.id)}</span></strong>
           <small>${escapeHtml(skill.description || '')}</small>
         </div>
-        <button type="button" class="btn ghost small danger" data-skill-delete="${escapeHtml(skill.id)}" title="Delete skill from library">Delete</button>
+        <button type="button" class="btn ghost small danger" data-skill-delete="${escapeHtml(skill.id)}" title="Delete skill from user library">Delete</button>
       </div>`).join('');
   }
 

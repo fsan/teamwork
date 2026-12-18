@@ -210,6 +210,7 @@ pub fn spec() -> Value {
                                         "properties": {
                                             "skills": { "type": "array", "items": { "$ref": "#/components/schemas/Skill" } },
                                             "skills_dir": { "type": "string" },
+                                            "user_skills_dir": { "type": "string" },
                                             "query": { "type": "string" },
                                             "include_session": { "type": "boolean" }
                                         }
@@ -221,7 +222,7 @@ pub fn spec() -> Value {
                 },
                 "post": {
                     "tags": ["Skills"],
-                    "summary": "Create or update a library skill from JSON",
+                    "summary": "Create or update a user library skill from JSON",
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -246,7 +247,7 @@ pub fn spec() -> Value {
                 },
                 "delete": {
                     "tags": ["Skills"],
-                    "summary": "Delete a library skill",
+                    "summary": "Delete a user-uploaded library skill",
                     "parameters": [
                         {
                             "name": "id",
@@ -1153,7 +1154,8 @@ pub fn spec() -> Value {
                             }
                         },
                         "overrides": { "type": "object" },
-                        "skills_dir": { "type": "string" }
+                        "skills_dir": { "type": "string" },
+                        "user_skills_dir": { "type": "string" }
                     }
                 },
                 "SettingsUpdateRequest": {

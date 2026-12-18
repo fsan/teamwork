@@ -50,7 +50,14 @@ if compat:
     provider_cfg["compat"] = compat
 with open("/data/pi-agent/models.json", "w", encoding="utf-8") as fh:
     json.dump({"providers": {provider: provider_cfg}}, fh, indent=2)
-skills_dir = os.environ.get("SKILLS_DIR", "/data/skills")
+skills_dirs = [
+    d
+    for d in (
+        os.environ.get("SKILLS_DIR", "/data/skills"),
+        os.environ.get("USER_SKILLS_DIR", "/data/user-skills"),
+    )
+    if os.path.isdir(d)
+]
 settings = {
     "defaultProvider": provider,
     "defaultModel": model,
@@ -58,8 +65,8 @@ settings = {
     "enableInstallTelemetry": False,
     "lastChangelogVersion": "1.10.0",
 }
-if os.path.isdir(skills_dir):
-    settings["skills"] = [skills_dir]
+if skills_dirs:
+    settings["skills"] = skills_dirs
 with open("/data/pi-agent/settings.json", "w", encoding="utf-8") as fh:
     json.dump(settings, fh, indent=2)
 PY

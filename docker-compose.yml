@@ -92,6 +92,7 @@ services:
       HERDR_SOCKET: /run/herdr/herdr.sock
       PI_AGENT_DIR: /data/pi-agent
       SKILLS_DIR: /data/skills
+      USER_SKILLS_DIR: /data/user-skills
       SESSION_SKILLS_DIR: /data/session-skills
       AGENT_SKILLS_DIR: /data/agent-skills
       DATA_DIR: /data/app
@@ -113,7 +114,8 @@ services:
       - herdr-run:/run/herdr
       - pi-agent:/data/pi-agent:ro
       - ./workspace:/workspace
-      - ./skills:/data/skills
+      - ./skills:/data/skills:ro
+      - ./user-skills:/data/user-skills
       - session-skills:/data/session-skills
       - agent-skills:/data/agent-skills
       - policy-data:/data/policy

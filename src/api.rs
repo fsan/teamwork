@@ -1048,6 +1048,24 @@ struct SkillsQuery {
     id: Option<String>,
 }
 
+/// Combined skill library: user-uploaded skills take precedence over the
+/// versioned built-in skills when both expose the same id.
+fn scan_library_skills(cfg: &Config) -> Vec<SkillInfo> {
+    let mut skills = scan_skills(&cfg.user_skills_dir);
+    for skill in scan_skills(&cfg.skills_dir) {
+        if !skills.iter().any(|s| s.id == skill.id) {
+            skills.push(skill);
+        }
+    }
+    skills.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    skills
+}
+
 async fn get_skills(
     State(shared): State<std::sync::Arc<Shared>>,
     Query(query): Query<SkillsQuery>,
@@ -1056,7 +1074,7 @@ async fn get_skills(
     let query_text = query.q.unwrap_or_default();
     let want_id = query.id.unwrap_or_default().trim().to_string();
 
-    let library = scan_skills(&shared.cfg.skills_dir);
+    let library = scan_library_skills(&shared.cfg);
     let session = if include_session {
         scan_skills(&shared.cfg.session_skills_dir)
     } else {
@@ -1100,6 +1118,7 @@ async fn get_skills(
     let mut response = json!({
         "skills": items,
         "skills_dir": shared.cfg.skills_dir.to_string_lossy(),
+        "user_skills_dir": shared.cfg.user_skills_dir.to_string_lossy(),
         "query": query_text,
         "include_session": include_session,
     });
@@ -1137,7 +1156,7 @@ async fn create_skill(
     let content = req.content.as_deref().or(req.body.as_deref());
     let overwrite = req.overwrite.unwrap_or(false);
     match create_library_skill(
-        &shared.cfg.skills_dir,
+        &shared.cfg.user_skills_dir,
         &raw_name,
         description,
         content,
@@ -1173,6 +1192,7 @@ fn settings_json(cfg: &Config, store: &Store) -> Value {
         },
         "overrides": store.settings,
         "skills_dir": cfg.skills_dir.to_string_lossy(),
+        "user_skills_dir": cfg.user_skills_dir.to_string_lossy(),
     })
 }
 
@@ -1372,17 +1392,28 @@ async fn delete_skill(
     if id.is_empty() {
         return Err(ApiError::bad_request("query parameter 'id' is required"));
     }
-    let skills = scan_skills(&shared.cfg.skills_dir);
+    let skills = scan_skills(&shared.cfg.user_skills_dir);
     let found = skills
         .iter()
         .find(|s| s.id == id || s.name == id)
-        .ok_or_else(|| ApiError::not_found(format!("skill not found in library: {id}")))?;
-    let root = std::fs::canonicalize(&shared.cfg.skills_dir)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skills_dir_error", e.to_string()))?;
+        .ok_or_else(|| {
+            if scan_skills(&shared.cfg.skills_dir)
+                .iter()
+                .any(|s| s.id == id || s.name == id)
+            {
+                ApiError::bad_request(
+                    "built-in skills are versioned and cannot be deleted; remove the override from the user skills directory instead",
+                )
+            } else {
+                ApiError::not_found(format!("skill not found in user library: {id}"))
+            }
+        })?;
+    let root = std::fs::canonicalize(&shared.cfg.user_skills_dir)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "user_skills_dir_error", e.to_string()))?;
     let target = std::fs::canonicalize(&found.path)
         .map_err(|e| ApiError::not_found(format!("skill directory not found: {e}")))?;
     if target == root || !target.starts_with(&root) {
-        return Err(ApiError::bad_request("refusing to delete a skill outside the library"));
+        return Err(ApiError::bad_request("refusing to delete a skill outside the user library"));
     }
     std::fs::remove_dir_all(&target)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_delete_failed", e.to_string()))?;
@@ -1452,7 +1483,7 @@ async fn upload_skill(
     let filename = filename.unwrap_or_else(|| "skill-upload.zip".to_string());
     let save = q.save.unwrap_or(false);
     let uploaded = store_uploaded_skills(
-        &shared.cfg.skills_dir,
+        &shared.cfg.user_skills_dir,
         &shared.cfg.session_skills_dir,
         &bytes,
         &filename,
@@ -1475,7 +1506,7 @@ fn resolve_skill_selection(
     cfg: &Config,
     selection: Option<Vec<String>>,
 ) -> Result<Vec<SkillInfo>, ApiError> {
-    let mut available = scan_skills(&cfg.skills_dir);
+    let mut available = scan_library_skills(cfg);
     for skill in scan_skills(&cfg.session_skills_dir) {
         if !available.iter().any(|s| s.id == skill.id) {
             available.push(skill);
@@ -2105,7 +2136,7 @@ async fn plan_team(
         .normalized()
     };
 
-    let mut catalog = scan_skills(&cfg.skills_dir);
+    let mut catalog = scan_library_skills(cfg);
     for skill in scan_skills(&cfg.session_skills_dir) {
         if !catalog.iter().any(|s| s.id == skill.id) {
             catalog.push(skill);

@@ -22,7 +22,12 @@ const ENV_BLOCKED_DIRS = (process.env.STORMO_BLOCKED_SKILL_DIRS || "")
 	.split(":")
 	.map((s) => s.trim())
 	.filter(Boolean);
-const BASE_PROTECTED_DIRS = ["/data/agent-skills", "/data/skills", "/data/session-skills"];
+const BASE_PROTECTED_DIRS = [
+	"/data/agent-skills",
+	"/data/skills",
+	"/data/user-skills",
+	"/data/session-skills",
+];
 
 type SkillPolicy = {
 	allowed: boolean;

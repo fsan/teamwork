@@ -51,22 +51,25 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   per-chat stream below (or fetch `/api/chats/{id}/messages` when `message_revision` changes).
 - `GET /api/models` → `{default_provider, default_model, providers:[{provider, api, base_url,
   models:[{id, name}]}], network_backend}`.
-- `GET /api/skills` → `{skills:[{id, name, description, path}], skills_dir, query, include_session}`.
-  Library skills are discovered recursively from `SKILLS_DIR` (`/data/skills`, bind-mounted from
-  `./skills`); `path` is the skill directory inside the shared mount. Optional query parameters:
+- `GET /api/skills` → `{skills:[{id, name, description, path}], skills_dir, user_skills_dir, query,
+  include_session}`. Library skills are discovered recursively from `USER_SKILLS_DIR`
+  (`/data/user-skills`, bind-mounted from the git-ignored `./user-skills`) and the read-only
+  built-in `SKILLS_DIR` (`/data/skills`, bind-mounted from `./skills`); user skills take precedence
+  on id conflicts, and `path` is the skill directory inside its mount. Optional query parameters:
   `q=<text>` filters/ranks skills (case-insensitive substring and fuzzy subsequence over id, name,
   description), `id=<id|name>` returns a single matching skill, and `include_session=true` also
   returns session-only uploads (with `source: "session"`, `session_only: true`) alongside library
   skills (`source: "library"`). Session-only uploaded skills are not listed by default.
 - `POST /api/skills` body `{"name": "my-skill", "description": "When to use it",
-  "content": "# Optional markdown body", "overwrite": false}` → creates a library skill directory
-  `SKILLS_DIR/<sanitized-name>/SKILL.md` (`description` required; `content`/`body` optional) and
+  "content": "# Optional markdown body", "overwrite": false}` → creates a user library skill directory
+  `USER_SKILLS_DIR/<sanitized-name>/SKILL.md` (`description` required; `content`/`body` optional) and
   returns `{ok, skill:{id, name, description, path}}`. Existing skills return `409` unless
   `overwrite: true` (only `SKILL.md` is replaced; other files in the folder are kept).
-- `DELETE /api/skills?id=<id>` → removes a library skill directory from `SKILLS_DIR` and returns
+- `DELETE /api/skills?id=<id>` → removes a user skill directory from `USER_SKILLS_DIR` and returns
   `{ok, id}`. Only skills currently returned by `GET /api/skills` can be deleted; the path is
-  canonicalized and must stay inside `SKILLS_DIR` (otherwise `400`); unknown ids return `404`.
-  Existing chats keep their per-agent runtime copies.
+  canonicalized and must stay inside `USER_SKILLS_DIR` (otherwise `400`); unknown ids return `404`
+  and built-in skills are versioned/read-only and return `400` if targeted. Existing chats keep
+  their per-agent runtime copies.
 
 ### Settings and templates
 
@@ -131,8 +134,9 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   `SKILL.md`, or a root `SKILL.md` (folder name taken from frontmatter `name`). Unsafe paths,
   symlinks, oversized archives, missing `description`, and unknown formats return `400`. Executable
   mode bits from the archive are preserved in the stored copy.
-  - `save=true` extracts each skill into `SKILLS_DIR/<folder>` (replacing an existing folder of the
-    same name), making it available to future sessions and `GET /api/skills`.
+  - `save=true` extracts each skill into `USER_SKILLS_DIR/<folder>` (replacing an existing folder of
+    the same name), making it available to future sessions and `GET /api/skills`. Built-in
+    `SKILLS_DIR` skills are never modified by uploads.
   - `save=false` extracts each skill into `SESSION_SKILLS_DIR/<upload_id>/<folder>` for the current
     creation only. It is **not** returned by `GET /api/skills`; its id is `<upload_id>/<folder>` and
     is passed in `skills` to `POST /api/chats` or `POST /api/teams` (top-level or per-agent). The

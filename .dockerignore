@@ -5,3 +5,4 @@ workspace
 docker/__pycache__
 **/*.pyc
 *.log
+user-skills

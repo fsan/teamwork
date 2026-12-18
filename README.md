@@ -267,10 +267,13 @@ so coordination uses the same supported Herdr path as user chat messages.
   `code-review`, `systematic-debugging`, `plan-first`, `web-access` (web fetching,
   search, reader/archive fallbacks, and egress-allowlist troubleshooting), and
   `sqlite-coordination` (shared SQLite task queue, inbox, artifacts, KV, and locks for multi-agent
-  coordination). Add your own `<name>/SKILL.md` directories there.
-- `./skills` is bind-mounted at `/data/skills` in `app` (read-write so uploads can be saved to the
-  library). `app` scans it with `src/skills.rs` and exposes `GET /api/skills`
-  (`{skills:[{id,name,description,path}], skills_dir}`). The named volume `session-skills` is
+  coordination). Built-in skills are versioned and mounted read-only in `app`; do not add user
+  uploads there.
+- User-uploaded and JSON-created skills live in `USER_SKILLS_DIR` (`/data/user-skills`, bind-mounted
+  from `./user-skills`, which is git-ignored and not versioned). `app` scans both
+  `SKILLS_DIR` (`./skills`) and `USER_SKILLS_DIR` with `src/skills.rs` and exposes `GET /api/skills`
+  (`{skills:[{id,name,description,path}], skills_dir, user_skills_dir}`). User skills take
+  precedence if a folder id matches a built-in skill. The named volume `session-skills` is
   mounted read-write at `/data/session-skills` in `app` for session-only uploads. The
   `agent-skills` named volume is mounted read-write at `/data/agent-skills` in `app` and read-only
   at `/data/agent-skills` in `herdr`; `herdr` does **not** mount `./skills` or `session-skills`, so
@@ -464,8 +467,9 @@ Chat IDs are Herdr pane IDs (e.g. `w1:p1`).
 Key `app` environment variables (defaults in parentheses):
 
 - `BIND_ADDR` (`0.0.0.0:3000`), `HERDR_SOCKET` (`/run/herdr/herdr.sock`)
-- `PI_AGENT_DIR` (`/data/pi-agent`), `SKILLS_DIR` (`/data/skills`), `SESSION_SKILLS_DIR`
-  (`/data/session-skills`), `AGENT_SKILLS_DIR` (`/data/agent-skills`), `DATA_DIR` (`/data/app`),
+- `PI_AGENT_DIR` (`/data/pi-agent`), `SKILLS_DIR` (`/data/skills`), `USER_SKILLS_DIR`
+  (`/data/user-skills`), `SESSION_SKILLS_DIR` (`/data/session-skills`), `AGENT_SKILLS_DIR`
+  (`/data/agent-skills`), `DATA_DIR` (`/data/app`),
   `POLICY_FILE` (`/data/policy/policies.json`)
 - `DEFAULT_CWD` (`/workspace`), `PI_PROVIDER` (`ollama`), `PI_MODEL` (`""`)
 - `EGRESS_PROXY_HOST` (`egress-proxy`), `EGRESS_PROXY_PORT` (`8888`)

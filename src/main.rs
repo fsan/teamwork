@@ -94,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
 async fn poll_loop(shared: Arc<Shared>) {
     let store_path = shared.cfg.data_dir.join("state.json");
     let mut observed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut restart_cutoff_ms = unix_ms();
     let mut resume_attempts: std::collections::HashMap<String, (u64, u32)> =
         std::collections::HashMap::new();
     loop {
@@ -122,6 +123,7 @@ async fn poll_loop(shared: Arc<Shared>) {
                     &shared.cache,
                     &shared.cfg,
                     &mut observed,
+                    restart_cutoff_ms,
                 );
                 if store_changed {
                     store.save(&store_path);
@@ -131,6 +133,7 @@ async fn poll_loop(shared: Arc<Shared>) {
             }
             Err(err) => {
                 observed.clear();
+                restart_cutoff_ms = unix_ms();
                 AppView::disconnected(&shared.cfg, err.to_string())
             }
         };

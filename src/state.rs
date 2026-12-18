@@ -741,7 +741,7 @@ pub fn build_view(
     cfg: &Config,
 ) -> (AppView, bool) {
     let mut observed = HashSet::new();
-    build_view_observed(snapshot_value, store, cache, cfg, &mut observed)
+    build_view_observed(snapshot_value, store, cache, cfg, &mut observed, 0)
 }
 
 /// Same as [`build_view`], with a caller-owned set of chats already observed in
@@ -753,6 +753,7 @@ pub fn build_view_observed(
     cache: &SessionCache,
     cfg: &Config,
     observed: &mut HashSet<String>,
+    restart_cutoff_ms: u64,
 ) -> (AppView, bool) {
     let snapshot: SnapshotRaw = parse_snapshot(snapshot_value);
     let mut store_changed = false;
@@ -889,13 +890,24 @@ pub fn build_view_observed(
         } else {
             observed.insert(agent.pane_id.clone())
         };
-        if first_observation && !matches!(status.as_str(), "working" | "starting") {
+        // Only chats that existed before this Herdr connection epoch can have
+        // been interrupted by an external restart. Chats created while
+        // connected are starting fresh and must not be auto-resumed.
+        if first_observation
+            && meta.created_at < restart_cutoff_ms
+            && !matches!(status.as_str(), "working" | "starting")
+        {
             let finished = summary.exists && summary.turn_completed;
             let empty_session = summary.exists && summary.message_count == 0;
             let canceled = meta.limit_hit.is_some()
                 || meta.restore_state.as_deref() == Some("canceled");
             let already_paused = meta.restore_state.as_deref() == Some("interrupted");
-            let was_running = meta.active_since.is_some();
+            // Ignore an interval opened while this epoch was restoring the
+            // pane (`starting`); only a run that began before the cutoff
+            // proves the previous run was active when the stack stopped.
+            let was_running = meta
+                .active_since
+                .is_some_and(|since| since < restart_cutoff_ms);
             let session_interrupted = summary.exists && summary.turn_interrupted;
             let stopped = !finished
                 && !empty_session

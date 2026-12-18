@@ -205,6 +205,11 @@ pub struct SessionSummary {
     pub title: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// True when the last message is a finished assistant response.
+    pub turn_completed: bool,
+    /// True when the last turn looks interrupted or left unfinished (for
+    /// example a pending tool call or an `aborted` assistant message).
+    pub turn_interrupted: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -295,6 +300,15 @@ fn summarize(path: &Path, entry: &CachedSession) -> SessionSummary {
             }
         }
     }
+    let (turn_completed, turn_interrupted) = match entry.messages.last() {
+        Some(msg) if msg.role == "assistant" => match msg.stop_reason.as_deref() {
+            Some("stop") => (true, false),
+            Some("aborted") | Some("toolUse") => (false, true),
+            _ => (false, false),
+        },
+        Some(msg) if msg.role == "user" || msg.role == "tool" => (false, true),
+        _ => (false, false),
+    };
     SessionSummary {
         exists: entry.exists,
         revision: entry.last_revision.clone(),
@@ -308,6 +322,8 @@ fn summarize(path: &Path, entry: &CachedSession) -> SessionSummary {
         title: entry.meta.title.clone(),
         input_tokens: entry.input_tokens,
         output_tokens: entry.output_tokens,
+        turn_completed,
+        turn_interrupted,
     }
 }
 

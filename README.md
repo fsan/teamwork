@@ -208,11 +208,22 @@ modal; those overrides are stored in the app state and take precedence over `.en
   - **Delete workspace…** — closes the Herdr workspace and all its agent panes, then removes chat,
     team, policy and archive metadata (with confirmation).
 - **Chat / team context menu** — right-click a chat or team row for **Pause execution**,
-  **Resume execution**, **Edit settings** (opens the New chat / New team form prefilled with the
+  **Resume execution** (enabled for paused agents and stopped idle agents with a session),
+  **Edit settings** (opens the New chat / New team form prefilled with the
   current configuration), and for teams **New team from this configuration**. The workspace actions
   (usage, downloads, archive, delete) are also available below them, and child team-member rows have
   their own chat context menu.
 - **Rename / Delete (close)** — renames the Herdr tab/chat or closes the tab/pane and removes metadata.
+
+### External stop / restart recovery
+
+When the stack is stopped externally, Herdr restores each active Pi pane using its saved resume
+script and exact session. On startup Stormo detects chats whose previous run was interrupted
+automatically: it marks them `restore_state: "interrupted"` and sends `agent.prompt "Continue"`
+as soon as the restored pane is ready, retrying while Herdr finishes restoring. If the automatic
+resume cannot complete, the chat stays `interrupted` so **Resume execution** is available in the
+chat/team context menu and through `POST /api/chats/{id}/resume` or `/api/teams/{id}/resume`.
+Intentionally paused agents are not auto-resumed; canceled or limit-stopped agents stay stopped.
 
 ## Architecture
 

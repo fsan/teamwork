@@ -16,14 +16,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::sync::broadcast;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::herdr::HerdrClient;
 use crate::pi_session::SessionCache;
 use crate::skill_tools::set_restore_state;
 use crate::state::{
-    build_view, unix_ms, write_policy_file, AppView, ChatView, ExecutionLimits, LimitHit, Store,
+    build_view_observed, unix_ms, write_policy_file, AppView, ChatView, ExecutionLimits, LimitHit,
+    Store,
 };
 
 pub struct Shared {
@@ -88,6 +89,9 @@ async fn main() -> anyhow::Result<()> {
 
 async fn poll_loop(shared: Arc<Shared>) {
     let store_path = shared.cfg.data_dir.join("state.json");
+    let mut observed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut resume_attempts: std::collections::HashMap<String, (u64, u32)> =
+        std::collections::HashMap::new();
     loop {
         // Herdr keeps a freshly started agent in `launch_pending` until a targeted
         // `agent.get` reconciles it (the CLI does this on `agent start`, raw API
@@ -108,18 +112,27 @@ async fn poll_loop(shared: Arc<Shared>) {
         let next_view = match shared.herdr.snapshot().await {
             Ok(snapshot) => {
                 let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-                let (view, store_changed) =
-                    build_view(snapshot, &mut store, &shared.cache, &shared.cfg);
+                let (view, store_changed) = build_view_observed(
+                    snapshot,
+                    &mut store,
+                    &shared.cache,
+                    &shared.cfg,
+                    &mut observed,
+                );
                 if store_changed {
                     store.save(&store_path);
                     write_policy_file(&shared.cfg, &store);
                 }
                 view
             }
-            Err(err) => AppView::disconnected(&shared.cfg, err.to_string()),
+            Err(err) => {
+                observed.clear();
+                AppView::disconnected(&shared.cfg, err.to_string())
+            }
         };
 
         enforce_execution_limits(&shared, &next_view).await;
+        auto_resume_pending(&shared, &next_view, &mut resume_attempts).await;
 
         let changed = {
             let mut current = shared.view.write().unwrap_or_else(|e| e.into_inner());
@@ -206,6 +219,7 @@ async fn enforce_execution_limits(shared: &Arc<Shared>, view: &AppView) {
                 }
                 meta.limit_hit = Some(hit.clone());
                 meta.restore_state = Some("canceled".into());
+                meta.resume_pending = false;
                 if let Some(since) = meta.active_since.take() {
                     meta.execution_ms = meta
                         .execution_ms
@@ -260,6 +274,82 @@ async fn enforce_execution_limits(shared: &Arc<Shared>, view: &AppView) {
                 .herdr
                 .send_keys(chat_id, vec!["ctrl+c".into()])
                 .await;
+        }
+    }
+}
+
+async fn auto_resume_pending(
+    shared: &Arc<Shared>,
+    view: &AppView,
+    attempts: &mut std::collections::HashMap<String, (u64, u32)>,
+) {
+    if !view.connected {
+        return;
+    }
+    let pending: Vec<(String, String)> = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .chats
+            .iter()
+            .filter(|(_, meta)| meta.resume_pending)
+            .map(|(id, meta)| (id.clone(), meta.agent_name.clone().unwrap_or_default()))
+            .collect()
+    };
+    if pending.is_empty() {
+        attempts.clear();
+        return;
+    }
+    let now = unix_ms();
+    let store_path = shared.cfg.data_dir.join("state.json");
+    for (chat_id, agent_name) in pending {
+        let Some(chat) = view.find_chat(&chat_id) else {
+            continue;
+        };
+        if chat.limit_hit.is_some() || chat.restore_state.as_deref() == Some("canceled") {
+            let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(meta) = store.chats.get_mut(&chat_id) {
+                meta.resume_pending = false;
+                store.save(&store_path);
+            }
+            continue;
+        }
+        // Wait until Herdr has restored and initialized the pane.
+        if chat.launch_pending
+            || !chat.interactive_ready
+            || matches!(chat.status.as_str(), "working" | "starting")
+        {
+            continue;
+        }
+        let attempt = attempts.entry(chat_id.clone()).or_insert((0, 0));
+        let delay = ((attempt.1 as u64 + 1) * 1000).min(5000);
+        if now.saturating_sub(attempt.0) < delay {
+            continue;
+        }
+        attempt.0 = now;
+        attempt.1 = attempt.1.saturating_add(1);
+        match shared.herdr.prompt_agent(&chat.pane_id, "Continue").await {
+            Ok(_) => {
+                info!(chat_id = %chat_id, "automatically resumed agent interrupted by restart");
+                attempts.remove(&chat_id);
+                {
+                    let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(meta) = store.chats.get_mut(&chat_id) {
+                        meta.restore_state = Some("active".into());
+                        meta.resume_pending = false;
+                        store.save(&store_path);
+                    }
+                }
+                if !agent_name.is_empty() {
+                    let _ = set_restore_state(&shared.cfg.agent_skills_dir, &agent_name, "active");
+                }
+            }
+            Err(err) => {
+                warn!(
+                    chat_id = %chat_id,
+                    error = %err,
+                    "automatic resume attempt failed; will retry"
+                );
+            }
         }
     }
 }

@@ -494,7 +494,8 @@ pub fn spec() -> Value {
             "/api/chats/{id}/resume": {
                 "post": {
                     "tags": ["Chats"],
-                    "summary": "Resume a paused run (sends Continue)",
+                    "summary": "Resume a paused or restart-interrupted run (sends Continue)",
+                    "description": "Sends agent.prompt Continue and restores the chat to active. After an external restart, active agents are detected as interrupted and resumed automatically; manual resume remains available if automatic resume could not complete.",
                     "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
                     "responses": {
                         "200": { "description": "Resumed", "content": { "application/json": { "schema": { "type": "object" } } } },
@@ -868,7 +869,8 @@ pub fn spec() -> Value {
             "/api/teams/{id}/resume": {
                 "post": {
                     "tags": ["Teams"],
-                    "summary": "Resume paused agents in a team (sends Continue)",
+                    "summary": "Resume paused or restart-interrupted agents in a team (sends Continue)",
+                    "description": "Sends agent.prompt Continue to team agents marked interrupted or stopped with a session, and restores them to active.",
                     "parameters": [
                         { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],

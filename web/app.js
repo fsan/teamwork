@@ -2823,7 +2823,11 @@
       ? (chats[0].team_name || 'Agent team')
       : chats[0].title;
     const canPause = chats.some((c) => c.status === 'working' || c.status === 'starting');
-    const canResume = chats.some((c) => c.restore_state === 'interrupted');
+    const canResume = chats.some((c) =>
+      c.limit_hit == null &&
+      c.restore_state !== 'canceled' &&
+      (c.restore_state === 'interrupted' ||
+        (c.has_session && c.status !== 'working' && c.status !== 'starting')));
     const newTeamItem = target.type === 'team'
       ? '<button type="button" class="context-menu-item" data-chat-action="new-team-from-config">👥 <span>New team from this configuration</span></button>'
       : '';

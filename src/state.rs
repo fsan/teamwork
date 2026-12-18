@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -144,6 +144,10 @@ pub struct AttachmentGroup {
     pub files: Vec<AttachmentFile>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +182,10 @@ pub struct ChatMeta {
     /// "interrupted" (restore) or "canceled" (do not restore).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_state: Option<String>,
+    /// True when an external stop interrupted an active run and Stormo should
+    /// automatically send "Continue" once the restored agent is ready.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resume_pending: bool,
     /// Optional execution budgets (all disabled by default).
     #[serde(default)]
     pub limits: ExecutionLimits,
@@ -274,6 +282,7 @@ impl Store {
             system_prompt: None,
             attachment_groups: Vec::new(),
             restore_state: None,
+            resume_pending: false,
             limits: ExecutionLimits::default(),
             execution_ms: 0,
             active_since: None,
@@ -463,6 +472,20 @@ pub fn build_view(
     cache: &SessionCache,
     cfg: &Config,
 ) -> (AppView, bool) {
+    let mut observed = HashSet::new();
+    build_view_observed(snapshot_value, store, cache, cfg, &mut observed)
+}
+
+/// Same as [`build_view`], with a caller-owned set of chats already observed in
+/// the current Herdr connection epoch so first observations after a restart or
+/// reconnect can be checked for interrupted runs.
+pub fn build_view_observed(
+    snapshot_value: Value,
+    store: &mut Store,
+    cache: &SessionCache,
+    cfg: &Config,
+    observed: &mut HashSet<String>,
+) -> (AppView, bool) {
     let snapshot: SnapshotRaw = parse_snapshot(snapshot_value);
     let mut store_changed = false;
 
@@ -517,6 +540,7 @@ pub fn build_view(
                 system_prompt: None,
                 attachment_groups: Vec::new(),
                 restore_state: None,
+                resume_pending: false,
                 limits: ExecutionLimits::default(),
                 execution_ms: 0,
                 active_since: None,
@@ -580,12 +604,64 @@ pub fn build_view(
 
         let status = normalize_status(&agent.agent_status, agent.launch_pending);
         let status_label = status_label(&status, &agent.state_labels);
-        let exec_before = (meta.execution_ms, meta.active_since);
+        let persisted_before = (
+            meta.execution_ms,
+            meta.active_since,
+            meta.restore_state.clone(),
+            meta.resume_pending,
+        );
+        // A launch-pending pane is still being restored, so keep waiting until
+        // it is ready before deciding whether its previous run was interrupted.
+        let first_observation = if agent.launch_pending {
+            observed.remove(&agent.pane_id);
+            false
+        } else {
+            observed.insert(agent.pane_id.clone())
+        };
+        if first_observation && !matches!(status.as_str(), "working" | "starting") {
+            let finished = summary.exists && summary.turn_completed;
+            let empty_session = summary.exists && summary.message_count == 0;
+            let canceled = meta.limit_hit.is_some()
+                || meta.restore_state.as_deref() == Some("canceled");
+            let already_paused = meta.restore_state.as_deref() == Some("interrupted");
+            let was_running = meta.active_since.is_some();
+            let session_interrupted = summary.exists && summary.turn_interrupted;
+            let stopped = !finished
+                && !empty_session
+                && (was_running
+                    || (meta.restore_state.as_deref() == Some("active")
+                        && session_interrupted));
+            if stopped && !canceled && !already_paused {
+                meta.restore_state = Some("interrupted".into());
+                meta.resume_pending = true;
+                if let Some(name) = meta.agent_name.as_deref() {
+                    let _ = crate::skill_tools::set_restore_state(
+                        &cfg.agent_skills_dir,
+                        name,
+                        "interrupted",
+                    );
+                }
+            }
+            // Close any interval left open across the stop without counting
+            // the downtime as active execution time.
+            if let Some(since) = meta.active_since.take() {
+                let end = summary
+                    .last_activity_ms
+                    .unwrap_or(since)
+                    .max(since)
+                    .min(now);
+                meta.execution_ms = meta.execution_ms.saturating_add(end.saturating_sub(since));
+            }
+        }
         track_execution_time(&mut meta, &status, now);
-        if (meta.execution_ms, meta.active_since) != exec_before {
+        if (meta.execution_ms, meta.active_since, meta.restore_state.clone(), meta.resume_pending)
+            != persisted_before
+        {
             if let Some(stored) = store.chats.get_mut(&agent.pane_id) {
                 stored.execution_ms = meta.execution_ms;
                 stored.active_since = meta.active_since;
+                stored.restore_state = meta.restore_state.clone();
+                stored.resume_pending = meta.resume_pending;
             }
             store_changed = true;
         }
@@ -664,6 +740,8 @@ pub fn build_view(
             .then_with(|| a.3.title.cmp(&b.3.title))
     });
     let chats: Vec<ChatView> = chats.into_iter().map(|(_, _, _, c)| c).collect();
+    let live_chat_ids: HashSet<&str> = chats.iter().map(|c| c.id.as_str()).collect();
+    observed.retain(|id| live_chat_ids.contains(id.as_str()));
 
     let live_workspace_ids: std::collections::HashSet<String> = snapshot
         .workspaces

@@ -1561,6 +1561,7 @@ fn set_chat_restore_state(shared: &Shared, chat_id: &str, state: &str) {
         let mut name = None;
         if let Some(meta) = store.chats.get_mut(chat_id) {
             meta.restore_state = Some(state.to_string());
+            meta.resume_pending = false;
             name = meta.agent_name.clone();
             store.save(&shared.cfg.data_dir.join("state.json"));
         }
@@ -1852,6 +1853,7 @@ async fn create_chat(
                 system_prompt: if system_prompt.trim().is_empty() { None } else { Some(system_prompt.clone()) },
                 attachment_groups: Vec::new(),
                 restore_state: Some("active".into()),
+                resume_pending: false,
                 limits: limits.clone(),
                 execution_ms: 0,
                 active_since: None,
@@ -2881,6 +2883,7 @@ async fn create_team(
                     system_prompt: if agent.system_prompt.trim().is_empty() { None } else { Some(agent.system_prompt.clone()) },
                     attachment_groups: Vec::new(),
                     restore_state: Some("active".into()),
+                    resume_pending: false,
                     limits: limits.clone(),
                     execution_ms: 0,
                     active_since: None,
@@ -3605,6 +3608,7 @@ async fn add_team_agent(
                 system_prompt: if planned.system_prompt.trim().is_empty() { None } else { Some(planned.system_prompt.clone()) },
                 attachment_groups: Vec::new(),
                 restore_state: Some("active".into()),
+                resume_pending: false,
                 limits: team.limits.clone().normalized(),
                 execution_ms: 0,
                 active_since: None,
@@ -5364,7 +5368,13 @@ async fn resume_team(
     let chats = get_team_chats(&shared, &id)?;
     let paused: Vec<ChatView> = chats
         .iter()
-        .filter(|c| c.restore_state.as_deref() == Some("interrupted"))
+        .filter(|c| {
+            c.limit_hit.is_none()
+                && c.restore_state.as_deref() != Some("canceled")
+                && (c.restore_state.as_deref() == Some("interrupted")
+                    || (c.has_session
+                        && !matches!(c.status.as_str(), "working" | "starting")))
+        })
         .cloned()
         .collect();
     if paused.is_empty() {
@@ -5690,6 +5700,7 @@ mod tests {
             system_prompt: None,
             attachment_groups: Vec::new(),
             restore_state: None,
+            resume_pending: false,
             limits: ExecutionLimits::default(),
             execution_ms: 0,
             active_since: None,

@@ -465,6 +465,10 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   workspace (`400` otherwise); missing/non-image files return `404`/`400`; size cap 25 MB (`413`).
 - `POST /api/chats/{id}/pause` → `agent.send_keys ["esc"]`, marks the chat interrupted.
 - `POST /api/chats/{id}/resume` → `agent.prompt "Continue"`, marks the chat active again.
+  Agents whose active run was interrupted by an external stop/restart are detected on
+  startup, marked `restore_state: "interrupted"`, and automatically resumed via
+  `agent.prompt "Continue"` once Herdr restores the pane; manual resume remains available
+  if the automatic attempt cannot complete.
 - `GET /api/teams/{id}` → `{team:{id, name, workspace_id, provider, model, cwd, network, skills,
   allow_skill_tools, limits, master_agent, agents:[{chat_id, pane_id, agent_name, title, role,
   is_master, provider, model, system_prompt, skills, allow_skill_tools, status, status_label}]}}` —
@@ -475,7 +479,9 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   member settings/roles, returning `{ok, team_id, team}`. Member rows are matched by `chat_id`
   (preferred), `agent_name`, or `title`.
 - `POST /api/teams/{id}/pause` → pauses every agent in the team (`Esc`).
-- `POST /api/teams/{id}/resume` → resumes the team's paused agents (`agent.prompt "Continue"`).
+- `POST /api/teams/{id}/resume` → resumes the team's paused/stopped agents
+  (`restore_state: "interrupted"`, or idle agents with a session; `agent.prompt "Continue"`).
+  Active team agents interrupted by an external restart are also resumed automatically.
 - `GET /api/chats/{id}/events` → per-chat SSE (`text/event-stream`) for real-time conversation
   monitoring. Events:
   - `snapshot` (initial): same JSON payload as `GET /api/chats/{id}/messages`; SSE `id:` is

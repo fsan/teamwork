@@ -385,7 +385,8 @@ pub fn spec() -> Value {
                 },
                 "patch": {
                     "tags": ["Chats"],
-                    "summary": "Rename a chat",
+                    "summary": "Rename a chat or edit its settings",
+                    "description": "Updates any provided chat settings: title, agent_name, provider, model, cwd, system_prompt, skills, allow_skill_tools, network (or network_policy/network_allow), and limits. Title/network/limits apply live; other settings are stored for the chat metadata and future restores.",
                     "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
                     "requestBody": {
                         "required": true,
@@ -393,15 +394,28 @@ pub fn spec() -> Value {
                             "application/json": {
                                 "schema": {
                                     "type": "object",
-                                    "required": ["title"],
-                                    "properties": { "title": { "type": "string" } }
+                                    "properties": {
+                                        "title": { "type": "string" },
+                                        "agent_name": { "type": "string" },
+                                        "provider": { "type": "string" },
+                                        "model": { "type": "string" },
+                                        "cwd": { "type": "string" },
+                                        "system_prompt": { "type": "string" },
+                                        "skills": { "type": "array", "items": { "type": "string" } },
+                                        "allow_skill_tools": { "type": "boolean" },
+                                        "network": { "$ref": "#/components/schemas/NetworkPolicy" },
+                                        "network_policy": { "type": "string" },
+                                        "network_allow": { "type": "array", "items": { "type": "string" } },
+                                        "limits": { "$ref": "#/components/schemas/ExecutionLimits" }
+                                    }
                                 },
-                                "example": { "title": "Renamed agent" }
+                                "example": { "title": "Renamed agent", "model": "deepseek-v4.1-flash:1214-cloud" }
                             }
                         }
                     },
                     "responses": {
-                        "200": { "description": "Renamed", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "200": { "description": "Updated", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
                         "404": { "$ref": "#/components/responses/NotFound" }
                     }
                 },
@@ -771,6 +785,69 @@ pub fn spec() -> Value {
                         },
                         "400": { "$ref": "#/components/responses/BadRequest" },
                         "502": { "description": "LLM planner failed or returned invalid JSON", "content": { "application/json": { "schema": { "type": "object" } } } }
+                    }
+                }
+            },
+            "/api/teams/{id}": {
+                "get": {
+                    "tags": ["Teams"],
+                    "summary": "Get a team's config and members",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Team config", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                },
+                "patch": {
+                    "tags": ["Teams"],
+                    "summary": "Edit team settings",
+                    "description": "Updates the team name, provider/model/cwd defaults, network policy, skills, skill-tool flag, execution limits, and existing member titles/prompts/master role. Member rows can be matched by chat_id (preferred), agent_name, or title.",
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "provider": { "type": "string" },
+                                        "model": { "type": "string" },
+                                        "cwd": { "type": "string" },
+                                        "network": { "$ref": "#/components/schemas/NetworkPolicy" },
+                                        "skills": { "type": "array", "items": { "type": "string" } },
+                                        "allow_skill_tools": { "type": "boolean" },
+                                        "limits": { "$ref": "#/components/schemas/ExecutionLimits" },
+                                        "agents": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "chat_id": { "type": "string" },
+                                                    "title": { "type": "string" },
+                                                    "agent_name": { "type": "string" },
+                                                    "system_prompt": { "type": "string" },
+                                                    "is_master": { "type": "boolean" },
+                                                    "provider": { "type": "string" },
+                                                    "model": { "type": "string" },
+                                                    "skills": { "type": "array", "items": { "type": "string" } },
+                                                    "allow_skill_tools": { "type": "boolean" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Updated team", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
                     }
                 }
             },
@@ -1203,6 +1280,8 @@ pub fn spec() -> Value {
                         "message_count": { "type": "integer" },
                         "preview": { "type": "string" },
                         "model": { "type": "string", "nullable": true },
+                        "provider": { "type": "string", "nullable": true },
+                        "system_prompt": { "type": "string", "nullable": true },
                         "skills": { "type": "array", "items": { "type": "string" } },
                         "allow_skill_tools": { "type": "boolean" },
                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },

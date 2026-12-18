@@ -409,7 +409,10 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
 
 ### Other chat actions
 
-- `PATCH /api/chats/{id}` body `{title}` → renames Herdr tab and metadata.
+- `PATCH /api/chats/{id}` body `{title?, agent_name?, provider?, model?, cwd?, system_prompt?, skills?, allow_skill_tools?, network?, limits?}`
+  → updates the chat's name or settings (title renames the Herdr tab; network/limits/title apply live,
+  skills refresh the runtime copy, and provider/model/cwd/system_prompt are stored for the chat and
+  future restores). Also available as `Edit settings` in the chat/team context menu.
 - `DELETE /api/chats/{id}` → closes Herdr tab (and its pane) and removes metadata/token.
 - `GET /api/chats/{id}/messages` →
   `{chat_id, chat, messages, message_revision, message_count, summary, session_path, has_session,
@@ -458,6 +461,15 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   workspace (`400` otherwise); missing/non-image files return `404`/`400`; size cap 25 MB (`413`).
 - `POST /api/chats/{id}/pause` → `agent.send_keys ["esc"]`, marks the chat interrupted.
 - `POST /api/chats/{id}/resume` → `agent.prompt "Continue"`, marks the chat active again.
+- `GET /api/teams/{id}` → `{team:{id, name, workspace_id, provider, model, cwd, network, skills,
+  allow_skill_tools, limits, master_agent, agents:[{chat_id, pane_id, agent_name, title, role,
+  is_master, provider, model, system_prompt, skills, allow_skill_tools, status, status_label}]}}` —
+  full team configuration used to prefill `New team from this configuration` and `Edit settings`.
+- `PATCH /api/teams/{id}` body `{name?, provider?, model?, cwd?, network?, skills?,
+  allow_skill_tools?, limits?, agents?:[{chat_id?, title?, agent_name?, system_prompt?,
+  is_master?, provider?, model?, skills?, allow_skill_tools?}]}` → updates team settings and existing
+  member settings/roles, returning `{ok, team_id, team}`. Member rows are matched by `chat_id`
+  (preferred), `agent_name`, or `title`.
 - `POST /api/teams/{id}/pause` → pauses every agent in the team (`Esc`).
 - `POST /api/teams/{id}/resume` → resumes the team's paused agents (`agent.prompt "Continue"`).
 - `GET /api/chats/{id}/events` → per-chat SSE (`text/event-stream`) for real-time conversation

@@ -163,6 +163,15 @@ pub struct ChatMeta {
     pub skills: Vec<String>,
     #[serde(default)]
     pub allow_skill_tools: bool,
+    /// Configured provider/model/cwd and system prompt (used to prefill and persist settings edits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     #[serde(default)]
     pub attachment_groups: Vec<AttachmentGroup>,
     /// Persistent restore intent for Herdr agent restoration: "active",
@@ -194,6 +203,18 @@ pub struct TeamMeta {
     /// Limits inherited by every agent in this team (disabled by default).
     #[serde(default)]
     pub limits: ExecutionLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub network: NetworkPolicy,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub allow_skill_tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -247,6 +268,10 @@ impl Store {
             team_role: None,
             skills: Vec::new(),
             allow_skill_tools: false,
+            provider: None,
+            model: None,
+            cwd: None,
+            system_prompt: None,
             attachment_groups: Vec::new(),
             restore_state: None,
             limits: ExecutionLimits::default(),
@@ -294,6 +319,8 @@ pub struct ChatView {
     pub session_path: Option<String>,
     pub session_id: Option<String>,
     pub model: Option<String>,
+    pub provider: Option<String>,
+    pub system_prompt: Option<String>,
     pub message_revision: String,
     pub message_count: usize,
     pub preview: String,
@@ -484,6 +511,10 @@ pub fn build_view(
                 team_role: None,
                 skills: Vec::new(),
                 allow_skill_tools: false,
+                provider: None,
+                model: None,
+                cwd: None,
+                system_prompt: None,
                 attachment_groups: Vec::new(),
                 restore_state: None,
                 limits: ExecutionLimits::default(),
@@ -559,9 +590,11 @@ pub fn build_view(
             store_changed = true;
         }
         let execution_ms = meta.execution_ms;
-        let model = summary
+        let model = meta
             .model
             .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| summary.model.clone())
             .or_else(|| {
                 agent
                     .state_labels
@@ -598,6 +631,8 @@ pub fn build_view(
                 .clone()
                 .or_else(|| reported_id.map(ToOwned::to_owned)),
             model,
+            provider: meta.provider.clone(),
+            system_prompt: meta.system_prompt.clone(),
             message_revision: session_summary_revision(&summary, session_path_string.as_deref()),
             message_count: summary.message_count,
             preview: summary.preview.clone(),

@@ -63,6 +63,7 @@
     teamBar: $('teamBar'),
     teamPanes: $('teamPanes'),
     newTeamModal: $('newTeamModal'),
+    newTeamTitle: $('newTeamTitle'),
     newTeamForm: $('newTeamForm'),
     ntWizard: $('ntWizard'),
     ntWizardTask: $('ntWizardTask'),
@@ -113,6 +114,7 @@
     daSubmit: $('daSubmit'),
     addTeamAgentError: $('addTeamAgentError'),
     newChatModal: $('newChatModal'),
+    newChatTitle: $('newChatTitle'),
     newChatForm: $('newChatForm'),
     ncTemplateSelect: $('ncTemplateSelect'),
     ncTemplateLoad: $('ncTemplateLoad'),
@@ -278,6 +280,10 @@
   }
   let contextMenuWorkspaceId = null;
   let contextMenuChatTarget = null;
+  let contextMenuChatWorkspaceId = null;
+  let chatModalEditingId = null;
+  let teamModalMode = 'create';
+  let teamModalEditingId = null;
   let usageWorkspaceId = null;
   let usageData = null;
   let filesChatId = null;
@@ -2793,21 +2799,42 @@
   function closeChatMenu() {
     els.chatMenu.classList.add('hidden');
     contextMenuChatTarget = null;
+    contextMenuChatWorkspaceId = null;
+  }
+
+  function workspaceActionItemsHtml(ws) {
+    return `
+      <button type="button" class="context-menu-item" data-ws-action="usage">📊 <span>Token usage &amp; plot</span></button>
+      <button type="button" class="context-menu-item" data-ws-action="download-md">⬇ <span>Download conversations (.md)</span></button>
+      <button type="button" class="context-menu-item" data-ws-action="download-json">⬇ <span>Download conversations (.json)</span></button>
+      <div class="context-menu-sep"></div>
+      <button type="button" class="context-menu-item" data-ws-action="archive">${ws.archived ? '📂' : '📦'} <span>${ws.archived ? 'Unarchive workspace' : 'Archive workspace'}</span></button>
+      <div class="context-menu-sep"></div>
+      <button type="button" class="context-menu-item danger" data-ws-action="delete">🗑 <span>Delete workspace…</span></button>`;
   }
 
   function openChatMenu(target, x, y) {
     const chats = chatMenuChats(target);
     if (!chats.length) return;
     contextMenuChatTarget = target;
+    const ws = workspaceById(chats[0].workspace_id);
+    contextMenuChatWorkspaceId = ws ? ws.id : null;
     const title = target.type === 'team'
       ? (chats[0].team_name || 'Agent team')
       : chats[0].title;
     const canPause = chats.some((c) => c.status === 'working' || c.status === 'starting');
     const canResume = chats.some((c) => c.restore_state === 'interrupted');
+    const newTeamItem = target.type === 'team'
+      ? '<button type="button" class="context-menu-item" data-chat-action="new-team-from-config">👥 <span>New team from this configuration</span></button>'
+      : '';
     els.chatMenu.innerHTML = `
       <div class="context-menu-title">${escapeHtml(title)}</div>
       <button type="button" class="context-menu-item" data-chat-action="pause" ${canPause ? '' : 'disabled'}>⏸ <span>Pause execution</span></button>
-      <button type="button" class="context-menu-item" data-chat-action="resume" ${canResume ? '' : 'disabled'}>▶ <span>Resume execution</span></button>`;
+      <button type="button" class="context-menu-item" data-chat-action="resume" ${canResume ? '' : 'disabled'}>▶ <span>Resume execution</span></button>
+      <div class="context-menu-sep"></div>
+      ${newTeamItem}
+      <button type="button" class="context-menu-item" data-chat-action="edit-settings">✎ <span>Edit settings</span></button>
+      ${ws ? `<div class="context-menu-sep"></div>${workspaceActionItemsHtml(ws)}` : ''}`;
     els.chatMenu.classList.remove('hidden');
     const rect = els.chatMenu.getBoundingClientRect();
     const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
@@ -2821,6 +2848,19 @@
     if (!target) return;
     const chats = chatMenuChats(target);
     closeChatMenu();
+    if (action === 'new-team-from-config') {
+      await openNewTeamFromConfig(target.id);
+      return;
+    }
+    if (action === 'edit-settings') {
+      if (target.type === 'team') {
+        await openEditTeamSettings(target.id);
+      } else {
+        const chat = state.chats.find((c) => c.id === target.id);
+        openEditChatSettings(chat);
+      }
+      return;
+    }
     try {
       if (target.type === 'team') {
         await api(`/api/teams/${encodeURIComponent(target.id)}/${action}`, { method: 'POST' });
@@ -2841,14 +2881,7 @@
     if (!ws) return;
     contextMenuWorkspaceId = ws.id;
     els.workspaceMenu.innerHTML = `
-      <div class="context-menu-title">${escapeHtml(ws.label || ws.id)}</div>
-      <button type="button" class="context-menu-item" data-ws-action="usage">📊 <span>Token usage &amp; plot</span></button>
-      <button type="button" class="context-menu-item" data-ws-action="download-md">⬇ <span>Download conversations (.md)</span></button>
-      <button type="button" class="context-menu-item" data-ws-action="download-json">⬇ <span>Download conversations (.json)</span></button>
-      <div class="context-menu-sep"></div>
-      <button type="button" class="context-menu-item" data-ws-action="archive">${ws.archived ? '📂' : '📦'} <span>${ws.archived ? 'Unarchive workspace' : 'Archive workspace'}</span></button>
-      <div class="context-menu-sep"></div>
-      <button type="button" class="context-menu-item danger" data-ws-action="delete">🗑 <span>Delete workspace…</span></button>`;
+      <div class="context-menu-title">${escapeHtml(ws.label || ws.id)}</div>${workspaceActionItemsHtml(ws)}`;
     els.workspaceMenu.classList.remove('hidden');
     const rect = els.workspaceMenu.getBoundingClientRect();
     const left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
@@ -2862,8 +2895,8 @@
     await fetchState();
   }
 
-  async function performWorkspaceAction(action) {
-    const wsId = contextMenuWorkspaceId;
+  async function performWorkspaceAction(action, explicitWsId = null) {
+    const wsId = explicitWsId || contextMenuWorkspaceId;
     if (!wsId) return;
     const ws = workspaceById(wsId);
     closeWorkspaceMenu();
@@ -3161,6 +3194,7 @@
     [els.usageModal, els.newTeamModal, els.addTeamAgentModal, els.newChatModal, els.networkModal, els.terminalModal, els.filePreviewModal, els.renameModal, els.settingsModal].forEach(closeModal);
     if (els.usageModal && !els.usageModal.classList.contains('hidden')) usageWorkspaceId = null;
     closeWorkspaceMenu();
+    closeChatMenu();
   }
 
   function populateModelInputs() {
@@ -3190,10 +3224,40 @@
     return options.join('');
   }
 
-  function openNewChatModal() {
+  function prepareChatModalBase() {
     els.newChatError.classList.add('hidden');
     els.newChatForm.reset();
+    els.ncWorkspace.disabled = false;
+    const wsRow = els.ncWorkspace.closest('.field-row');
+    if (wsRow) wsRow.classList.remove('hidden');
     els.ncWorkspace.innerHTML = workspaceOptions();
+    populateModelInputs();
+    populateTemplateSelect(els.ncTemplateSelect, 'chat');
+    els.ncTemplateSelect.value = '';
+    fetchTemplates().then(() => populateTemplateSelect(els.ncTemplateSelect, 'chat'));
+    sessionSkills = [];
+    skillPickerStates.delete(els.ncSkills);
+    if (els.ncSkillUploadStatus) els.ncSkillUploadStatus.textContent = '';
+    renderSkillsPicker(els.ncSkills, {});
+    fetchSkills().then(() => {
+      if (!els.newChatModal.classList.contains('hidden')) {
+        const st = pickerStateFor(els.ncSkills);
+        const selected = [...st.selected];
+        if (selected.length) renderSkillsPicker(els.ncSkills, { selectedIds: selected });
+        else renderSkillsPicker(els.ncSkills, { preserveSelection: true });
+      }
+    });
+  }
+
+  function updateChatModalChrome() {
+    const editing = Boolean(chatModalEditingId);
+    if (els.newChatTitle) els.newChatTitle.textContent = editing ? 'Edit chat settings' : 'New agent chat';
+    els.ncSubmit.textContent = editing ? 'Save settings' : 'Create agent';
+  }
+
+  function openNewChatModal() {
+    chatModalEditingId = null;
+    prepareChatModalBase();
     const firstExisting = (state.workspaces || []).find((w) => w.chat_count > 0) || (state.workspaces || [])[0];
     const defaults = settingsDefaults();
     els.ncWorkspace.value = firstExisting ? firstExisting.id : '__new__';
@@ -3207,19 +3271,44 @@
     els.ncWorkspaceLabel.value = '';
     els.ncAllowSkillTools.checked = false;
     applyLimitsToForm('nc', null);
-    populateModelInputs();
-    populateTemplateSelect(els.ncTemplateSelect, 'chat');
-    els.ncTemplateSelect.value = '';
-    fetchTemplates().then(() => populateTemplateSelect(els.ncTemplateSelect, 'chat'));
-    sessionSkills = [];
-    skillPickerStates.delete(els.ncSkills);
-    if (els.ncSkillUploadStatus) els.ncSkillUploadStatus.textContent = '';
-    renderSkillsPicker(els.ncSkills, {});
+    updateChatModalChrome();
+    openModal(els.newChatModal);
+    setTimeout(() => els.ncTitle.focus(), 30);
+  }
+
+  function openEditChatSettings(chat) {
+    if (!chat) return;
+    chatModalEditingId = chat.id;
+    prepareChatModalBase();
+    const defaults = settingsDefaults();
+    els.ncWorkspace.value = chat.workspace_id || '__new__';
+    els.ncWorkspace.disabled = true;
+    const wsRow = els.ncWorkspace.closest('.field-row');
+    if (wsRow) wsRow.classList.add('hidden');
+    els.ncWorkspaceLabelWrap.classList.add('hidden');
+    els.ncWorkspaceLabel.value = '';
+    els.ncTitle.value = chat.title || '';
+    els.ncCwd.value = chat.cwd || defaults.cwd || '/workspace';
+    els.ncProvider.value = chat.provider || defaults.provider || '';
+    let model = chat.model || '';
+    if (chat.provider && model.startsWith(`${chat.provider}/`)) model = model.slice(chat.provider.length + 1);
+    els.ncModel.value = model || defaults.model || '';
+    const net = chat.network || { mode: defaults.network_policy, allow: defaults.network_allow };
+    els.ncNetworkPolicy.value = net.mode || 'allowlist';
+    els.ncAllow.value = (net.allow || []).join('\n');
+    updateNewChatNetworkFields();
+    els.ncAllowSkillTools.checked = Boolean(chat.allow_skill_tools);
+    applyLimitsToForm('nc', chat.limits || null);
+    els.ncAgentName.value = chat.agent_name || '';
+    els.ncSystemPrompt.value = chat.system_prompt || '';
+    const initialSkills = Array.isArray(chat.skills) ? chat.skills.slice() : [];
+    renderSkillsPicker(els.ncSkills, { selectedIds: initialSkills });
     fetchSkills().then(() => {
-      if (!els.newChatModal.classList.contains('hidden')) {
-        renderSkillsPicker(els.ncSkills, { preserveSelection: true });
+      if (!els.newChatModal.classList.contains('hidden') && chatModalEditingId === chat.id) {
+        renderSkillsPicker(els.ncSkills, { selectedIds: initialSkills });
       }
     });
+    updateChatModalChrome();
     openModal(els.newChatModal);
     setTimeout(() => els.ncTitle.focus(), 30);
   }
@@ -3254,11 +3343,11 @@
       title,
       workspace_id: workspaceId === '__new__' ? null : workspaceId,
       workspace_label: els.ncWorkspaceLabel.value.trim() || null,
-      cwd: els.ncCwd.value.trim() || null,
-      provider: els.ncProvider.value.trim() || null,
-      model: els.ncModel.value.trim() || null,
-      agent_name: els.ncAgentName.value.trim() || null,
-      system_prompt: els.ncSystemPrompt.value.trim() || null,
+      cwd: els.ncCwd.value.trim(),
+      provider: els.ncProvider.value.trim(),
+      model: els.ncModel.value.trim(),
+      agent_name: els.ncAgentName.value.trim(),
+      system_prompt: els.ncSystemPrompt.value.trim(),
       skills: selectedSkillIds(els.ncSkills),
       allow_skill_tools: Boolean(els.ncAllowSkillTools?.checked),
       limits: collectLimits('nc'),
@@ -3267,25 +3356,42 @@
         allow,
       },
     };
+    const editingId = chatModalEditingId;
     els.ncSubmit.disabled = true;
-    els.ncSubmit.textContent = 'Creating…';
+    els.ncSubmit.textContent = editingId ? 'Saving…' : 'Creating…';
     try {
-      const result = await api('/api/chats', { method: 'POST', body: payload });
-      closeModal(els.newChatModal);
-      toast(`Created "${title}" — Pi is starting`, 'success');
-      selectedId = result.chat_id;
-      localStorage.setItem('stormo-selected', selectedId);
-      currentMessagesRevision = null;
-      selectedMessages = [];
-      await fetchState();
-      selectChat(result.chat_id, { focusInput: true });
+      if (editingId) {
+        await api(`/api/chats/${encodeURIComponent(editingId)}`, { method: 'PATCH', body: payload });
+        chatModalEditingId = null;
+        closeModal(els.newChatModal);
+        toast(`Saved settings for "${title}"`, 'success');
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        await fetchState();
+        renderSidebar();
+        renderMain();
+        if (selectedId) setTimeout(() => refreshSelectedMessages(selectedId), 250);
+      } else {
+        const result = await api('/api/chats', { method: 'POST', body: payload });
+        closeModal(els.newChatModal);
+        toast(`Created "${title}" — Pi is starting`, 'success');
+        selectedId = result.chat_id;
+        localStorage.setItem('stormo-selected', selectedId);
+        currentMessagesRevision = null;
+        selectedMessages = [];
+        await fetchState();
+        selectChat(result.chat_id, { focusInput: true });
+      }
     } catch (err) {
-      els.newChatError.textContent = err.message || 'Failed to create chat';
+      els.newChatError.textContent = err.message || (editingId ? 'Failed to save chat settings' : 'Failed to create chat');
       els.newChatError.classList.remove('hidden');
     } finally {
       els.ncSubmit.disabled = false;
-      els.ncSubmit.textContent = 'Create agent';
+      updateChatModalChrome();
     }
+  }
+
+  function isTeamRosterEditable() {
+    return teamModalMode !== 'edit';
   }
 
   function updateTeamMemberCount() {
@@ -3294,7 +3400,7 @@
       els.ntMemberCount.textContent = `(${count}/${MAX_TEAM_MEMBERS} · mark one as master / main agent)`;
     }
     if (els.ntAddAgent) {
-      els.ntAddAgent.disabled = count >= MAX_TEAM_MEMBERS;
+      els.ntAddAgent.disabled = count >= MAX_TEAM_MEMBERS || !isTeamRosterEditable();
     }
   }
 
@@ -3309,6 +3415,7 @@
     const row = document.createElement('div');
     row.className = 'team-agent-row';
     row.setAttribute('data-team-agent', rowId);
+    if (opts.chat_id) row.setAttribute('data-chat-id', opts.chat_id);
     row.innerHTML = `
       <div class="team-agent-row-head">
         <label class="team-master-radio" title="The master/main agent coordinates the team">
@@ -3342,7 +3449,10 @@
       const radio = row.querySelector('input[name="teamMaster"]');
       radio.checked = true;
     }
-    row.querySelector('[data-remove-agent]').addEventListener('click', () => {
+    const removeBtn = row.querySelector('[data-remove-agent]');
+    if (!isTeamRosterEditable()) removeBtn.disabled = true;
+    removeBtn.addEventListener('click', () => {
+      if (!isTeamRosterEditable()) return;
       const rows = els.teamAgentRows.querySelectorAll('[data-team-agent]');
       if (rows.length <= 2) {
         toast('A team needs at least two agents', 'error');
@@ -3384,11 +3494,60 @@
     return toAdd;
   }
 
-  function openNewTeamModal() {
+  function prepareTeamModalBase() {
     els.newTeamError.classList.add('hidden');
     els.newTeamForm.reset();
     resetTeamWizard();
+    els.ntWorkspace.disabled = false;
     els.ntWorkspace.innerHTML = workspaceOptions();
+    populateModelInputs();
+    populateTemplateSelect(els.ntTemplateSelect, 'team');
+    els.ntTemplateSelect.value = '';
+    fetchTemplates().then(() => populateTemplateSelect(els.ntTemplateSelect, 'team'));
+    sessionSkills = [];
+    skillPickerStates.delete(els.ntSkills);
+    if (els.ntSkillUploadStatus) els.ntSkillUploadStatus.textContent = '';
+    renderSkillsPicker(els.ntSkills, {});
+    fetchSkills().then(() => {
+      if (!els.newTeamModal.classList.contains('hidden')) {
+        const st = pickerStateFor(els.ntSkills);
+        const selected = [...st.selected];
+        if (selected.length) renderSkillsPicker(els.ntSkills, { selectedIds: selected });
+        else renderSkillsPicker(els.ntSkills, { preserveSelection: true });
+      }
+    });
+    els.teamAgentRows.innerHTML = '';
+    teamAgentRowSeq = 0;
+    if (els.ntAddCount) els.ntAddCount.value = '1';
+  }
+
+  function updateTeamModalChrome() {
+    const editing = teamModalMode === 'edit';
+    const duplicate = teamModalMode === 'duplicate';
+    if (els.newTeamTitle) {
+      els.newTeamTitle.textContent = editing
+        ? 'Edit team settings'
+        : (duplicate ? 'New team from configuration' : 'New agent team');
+    }
+    els.ntSubmit.textContent = editing ? 'Save settings' : 'Create team';
+    if (els.ntWizard) els.ntWizard.classList.toggle('hidden', teamModalMode !== 'create');
+    const templateBar = els.newTeamForm.querySelector('.template-bar');
+    if (templateBar) templateBar.classList.toggle('hidden', editing);
+    const wsRow = els.ntWorkspace.closest('.field-row');
+    if (wsRow) wsRow.classList.toggle('hidden', editing);
+    els.ntWorkspace.disabled = editing;
+    const addControls = els.newTeamForm.querySelector('.team-add-controls');
+    if (addControls) addControls.classList.toggle('hidden', editing);
+    els.teamAgentRows.querySelectorAll('[data-remove-agent]').forEach((btn) => {
+      btn.disabled = editing;
+    });
+    updateTeamMemberCount();
+  }
+
+  function openNewTeamModal() {
+    teamModalMode = 'create';
+    teamModalEditingId = null;
+    prepareTeamModalBase();
     const firstExisting = (state.workspaces || []).find((w) => w.chat_count > 0) || (state.workspaces || [])[0];
     const defaults = settingsDefaults();
     els.ntWorkspace.value = firstExisting ? firstExisting.id : '__new__';
@@ -3402,22 +3561,6 @@
     els.ntWorkspaceLabel.value = '';
     els.ntAllowSkillTools.checked = false;
     applyLimitsToForm('nt', null);
-    populateModelInputs();
-    populateTemplateSelect(els.ntTemplateSelect, 'team');
-    els.ntTemplateSelect.value = '';
-    fetchTemplates().then(() => populateTemplateSelect(els.ntTemplateSelect, 'team'));
-    sessionSkills = [];
-    skillPickerStates.delete(els.ntSkills);
-    if (els.ntSkillUploadStatus) els.ntSkillUploadStatus.textContent = '';
-    renderSkillsPicker(els.ntSkills, {});
-    fetchSkills().then(() => {
-      if (!els.newTeamModal.classList.contains('hidden')) {
-        renderSkillsPicker(els.ntSkills, { preserveSelection: true });
-      }
-    });
-    els.teamAgentRows.innerHTML = '';
-    teamAgentRowSeq = 0;
-    if (els.ntAddCount) els.ntAddCount.value = '1';
     addTeamAgentRow({
       title: 'Lead',
       agent_name: '',
@@ -3429,7 +3572,104 @@
       agent_name: '',
       system_prompt: DEFAULT_MEMBER_PROMPT,
     });
+    updateTeamModalChrome();
+    openModal(els.newTeamModal);
+    setTimeout(() => els.ntName.focus(), 30);
+  }
+
+  async function loadTeamConfig(teamId) {
+    try {
+      const data = await api(`/api/teams/${encodeURIComponent(teamId)}`);
+      if (data && data.team) return data.team;
+    } catch (err) {
+      // Fall back to the local state view below.
+    }
+    const members = state.chats.filter((c) => c.team_id === teamId);
+    const master = members.find((m) => m.team_role === 'master') || members[0] || {};
+    const ws = workspaceById(master.workspace_id);
+    return {
+      id: teamId,
+      name: master.team_name || 'Agent team',
+      workspace_id: master.workspace_id,
+      provider: master.provider || '',
+      model: master.model || '',
+      cwd: master.cwd || ws?.cwd || '',
+      network: master.network || { mode: 'allowlist', allow: [] },
+      skills: master.skills || [],
+      allow_skill_tools: Boolean(master.allow_skill_tools),
+      limits: master.limits || {},
+      agents: members.map((m) => ({
+        chat_id: m.id,
+        title: m.title,
+        agent_name: m.agent_name || '',
+        system_prompt: m.system_prompt || '',
+        is_master: m.team_role === 'master',
+      })),
+    };
+  }
+
+  function fillTeamModalFromConfig(team) {
+    const defaults = settingsDefaults();
+    els.ntName.value = team.name || '';
+    els.ntCwd.value = team.cwd || defaults.cwd || '/workspace';
+    els.ntProvider.value = team.provider || defaults.provider || '';
+    let model = team.model || '';
+    if (team.provider && model.startsWith(`${team.provider}/`)) model = model.slice(team.provider.length + 1);
+    els.ntModel.value = model || defaults.model || '';
+    const net = team.network || { mode: defaults.network_policy, allow: defaults.network_allow };
+    els.ntNetworkPolicy.value = net.mode || 'allowlist';
+    els.ntAllow.value = (net.allow || []).join('\n');
+    updateNewTeamNetworkFields();
+    const ws = workspaceById(team.workspace_id);
+    els.ntWorkspace.value = team.workspace_id || (ws ? ws.id : '__new__');
+    els.ntWorkspaceLabelWrap.classList.add('hidden');
+    els.ntWorkspaceLabel.value = '';
+    els.ntAllowSkillTools.checked = Boolean(team.allow_skill_tools);
+    applyLimitsToForm('nt', team.limits || null);
+    const initialSkills = Array.isArray(team.skills) ? team.skills.slice() : [];
+    renderSkillsPicker(els.ntSkills, { selectedIds: initialSkills });
+    fetchSkills().then(() => {
+      if (!els.newTeamModal.classList.contains('hidden')) {
+        renderSkillsPicker(els.ntSkills, { selectedIds: initialSkills });
+      }
+    });
+    const agents = Array.isArray(team.agents) ? team.agents.slice(0, MAX_TEAM_MEMBERS) : [];
+    agents.forEach((agent, idx) => {
+      addTeamAgentRow({
+        title: agent.title || `Agent ${idx + 1}`,
+        agent_name: agent.agent_name || '',
+        system_prompt: agent.system_prompt ?? DEFAULT_MEMBER_PROMPT,
+        master: Boolean(agent.is_master || agent.role === 'master'),
+        chat_id: agent.chat_id || '',
+      });
+    });
+    if (!els.teamAgentRows.querySelector('input[name="teamMaster"]:checked')) {
+      const firstRadio = els.teamAgentRows.querySelector('input[name="teamMaster"]');
+      if (firstRadio) firstRadio.checked = true;
+    }
     updateTeamMemberCount();
+  }
+
+  async function openNewTeamFromConfig(teamId) {
+    if (!teamId) return;
+    teamModalMode = 'duplicate';
+    teamModalEditingId = null;
+    prepareTeamModalBase();
+    const team = await loadTeamConfig(teamId);
+    fillTeamModalFromConfig(team);
+    updateTeamModalChrome();
+    openModal(els.newTeamModal);
+    setTimeout(() => els.ntName.focus(), 30);
+  }
+
+  async function openEditTeamSettings(teamId) {
+    if (!teamId) return;
+    teamModalMode = 'edit';
+    teamModalEditingId = teamId;
+    prepareTeamModalBase();
+    const team = await loadTeamConfig(teamId);
+    fillTeamModalFromConfig(team);
+    updateTeamModalChrome();
     openModal(els.newTeamModal);
     setTimeout(() => els.ntName.focus(), 30);
   }
@@ -3610,6 +3850,7 @@
       return;
     }
     const agents = rows.map((row) => ({
+      chat_id: row.getAttribute('data-chat-id') || null,
       title: row.querySelector('[data-field="title"]').value.trim(),
       agent_name: row.querySelector('[data-field="agent_name"]').value.trim() || null,
       system_prompt: row.querySelector('[data-field="system_prompt"]').value.trim() || null,
@@ -3639,9 +3880,9 @@
       name,
       workspace_id: workspaceId === '__new__' ? null : workspaceId,
       workspace_label: els.ntWorkspaceLabel.value.trim() || null,
-      cwd: els.ntCwd.value.trim() || null,
-      provider: els.ntProvider.value.trim() || null,
-      model: els.ntModel.value.trim() || null,
+      cwd: els.ntCwd.value.trim(),
+      provider: els.ntProvider.value.trim(),
+      model: els.ntModel.value.trim(),
       network: {
         mode: els.ntNetworkPolicy.value,
         allow,
@@ -3651,29 +3892,43 @@
       limits: collectLimits('nt'),
       agents,
     };
+    const editingId = teamModalEditingId;
     els.ntSubmit.disabled = true;
-    els.ntSubmit.textContent = 'Creating team…';
+    els.ntSubmit.textContent = editingId ? 'Saving…' : 'Creating team…';
     try {
-      const result = await api('/api/teams', { method: 'POST', body: payload });
-      closeModal(els.newTeamModal);
-      const master = (result.agents || []).find((a) => a.is_master) || (result.agents || [])[0];
-      toast(`Team "${name}" created with ${agents.length} agents`, 'success');
-      if (master) {
-        selectedId = master.chat_id;
-        localStorage.setItem('stormo-selected', selectedId);
-      }
-      currentMessagesRevision = null;
-      selectedMessages = [];
-      await fetchState();
-      if (master) {
-        selectChat(master.chat_id, { focusInput: true });
+      if (editingId) {
+        await api(`/api/teams/${encodeURIComponent(editingId)}`, { method: 'PATCH', body: payload });
+        teamModalEditingId = null;
+        teamModalMode = 'create';
+        closeModal(els.newTeamModal);
+        toast(`Saved settings for team "${name}"`, 'success');
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        await fetchState();
+        renderSidebar();
+        renderMain();
+        if (selectedId) setTimeout(() => refreshSelectedMessages(selectedId), 250);
+      } else {
+        const result = await api('/api/teams', { method: 'POST', body: payload });
+        closeModal(els.newTeamModal);
+        const master = (result.agents || []).find((a) => a.is_master) || (result.agents || [])[0];
+        toast(`Team "${name}" created with ${agents.length} agents`, 'success');
+        if (master) {
+          selectedId = master.chat_id;
+          localStorage.setItem('stormo-selected', selectedId);
+        }
+        currentMessagesRevision = null;
+        selectedMessages = [];
+        await fetchState();
+        if (master) {
+          selectChat(master.chat_id, { focusInput: true });
+        }
       }
     } catch (err) {
-      els.newTeamError.textContent = err.message || 'Failed to create team';
+      els.newTeamError.textContent = err.message || (editingId ? 'Failed to save team settings' : 'Failed to create team');
       els.newTeamError.classList.remove('hidden');
     } finally {
       els.ntSubmit.disabled = false;
-      els.ntSubmit.textContent = 'Create team';
+      updateTeamModalChrome();
     }
   }
 
@@ -4335,7 +4590,7 @@
         return;
       }
       const chatRow = event.target.closest('[data-chat-id]');
-      if (chatRow && !chatRow.closest('.team-children')) {
+      if (chatRow) {
         event.preventDefault();
         closeWorkspaceMenu();
         openChatMenu({ type: 'chat', id: chatRow.getAttribute('data-chat-id') }, event.clientX, event.clientY);
@@ -4365,6 +4620,14 @@
       performWorkspaceAction(item.getAttribute('data-ws-action'));
     });
     els.chatMenu.addEventListener('click', (event) => {
+      const wsItem = event.target.closest('[data-ws-action]');
+      if (wsItem && !wsItem.disabled) {
+        event.preventDefault();
+        const wsId = contextMenuChatWorkspaceId;
+        closeChatMenu();
+        performWorkspaceAction(wsItem.getAttribute('data-ws-action'), wsId);
+        return;
+      }
       const item = event.target.closest('[data-chat-action]');
       if (!item || item.disabled) return;
       event.preventDefault();

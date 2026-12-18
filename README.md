@@ -207,6 +207,11 @@ modal; those overrides are stored in the app state and take precedence over `.en
     workspaces" section in the sidebar (persisted in app state).
   - **Delete workspace…** — closes the Herdr workspace and all its agent panes, then removes chat,
     team, policy and archive metadata (with confirmation).
+- **Chat / team context menu** — right-click a chat or team row for **Pause execution**,
+  **Resume execution**, **Edit settings** (opens the New chat / New team form prefilled with the
+  current configuration), and for teams **New team from this configuration**. The workspace actions
+  (usage, downloads, archive, delete) are also available below them, and child team-member rows have
+  their own chat context menu.
 - **Rename / Delete (close)** — renames the Herdr tab/chat or closes the tab/pane and removes metadata.
 
 ## Architecture

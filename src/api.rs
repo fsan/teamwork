@@ -23,8 +23,8 @@ use crate::pi_session::{
     SessionSummary,
 };
 use crate::skill_tools::{
-    agent_resume_script_path, remove_agent_skills, set_restore_state, write_resume_script,
-    PreparedAgentSkills,
+    agent_resume_script_path, agent_runtime_dir, remove_agent_skills, set_restore_state,
+    write_resume_script, PreparedAgentSkills,
 };
 use crate::skill_upload::{build_template_zip, create_library_skill, store_uploaded_skills};
 use crate::skills::{scan_skills, search_skills, SkillInfo};
@@ -66,13 +66,14 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/chats", get(list_chats).post(create_chat))
         .route("/api/teams", get(list_teams).post(create_team))
         .route("/api/teams/plan", post(plan_team))
+        .route("/api/teams/{id}", get(get_team_detail).patch(update_team))
         .route("/api/teams/{id}/pause", post(pause_team))
         .route("/api/teams/{id}/resume", post(resume_team))
         .route("/api/teams/{id}/agents", post(add_team_agent))
         .route("/api/teams/{id}/agents/{chat_id}", delete(remove_team_agent))
         .route("/api/team/roster", get(team_roster))
         .route("/api/team/message", post(team_message))
-        .route("/api/chats/{id}", get(get_chat_detail).patch(rename_chat))
+        .route("/api/chats/{id}", get(get_chat_detail).patch(update_chat))
         .route("/api/chats/{id}", delete(delete_chat))
         .route("/api/chats/{id}/events", get(chat_events))
         .route("/api/chats/{id}/messages", get(get_messages))
@@ -1838,6 +1839,10 @@ async fn create_chat(
                 team_role: None,
                 skills: skill_ids.clone(),
                 allow_skill_tools,
+                provider: if provider.trim().is_empty() { None } else { Some(provider.trim().to_string()) },
+                model: if model.trim().is_empty() { None } else { Some(model.trim().to_string()) },
+                cwd: Some(chat_cwd.clone()),
+                system_prompt: if system_prompt.trim().is_empty() { None } else { Some(system_prompt.clone()) },
                 attachment_groups: Vec::new(),
                 restore_state: Some("active".into()),
                 limits: limits.clone(),
@@ -2279,8 +2284,10 @@ async fn plan_team(
     })))
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 struct TeamAgentRequest {
+    #[serde(default)]
+    chat_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -2597,6 +2604,13 @@ async fn create_team(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| defaults.model.clone());
 
+    let team_skill_ids: Vec<String> = match req.skills.clone() {
+        Some(selection) => resolve_skill_selection(&cfg, Some(selection))?
+            .iter()
+            .map(|s| s.id.clone())
+            .collect(),
+        None => Vec::new(),
+    };
     let used_names: HashSet<String> = view
         .chats
         .iter()
@@ -2817,6 +2831,12 @@ async fn create_team(
                 workspace_id: workspace_id.clone(),
                 created_at: unix_ms(),
                 limits: limits.clone(),
+                provider: if default_provider.trim().is_empty() { None } else { Some(default_provider.trim().to_string()) },
+                model: if default_model.trim().is_empty() { None } else { Some(default_model.trim().to_string()) },
+                cwd: Some(cwd.clone()),
+                network: network.clone(),
+                skills: team_skill_ids.clone(),
+                allow_skill_tools: req.allow_skill_tools.unwrap_or(false),
             },
         );
         for (idx, (pane_id, _)) in created_tabs.iter().enumerate() {
@@ -2833,6 +2853,10 @@ async fn create_team(
                     team_role: Some(agent.role.clone()),
                     skills: agent.skills.iter().map(|s| s.id.clone()).collect(),
                     allow_skill_tools: agent.allow_skill_tools,
+                    provider: if agent.provider.trim().is_empty() { None } else { Some(agent.provider.trim().to_string()) },
+                    model: if agent.model.trim().is_empty() { None } else { Some(agent.model.trim().to_string()) },
+                    cwd: Some(cwd.clone()),
+                    system_prompt: if agent.system_prompt.trim().is_empty() { None } else { Some(agent.system_prompt.clone()) },
                     attachment_groups: Vec::new(),
                     restore_state: Some("active".into()),
                     limits: limits.clone(),
@@ -2895,6 +2919,419 @@ async fn create_team(
         "network": network,
         "limits": limits,
     })))
+}
+
+fn refresh_agent_skills_runtime(
+    cfg: &Config,
+    agent_name: &str,
+    skill_ids: &[String],
+    allow_skill_tools: bool,
+) -> Result<(), String> {
+    let resolved = resolve_skill_selection(cfg, Some(skill_ids.to_vec()))
+        .map_err(|e| e.message)?;
+    let dir = agent_runtime_dir(&cfg.agent_skills_dir, agent_name);
+    let saved_resume = std::fs::read(dir.join("resume.sh")).ok();
+    let saved_state = std::fs::read(dir.join(".stormo-restore")).ok();
+    let mut prepared = PreparedAgentSkills::prepare(
+        &cfg.agent_skills_dir,
+        agent_name,
+        &resolved,
+        allow_skill_tools,
+    )?;
+    prepared.disarm();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Some(content) = saved_resume {
+        let _ = std::fs::write(dir.join("resume.sh"), content);
+    }
+    if let Some(content) = saved_state {
+        let _ = std::fs::write(dir.join(".stormo-restore"), content);
+    }
+    Ok(())
+}
+
+fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
+    let cfg = &shared.cfg;
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let defaults = effective_defaults(cfg, &store);
+    let mut members: Vec<(String, ChatMeta)> = store
+        .chats
+        .iter()
+        .filter(|(_, m)| m.team_id.as_deref() == Some(team.id.as_str()))
+        .map(|(id, m)| (id.clone(), m.clone()))
+        .collect();
+    members.sort_by(|a, b| {
+        let a_master = a.1.team_role.as_deref() == Some("master");
+        let b_master = b.1.team_role.as_deref() == Some("master");
+        b_master
+            .cmp(&a_master)
+            .then_with(|| a.1.created_at.cmp(&b.1.created_at))
+    });
+    let first = members.first();
+    let provider = team
+        .provider
+        .clone()
+        .or_else(|| first.and_then(|(_, m)| m.provider.clone()))
+        .unwrap_or_else(|| defaults.provider.clone());
+    let model = team
+        .model
+        .clone()
+        .or_else(|| first.and_then(|(_, m)| m.model.clone()))
+        .unwrap_or_else(|| defaults.model.clone());
+    let cwd = team
+        .cwd
+        .clone()
+        .or_else(|| {
+            view.workspaces
+                .iter()
+                .find(|w| w.id == team.workspace_id)
+                .and_then(|w| w.cwd.clone())
+        })
+        .unwrap_or_else(|| defaults.cwd.clone());
+    let network = first
+        .map(|(_, m)| m.network.clone().normalized())
+        .unwrap_or_else(|| team.network.clone().normalized());
+    let skills = if !team.skills.is_empty() {
+        team.skills.clone()
+    } else {
+        first.map(|(_, m)| m.skills.clone()).unwrap_or_default()
+    };
+    let master_agent = members
+        .iter()
+        .find(|(_, m)| m.team_role.as_deref() == Some("master"))
+        .and_then(|(_, m)| m.agent_name.clone());
+    let agents: Vec<Value> = members
+        .iter()
+        .map(|(chat_id, meta)| {
+            let chat = view.find_chat(chat_id);
+            json!({
+                "chat_id": chat_id,
+                "pane_id": chat_id,
+                "agent_name": meta.agent_name.clone().unwrap_or_else(|| chat_id.clone()),
+                "title": meta.title.clone().unwrap_or_else(|| chat_id.clone()),
+                "role": meta.team_role.clone().unwrap_or_else(|| "member".into()),
+                "is_master": meta.team_role.as_deref() == Some("master"),
+                "provider": meta.provider.clone().unwrap_or_else(|| provider.clone()),
+                "model": meta.model.clone().or_else(|| chat.and_then(|c| c.model.clone())).unwrap_or_else(|| model.clone()),
+                "system_prompt": meta.system_prompt.clone().unwrap_or_default(),
+                "skills": meta.skills.clone(),
+                "allow_skill_tools": meta.allow_skill_tools,
+                "status": chat.map(|c| c.status.clone()).unwrap_or_else(|| "unknown".into()),
+                "status_label": chat.map(|c| c.status_label.clone()).unwrap_or_else(|| "Unknown".into()),
+            })
+        })
+        .collect();
+    json!({
+        "id": team.id,
+        "name": team.name,
+        "workspace_id": team.workspace_id,
+        "created_at": team.created_at,
+        "provider": provider,
+        "model": model,
+        "cwd": cwd,
+        "network": network,
+        "skills": skills,
+        "allow_skill_tools": team.allow_skill_tools,
+        "limits": team.limits.clone().normalized(),
+        "master_agent": master_agent,
+        "agents": agents,
+    })
+}
+
+async fn get_team_detail(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let team = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .teams
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("team {id} not found")))?
+    };
+    Ok(Json(json!({"team": team_detail_json(&shared, &team)})))
+}
+
+async fn update_team(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(team_id): Path<String>,
+    Json(req): Json<CreateTeamRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = shared.cfg.clone();
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let (team, current_members) = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let team = store
+            .teams
+            .get(&team_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("team {team_id} not found")))?;
+        let mut members: Vec<(String, ChatMeta)> = store
+            .chats
+            .iter()
+            .filter(|(_, m)| m.team_id.as_deref() == Some(team_id.as_str()))
+            .map(|(id, m)| (id.clone(), m.clone()))
+            .collect();
+        members.sort_by_key(|(_, m)| m.created_at);
+        (team, members)
+    };
+    let new_name = match req.name.clone().or_else(|| req.title.clone()) {
+        Some(raw) => {
+            let cleaned = sanitize_team_text(&raw, 80, false);
+            if cleaned.is_empty() {
+                return Err(ApiError::bad_request("team name cannot be empty"));
+            }
+            Some(cleaned)
+        }
+        None => None,
+    };
+    let current_network = current_members
+        .first()
+        .map(|(_, m)| m.network.clone())
+        .unwrap_or_else(|| team.network.clone());
+    let new_network = if let Some(net) = req.network.clone() {
+        Some(net.normalized())
+    } else if req.network_policy.is_some() || req.network_allow.is_some() {
+        let mode = req
+            .network_policy
+            .as_deref()
+            .map(normalize_policy_mode)
+            .unwrap_or_else(|| current_network.mode.clone());
+        let allow = req
+            .network_allow
+            .clone()
+            .unwrap_or_else(|| current_network.allow.clone());
+        Some(NetworkPolicy { mode, allow }.normalized())
+    } else {
+        None
+    };
+    let new_limits = req.limits.clone().map(ExecutionLimits::normalized);
+    let provider_update: Option<Option<String>> = req.provider.as_ref().map(|p| {
+        let t = p.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.chars().take(120).collect())
+        }
+    });
+    let model_update: Option<Option<String>> = req.model.as_ref().map(|m| {
+        let t = m.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.chars().take(160).collect())
+        }
+    });
+    let cwd_update: Option<Option<String>> = match req.cwd.as_ref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                Some(None)
+            } else {
+                if !t.starts_with('/') {
+                    return Err(ApiError::bad_request(
+                        "working directory must be an absolute path inside the container",
+                    ));
+                }
+                Some(Some(t.chars().take(400).collect()))
+            }
+        }
+        None => None,
+    };
+    let team_skills_update: Option<Vec<String>> = match req.skills.clone() {
+        Some(selection) => Some(
+            resolve_skill_selection(&cfg, Some(selection))?
+                .iter()
+                .map(|s| s.id.clone())
+                .collect(),
+        ),
+        None => None,
+    };
+
+    // Per-agent updates keyed by chat id. Agents without a chat_id are matched
+    // against existing members by agent name/title so older clients still work.
+    let find_member = |key: Option<&str>| -> Option<String> {
+        let raw = key?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        current_members
+            .iter()
+            .find(|(id, m)| {
+                id.as_str() == raw
+                    || m.agent_name.as_deref() == Some(raw)
+                    || m.title.as_deref() == Some(raw)
+            })
+            .map(|(id, _)| id.clone())
+    };
+    let mut title_renames: Vec<(String, String)> = Vec::new();
+    let mut agent_map: std::collections::HashMap<String, TeamAgentRequest> =
+        std::collections::HashMap::new();
+    let mut chosen_master: Option<String> = None;
+    for agent in &req.agents {
+        let matched = agent
+            .chat_id
+            .clone()
+            .filter(|id| current_members.iter().any(|(cid, _)| cid == id))
+            .or_else(|| find_member(agent.agent_name.as_deref()))
+            .or_else(|| find_member(agent.title.as_deref()));
+        let Some(chat_id) = matched else {
+            continue;
+        };
+        if agent.is_master.unwrap_or(false) || agent.master.unwrap_or(false) {
+            if chosen_master.is_none() {
+                chosen_master = Some(chat_id.clone());
+            }
+        }
+        if let Some(raw_title) = &agent.title {
+            let title = sanitize_team_text(raw_title, 80, false);
+            if !title.is_empty() {
+                title_renames.push((chat_id.clone(), title));
+            }
+        }
+        agent_map.insert(chat_id, agent.clone());
+    }
+    for (chat_id, title) in &title_renames {
+        if let Some(chat) = view.find_chat(chat_id) {
+            shared.herdr.rename_tab(&chat.tab_id, title).await?;
+        }
+    }
+
+    let mut runtime_updates: Vec<(String, Vec<String>, bool)> = Vec::new();
+    {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let member_ids: HashSet<String> = store
+            .chats
+            .iter()
+            .filter(|(_, m)| m.team_id.as_deref() == Some(team_id.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if let Some(meta) = store.teams.get_mut(&team_id) {
+            if let Some(name) = new_name {
+                meta.name = name;
+            }
+            if let Some(provider) = provider_update.clone() {
+                meta.provider = provider;
+            }
+            if let Some(model) = model_update.clone() {
+                meta.model = model;
+            }
+            if let Some(cwd) = cwd_update.clone() {
+                meta.cwd = cwd;
+            }
+            if let Some(net) = &new_network {
+                meta.network = net.clone();
+            }
+            if let Some(limits) = &new_limits {
+                meta.limits = limits.clone();
+            }
+            if let Some(skills) = &team_skills_update {
+                meta.skills = skills.clone();
+            }
+            if let Some(allow) = req.allow_skill_tools {
+                meta.allow_skill_tools = allow;
+            }
+        }
+        for chat_id in &member_ids {
+            let Some(meta) = store.chats.get_mut(chat_id) else {
+                continue;
+            };
+            if let Some(provider) = provider_update.clone() {
+                meta.provider = provider;
+            }
+            if let Some(model) = model_update.clone() {
+                meta.model = model;
+            }
+            if let Some(cwd) = cwd_update.clone() {
+                meta.cwd = cwd;
+            }
+            if let Some(net) = &new_network {
+                meta.network = net.clone();
+            }
+            if let Some(limits) = &new_limits {
+                meta.limits = limits.clone();
+            }
+            let mut skills_changed = false;
+            let mut allow_changed = false;
+            if let Some(skills) = &team_skills_update {
+                meta.skills = skills.clone();
+                skills_changed = true;
+            }
+            if let Some(allow) = req.allow_skill_tools {
+                meta.allow_skill_tools = allow;
+                allow_changed = true;
+            }
+            if let Some(update) = agent_map.get(chat_id) {
+                if let Some(raw_title) = &update.title {
+                    let title = sanitize_team_text(raw_title, 80, false);
+                    if !title.is_empty() {
+                        meta.title = Some(title);
+                    }
+                }
+                if let Some(raw_name) = &update.agent_name {
+                    let name = sanitize_team_text(raw_name, 32, false);
+                    if !name.is_empty() {
+                        meta.agent_name = Some(name);
+                    }
+                }
+                if let Some(prompt) = &update.system_prompt {
+                    let cleaned = sanitize_team_text(prompt, 2000, true);
+                    meta.system_prompt = if cleaned.is_empty() { None } else { Some(cleaned) };
+                }
+                if let Some(provider) = &update.provider {
+                    let t = provider.trim();
+                    meta.provider = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.chars().take(120).collect())
+                    };
+                }
+                if let Some(model) = &update.model {
+                    let t = model.trim();
+                    meta.model = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.chars().take(160).collect())
+                    };
+                }
+                if let Some(selection) = update.skills.clone() {
+                    let resolved = resolve_skill_selection(&cfg, Some(selection))?;
+                    meta.skills = resolved.iter().map(|s| s.id.clone()).collect();
+                    skills_changed = true;
+                }
+                if let Some(allow) = update.allow_skill_tools {
+                    meta.allow_skill_tools = allow;
+                    allow_changed = true;
+                }
+            }
+            if let Some(master_id) = &chosen_master {
+                meta.team_role = Some(if chat_id == master_id {
+                    "master".to_string()
+                } else {
+                    "member".to_string()
+                });
+            }
+            if skills_changed || allow_changed {
+                if let Some(agent_name) = meta.agent_name.clone() {
+                    runtime_updates.push((agent_name, meta.skills.clone(), meta.allow_skill_tools));
+                }
+            }
+        }
+        store.save(&shared.cfg.data_dir.join("state.json"));
+        write_policy_file(&shared.cfg, &store);
+    }
+    for (agent_name, skills, allow) in runtime_updates {
+        let _ = refresh_agent_skills_runtime(&cfg, &agent_name, &skills, allow);
+    }
+    let updated = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.teams.get(&team_id).cloned()
+    };
+    let detail = updated
+        .map(|t| team_detail_json(&shared, &t))
+        .unwrap_or(Value::Null);
+    Ok(Json(json!({"ok": true, "team_id": team_id, "team": detail})))
 }
 
 /// Add a new member to an existing, possibly running, team.
@@ -2995,11 +3432,13 @@ async fn add_team_agent(
         .provider
         .clone()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| team.provider.clone().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| defaults.provider.clone());
     let model = req
         .model
         .clone()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| team.model.clone().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| defaults.model.clone());
     let system_prompt = req
         .system_prompt
@@ -3120,6 +3559,10 @@ async fn add_team_agent(
                 team_role: Some(planned.role.clone()),
                 skills: planned.skills.iter().map(|s| s.id.clone()).collect(),
                 allow_skill_tools: planned.allow_skill_tools,
+                provider: if planned.provider.trim().is_empty() { None } else { Some(planned.provider.trim().to_string()) },
+                model: if planned.model.trim().is_empty() { None } else { Some(planned.model.trim().to_string()) },
+                cwd: Some(cwd.clone()),
+                system_prompt: if planned.system_prompt.trim().is_empty() { None } else { Some(planned.system_prompt.clone()) },
                 attachment_groups: Vec::new(),
                 restore_state: Some("active".into()),
                 limits: team.limits.clone().normalized(),
@@ -3529,39 +3972,200 @@ async fn team_message(
     })))
 }
 
-#[derive(Debug, Deserialize)]
-struct RenameChatRequest {
-    title: String,
+#[derive(Debug, Deserialize, Default)]
+struct UpdateChatRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    agent_name: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    skills: Option<Vec<String>>,
+    #[serde(default)]
+    allow_skill_tools: Option<bool>,
+    #[serde(default)]
+    network: Option<NetworkPolicy>,
+    #[serde(default)]
+    network_policy: Option<String>,
+    #[serde(default)]
+    network_allow: Option<Vec<String>>,
+    #[serde(default)]
+    limits: Option<ExecutionLimits>,
 }
 
-async fn rename_chat(
+async fn update_chat(
     State(shared): State<std::sync::Arc<Shared>>,
     Path(id): Path<String>,
-    Json(req): Json<RenameChatRequest>,
+    Json(req): Json<UpdateChatRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let title: String = req
-        .title
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(80)
-        .collect();
-    if title.is_empty() {
-        return Err(ApiError::bad_request("title cannot be empty"));
-    }
+    let cfg = shared.cfg.clone();
     let chat = get_chat(&shared, &id)?;
-    shared.herdr.rename_tab(&chat.tab_id, &title).await?;
+    let current_meta = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .chats
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("chat metadata not found"))?
+    };
+
+    let new_title = match &req.title {
+        Some(raw) => {
+            let title: String = raw
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            if title.is_empty() {
+                return Err(ApiError::bad_request("title cannot be empty"));
+            }
+            shared.herdr.rename_tab(&chat.tab_id, &title).await?;
+            Some(title)
+        }
+        None => None,
+    };
+
+    let new_network = if let Some(net) = req.network.clone() {
+        Some(net.normalized())
+    } else if req.network_policy.is_some() || req.network_allow.is_some() {
+        let mode = req
+            .network_policy
+            .as_deref()
+            .map(normalize_policy_mode)
+            .unwrap_or_else(|| current_meta.network.mode.clone());
+        let allow = req
+            .network_allow
+            .clone()
+            .unwrap_or_else(|| current_meta.network.allow.clone());
+        Some(NetworkPolicy { mode, allow }.normalized())
+    } else {
+        None
+    };
+
+    let new_skills: Vec<String> = match req.skills.clone() {
+        Some(selection) => resolve_skill_selection(&cfg, Some(selection))?
+            .iter()
+            .map(|s| s.id.clone())
+            .collect(),
+        None => current_meta.skills.clone(),
+    };
+    let new_allow_skill_tools = req
+        .allow_skill_tools
+        .unwrap_or(current_meta.allow_skill_tools);
+    if req.skills.is_some() || req.allow_skill_tools.is_some() {
+        let agent_name = current_meta
+            .agent_name
+            .clone()
+            .or_else(|| chat.agent_name.clone())
+            .unwrap_or_else(|| id.clone());
+        refresh_agent_skills_runtime(
+            &cfg,
+            &agent_name,
+            &new_skills,
+            new_allow_skill_tools,
+        )
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "skill_runtime_error",
+                e,
+            )
+        })?;
+    }
+
+    let new_cwd: Option<Option<String>> = match req.cwd.as_ref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                Some(None)
+            } else {
+                if !t.starts_with('/') {
+                    return Err(ApiError::bad_request(
+                        "working directory must be an absolute path inside the container",
+                    ));
+                }
+                Some(Some(t.chars().take(400).collect()))
+            }
+        }
+        None => None,
+    };
+
+    let mut updated_title = new_title.clone();
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(meta) = store.chats.get_mut(&id) {
-            meta.title = Some(title.clone());
+        let Some(meta) = store.chats.get_mut(&id) else {
+            return Err(ApiError::not_found("chat metadata not found"));
+        };
+        if let Some(title) = new_title {
+            meta.title = Some(title);
+        }
+        if let Some(raw_name) = &req.agent_name {
+            let name = sanitize_team_text(raw_name, 32, false);
+            if !name.is_empty() {
+                meta.agent_name = Some(name);
+            }
+        }
+        if let Some(provider) = &req.provider {
+            let t = provider.trim();
+            meta.provider = if t.is_empty() {
+                None
+            } else {
+                Some(t.chars().take(120).collect())
+            };
+        }
+        if let Some(model) = &req.model {
+            let t = model.trim();
+            meta.model = if t.is_empty() {
+                None
+            } else {
+                Some(t.chars().take(160).collect())
+            };
+        }
+        if let Some(cwd) = new_cwd {
+            meta.cwd = cwd;
+        }
+        if let Some(prompt) = &req.system_prompt {
+            let cleaned: String = prompt
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                .take(2000)
+                .collect();
+            let trimmed = cleaned.trim();
+            meta.system_prompt = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        meta.skills = new_skills;
+        meta.allow_skill_tools = new_allow_skill_tools;
+        if let Some(net) = new_network {
+            meta.network = net;
+        }
+        if let Some(limits) = req.limits {
+            meta.limits = limits.normalized();
+        }
+        if updated_title.is_none() {
+            updated_title = meta.title.clone();
         }
         store.save(&shared.cfg.data_dir.join("state.json"));
         write_policy_file(&shared.cfg, &store);
     }
-    Ok(Json(json!({"ok": true, "title": title})))
+    Ok(Json(json!({
+        "ok": true,
+        "chat_id": id,
+        "title": updated_title,
+    })))
 }
 
 async fn delete_chat(
@@ -5040,6 +5644,10 @@ mod tests {
             team_role: Some(role.to_string()),
             skills: Vec::new(),
             allow_skill_tools: false,
+            provider: None,
+            model: None,
+            cwd: None,
+            system_prompt: None,
             attachment_groups: Vec::new(),
             restore_state: None,
             limits: ExecutionLimits::default(),

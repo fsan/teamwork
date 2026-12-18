@@ -3563,10 +3563,9 @@
         }
         return;
       }
-      if (event.target.classList?.contains('modal-backdrop')) {
-        if (event.target === els.usageModal) usageWorkspaceId = null;
-        closeModal(event.target);
-      }
+      // Intentionally do NOT close modals on backdrop clicks: a drag/selection started
+      // inside the dialog can end outside the window and synthesize a click on the
+      // backdrop. Closing requires an explicit close/cancel/submit button (or Escape).
     });
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {

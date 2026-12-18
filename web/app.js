@@ -155,6 +155,12 @@
     filesRefreshBtn: $('filesRefreshBtn'),
     filesArchiveBtn: $('filesArchiveBtn'),
     filesCloseBtn: $('filesCloseBtn'),
+    filePreviewModal: $('filePreviewModal'),
+    filePreviewTitle: $('filePreviewTitle'),
+    filePreviewBody: $('filePreviewBody'),
+    filePreviewError: $('filePreviewError'),
+    filePreviewOpenLink: $('filePreviewOpenLink'),
+    filePreviewDownloadLink: $('filePreviewDownloadLink'),
     renameModal: $('renameModal'),
     renameForm: $('renameForm'),
     renameInput: $('renameInput'),
@@ -272,6 +278,7 @@
   let filesPath = '';
   let filesData = null;
   let filesLoadSeq = 0;
+  let filePreviewSeq = 0;
   const avatarMemCache = new Map();
   let avatarDiskCache = null;
 
@@ -2553,6 +2560,38 @@
     a.remove();
   }
 
+  async function openFilePreview(path, name) {
+    const chatId = filesChatId || selectedChat()?.id;
+    if (!chatId || !path) return;
+    const seq = ++filePreviewSeq;
+    const contentUrl = filesUrl(chatId, '/content', path);
+    els.filePreviewTitle.textContent = name || path.split('/').pop() || 'Preview';
+    els.filePreviewError.classList.add('hidden');
+    els.filePreviewBody.innerHTML = '<div class="file-empty">Loading preview…</div>';
+    els.filePreviewOpenLink.href = contentUrl;
+    els.filePreviewDownloadLink.href = filesUrl(chatId, '/download', path);
+    els.filePreviewDownloadLink.setAttribute('download', name || 'download');
+    openModal(els.filePreviewModal);
+    try {
+      const res = await fetch(contentUrl, { cache: 'no-store' });
+      if (seq !== filePreviewSeq) return;
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error?.message || `Could not load preview (${res.status})`);
+      }
+      const text = await res.text();
+      if (seq !== filePreviewSeq) return;
+      els.filePreviewBody.innerHTML = text.trim()
+        ? renderMarkdown(text, chatId)
+        : '<div class="file-empty">This file is empty.</div>';
+    } catch (err) {
+      if (seq !== filePreviewSeq) return;
+      els.filePreviewBody.innerHTML = '';
+      els.filePreviewError.textContent = err.message || 'Could not load preview';
+      els.filePreviewError.classList.remove('hidden');
+    }
+  }
+
   function renderFilesDrawer() {
     const data = filesData;
     if (!data) return;
@@ -2592,10 +2631,16 @@
       } else {
         const modified = entry.modified_ms ? formatTime(entry.modified_ms) : '';
         const meta = [formatFileSize(entry.size), modified].filter(Boolean).join(' · ');
+        const contentUrl = filesUrl(chatId, '/content', path);
+        const isMarkdown = /\.(md|markdown)$/i.test(name);
+        const previewBtn = isMarkdown
+          ? `<button type="button" class="btn ghost small file-row-download" data-files-preview="${escapeHtml(path)}" title="Preview rendered markdown">👁</button>`
+          : '';
         rows.push(`<div class="file-row" role="listitem" title="${escapeHtml(path)}">
           <span class="file-row-icon">${fileIconFor(name)}</span>
-          <span class="file-row-name">${escapeHtml(name)}</span>
+          <a class="file-row-name" href="${contentUrl}" target="_blank" rel="noopener" title="Open ${escapeHtml(name)} in a new tab">${escapeHtml(name)}</a>
           <span class="file-row-meta">${escapeHtml(meta)}</span>
+          ${previewBtn}
           <a class="btn ghost small file-row-download" href="${filesUrl(chatId, '/download', path)}" download="${escapeHtml(name)}" title="Download ${escapeHtml(name)}">⬇</a>
         </div>`);
       }
@@ -3029,7 +3074,7 @@
     el.classList.add('hidden');
   }
   function closeAllModals() {
-    [els.usageModal, els.newTeamModal, els.addTeamAgentModal, els.newChatModal, els.networkModal, els.terminalModal, els.renameModal, els.settingsModal].forEach(closeModal);
+    [els.usageModal, els.newTeamModal, els.addTeamAgentModal, els.newChatModal, els.networkModal, els.terminalModal, els.filePreviewModal, els.renameModal, els.settingsModal].forEach(closeModal);
     if (els.usageModal && !els.usageModal.classList.contains('hidden')) usageWorkspaceId = null;
     closeWorkspaceMenu();
   }
@@ -4305,6 +4350,16 @@
     }
     if (els.filesList) {
       els.filesList.addEventListener('click', (event) => {
+        const previewBtn = event.target.closest('[data-files-preview]');
+        if (previewBtn) {
+          event.preventDefault();
+          event.stopPropagation();
+          const path = previewBtn.getAttribute('data-files-preview') || '';
+          const row = previewBtn.closest('.file-row');
+          const name = row?.querySelector('.file-row-name')?.textContent || path.split('/').pop() || '';
+          openFilePreview(path, name);
+          return;
+        }
         const zipBtn = event.target.closest('[data-files-zip]');
         if (zipBtn) {
           event.preventDefault();
@@ -4368,6 +4423,7 @@
         if (!els.usageModal.classList.contains('hidden') || !els.networkModal.classList.contains('hidden') || !els.terminalModal.classList.contains('hidden')
           || !els.newChatModal.classList.contains('hidden') || !els.newTeamModal.classList.contains('hidden')
           || !els.addTeamAgentModal.classList.contains('hidden')
+          || !els.filePreviewModal.classList.contains('hidden')
           || !els.renameModal.classList.contains('hidden') || !els.settingsModal.classList.contains('hidden')) {
           closeAllModals();
         } else if (selectedId) {

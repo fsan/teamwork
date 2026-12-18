@@ -590,6 +590,24 @@ pub fn spec() -> Value {
                     }
                 }
             },
+            "/api/chats/{id}/files/content": {
+                "get": {
+                    "tags": ["Messages & media"],
+                    "summary": "View a workspace file inline (open in a new tab)",
+                    "parameters": [
+                        { "$ref": "#/components/parameters/ChatId" },
+                        { "name": "path", "in": "query", "required": true, "schema": { "type": "string" }, "description": "File path relative to the session working directory" }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "File bytes served inline with a safe content type",
+                            "content": { "*/*": { "schema": { "type": "string", "format": "binary" } } }
+                        },
+                        "400": { "$ref": "#/components/responses/BadRequest" },
+                        "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
             "/api/chats/{id}/files/download": {
                 "get": {
                     "tags": ["Messages & media"],
@@ -1252,6 +1270,7 @@ mod tests {
             "/api/skills",
             "/api/chats/{id}/network",
             "/api/chats/{id}/files",
+            "/api/chats/{id}/files/content",
             "/api/chats/{id}/files/download",
             "/api/chats/{id}/files/archive",
             "/api/workspaces/{id}/export",

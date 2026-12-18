@@ -423,6 +423,10 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   directory (its `cwd`, constrained to `/workspace`). Paths are relative to that directory; entries
   include `name`, `path`, `is_dir`, `size`, and `modified_ms`. Path traversal and symlink escapes
   are rejected after canonicalization.
+- `GET /api/chats/{id}/files/content?path=...` → serves a regular file inline for viewing in a
+  new tab (`Content-Disposition: inline`). Raster images use their image MIME type; common text and
+  source extensions are served as `text/plain; charset=utf-8`; everything else is
+  `application/octet-stream`. Size cap 50 MB (`413`).
 - `GET /api/chats/{id}/files/download?path=...` → downloads a regular file as an attachment
   (`Content-Disposition: attachment`, no-store). Size cap 200 MB (`413`).
 - `GET /api/chats/{id}/files/archive?path=...` → zips a folder (default: session workspace root)

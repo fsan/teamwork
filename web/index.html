@@ -503,6 +503,24 @@
     </div>
   </div>
 
+  <!-- File preview modal -->
+  <div id="filePreviewModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="filePreviewTitle">
+    <div class="modal wide file-preview-modal">
+      <header class="modal-head">
+        <h3 id="filePreviewTitle">Preview</h3>
+        <div class="file-preview-actions">
+          <a id="filePreviewOpenLink" class="btn ghost small" target="_blank" rel="noopener">↗ Open</a>
+          <a id="filePreviewDownloadLink" class="btn ghost small">⬇ Download</a>
+          <button class="btn ghost icon-btn modal-close" data-close="filePreviewModal">×</button>
+        </div>
+      </header>
+      <div class="modal-body">
+        <div id="filePreviewError" class="form-error hidden"></div>
+        <div id="filePreviewBody" class="md-body file-preview-body"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- Workspace context menu -->
   <div id="workspaceMenu" class="context-menu hidden" role="menu" aria-label="Workspace actions"></div>
   <!-- Chat / team context menu -->

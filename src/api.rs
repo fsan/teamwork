@@ -84,6 +84,7 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/chats/{id}/terminal", get(get_terminal))
         .route("/api/chats/{id}/attachments/{group}/{index}", get(get_attachment))
         .route("/api/chats/{id}/files", get(list_chat_files))
+        .route("/api/chats/{id}/files/content", get(view_chat_file))
         .route("/api/chats/{id}/files/download", get(download_chat_file))
         .route("/api/chats/{id}/files/archive", get(download_chat_files_archive))
         .route("/api/chats/{id}/workspace-image", get(get_workspace_image))
@@ -4058,6 +4059,7 @@ async fn get_workspace_image(
 }
 
 const MAX_WORKSPACE_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_WORKSPACE_VIEW_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_WORKSPACE_ARCHIVE_FILES: usize = 2000;
 const MAX_WORKSPACE_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_WORKSPACE_LIST_ENTRIES: usize = 2000;
@@ -4150,7 +4152,7 @@ fn header_value(raw: &str) -> Option<header::HeaderValue> {
     header::HeaderValue::from_str(raw).ok()
 }
 
-fn content_disposition_attachment(filename: &str) -> String {
+fn content_disposition(disposition: &str, filename: &str) -> String {
     let fallback: String = filename
         .chars()
         .map(|c| {
@@ -4176,8 +4178,8 @@ fn content_disposition_attachment(filename: &str) -> String {
         }
     }
     format!(
-        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-        fallback, encoded
+        "{}; filename=\"{}\"; filename*=UTF-8''{}",
+        disposition, fallback, encoded
     )
 }
 
@@ -4275,6 +4277,108 @@ async fn list_chat_files(
     })))
 }
 
+fn inline_text_extension(path: &str) -> bool {
+    let ext = FsPath::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "md" | "markdown"
+            | "txt"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "csv"
+            | "tsv"
+            | "log"
+            | "js"
+            | "mjs"
+            | "ts"
+            | "jsx"
+            | "tsx"
+            | "css"
+            | "html"
+            | "htm"
+            | "rs"
+            | "py"
+            | "go"
+            | "java"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "sh"
+            | "sql"
+            | "ini"
+            | "conf"
+            | "env"
+    )
+}
+
+fn inline_file_mime(path: &str) -> &'static str {
+    if let Some(mime) = mime_from_image_extension(path) {
+        return mime;
+    }
+    if inline_text_extension(path) {
+        return "text/plain; charset=utf-8";
+    }
+    "application/octet-stream"
+}
+
+async fn view_chat_file(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(id): Path<String>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> Result<Response, ApiError> {
+    let chat = get_chat(&shared, &id)?;
+    let (_root, base) = resolve_chat_workspace(&shared.cfg, &chat)?;
+    let requested = q.path.unwrap_or_default();
+    if requested.trim().is_empty() {
+        return Err(ApiError::bad_request("query parameter 'path' is required"));
+    }
+    let (file, _rel) = resolve_session_workspace_path(&base, &requested)?;
+    let meta = std::fs::metadata(&file)
+        .map_err(|_| ApiError::not_found("file not found"))?;
+    if !meta.is_file() {
+        return Err(ApiError::bad_request("path is not a regular file"));
+    }
+    if meta.len() > MAX_WORKSPACE_VIEW_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "file is larger than 50 MB",
+        ));
+    }
+    let bytes = tokio::fs::read(&file)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "file_read_failed", format!("failed to read file: {e}")))?;
+    let filename = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let mime = inline_file_mime(&filename);
+    let mut headers = HeaderMap::new();
+    if let Some(value) = header_value(mime) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    if let Some(value) = header_value(&content_disposition("inline", &filename)) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok((headers, bytes).into_response())
+}
+
 async fn download_chat_file(
     State(shared): State<std::sync::Arc<Shared>>,
     Path(id): Path<String>,
@@ -4319,7 +4423,7 @@ async fn download_chat_file(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
     );
-    if let Some(value) = header_value(&content_disposition_attachment(&filename)) {
+    if let Some(value) = header_value(&content_disposition("attachment", &filename)) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     Ok((headers, bytes).into_response())
@@ -4452,7 +4556,7 @@ async fn download_chat_files_archive(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
     );
-    if let Some(value) = header_value(&content_disposition_attachment(&filename)) {
+    if let Some(value) = header_value(&content_disposition("attachment", &filename)) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     Ok((headers, zip_bytes).into_response())

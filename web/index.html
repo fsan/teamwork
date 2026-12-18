@@ -308,6 +308,15 @@
             </label>
             <span class="muted skill-tools-hint">Off by default: skill files get a read-only runtime copy with execute bits stripped.</span>
           </div>
+          <div class="skill-tools-row team-management-row">
+            <label class="skill-save-check skill-tools-check" title="Enables the built-in team-management skill for the master/leader. The leader can spawn up to the configured number of extra agents and interrupt, pause, stop, resume, or remove only the agents it created.">
+              <input id="ntEnableTeamManagement" type="checkbox"> Enable leader agent management (<code>team-management</code> skill)
+            </label>
+            <label class="team-add-count" title="Maximum number of live extra agents the master/leader may spawn and manage">
+              spawn up to <input id="ntMaxSpawnedAgents" type="number" min="1" max="16" value="4" disabled> agent(s)
+            </label>
+            <span class="muted skill-tools-hint">Only the master/leader can spawn and manage its own spawned agents; removing a spawned agent frees a slot.</span>
+          </div>
         </div>
         <div class="section-title-row team-agents-head">
           <h4>Agents <span class="muted" id="ntMemberCount">(2/16 · mark one as master / main agent)</span></h4>

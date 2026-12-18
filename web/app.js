@@ -91,6 +91,8 @@
     ntSkillSave: $('ntSkillSave'),
     ntSkillUploadStatus: $('ntSkillUploadStatus'),
     ntAllowSkillTools: $('ntAllowSkillTools'),
+    ntEnableTeamManagement: $('ntEnableTeamManagement'),
+    ntMaxSpawnedAgents: $('ntMaxSpawnedAgents'),
     ntMaxExecutionSecs: $('ntMaxExecutionSecs'),
     ntMaxInputTokens: $('ntMaxInputTokens'),
     ntMaxOutputTokens: $('ntMaxOutputTokens'),
@@ -276,6 +278,7 @@
   const MAX_PENDING_IMAGES = 8;
   const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
   const MAX_TEAM_MEMBERS = 16;
+  const TEAM_MANAGEMENT_SKILL_ID = 'team-management';
   const DEFAULT_MEMBER_PROMPT = 'You are a team member. Work on the tasks assigned by the master, report concrete results and blockers using team_message, and ask when unsure.';
   let archivedExpanded = localStorage.getItem('stormo-archived-open') === '1';
   const CHAT_RENDER_MODES_KEY = 'stormo-render-modes';
@@ -1800,6 +1803,47 @@
     if (missing.length) {
       toast(`${missing.length} template skill${missing.length === 1 ? '' : 's'} not available: ${missing.join(', ')}`, 'error');
     }
+  }
+
+  function updateTeamManagementControls() {
+    const enabled = Boolean(els.ntEnableTeamManagement?.checked);
+    if (els.ntMaxSpawnedAgents) {
+      els.ntMaxSpawnedAgents.disabled = !enabled;
+      if (enabled) {
+        const parsed = Number.parseInt(els.ntMaxSpawnedAgents.value, 10);
+        if (!Number.isFinite(parsed) || parsed < 1) els.ntMaxSpawnedAgents.value = '4';
+        if (parsed > MAX_TEAM_MEMBERS) els.ntMaxSpawnedAgents.value = String(MAX_TEAM_MEMBERS);
+      }
+    }
+  }
+
+  function setTeamManagementSkillSelected(selected) {
+    if (!els.ntSkills) return;
+    const available = pickerSkills().some((s) => s.id === TEAM_MANAGEMENT_SKILL_ID);
+    if (!available && selected) return;
+    const st = pickerStateFor(els.ntSkills);
+    if (selected) st.selected.add(TEAM_MANAGEMENT_SKILL_ID);
+    else st.selected.delete(TEAM_MANAGEMENT_SKILL_ID);
+    renderSkillsPicker(els.ntSkills, { preserveSelection: true });
+  }
+
+  function collectTeamManagementSettings() {
+    const enabled = Boolean(els.ntEnableTeamManagement?.checked);
+    const parsed = Number.parseInt(els.ntMaxSpawnedAgents?.value, 10);
+    const limit = Math.min(MAX_TEAM_MEMBERS, Math.max(1, Number.isFinite(parsed) ? parsed : 4));
+    if (enabled && els.ntMaxSpawnedAgents) els.ntMaxSpawnedAgents.value = String(limit);
+    return { enabled, max_spawned_agents: enabled ? limit : 0 };
+  }
+
+  function applyTeamManagementToForm(maxSpawned) {
+    const enabled = Number(maxSpawned) > 0;
+    if (els.ntEnableTeamManagement) els.ntEnableTeamManagement.checked = enabled;
+    if (els.ntMaxSpawnedAgents) {
+      const limit = enabled ? Math.min(MAX_TEAM_MEMBERS, Math.max(1, Number(maxSpawned))) : 4;
+      els.ntMaxSpawnedAgents.value = String(limit);
+    }
+    updateTeamManagementControls();
+    return enabled;
   }
 
   function bindSkillPicker(el) {
@@ -4210,6 +4254,7 @@
   function prepareTeamModalBase() {
     els.newTeamError.classList.add('hidden');
     els.newTeamForm.reset();
+    applyTeamManagementToForm(0);
     resetTeamWizard();
     els.ntWorkspace.disabled = false;
     els.ntWorkspace.innerHTML = workspaceOptions();
@@ -4277,6 +4322,7 @@
     els.ntWorkspaceLabelWrap.classList.toggle('hidden', Boolean(firstExisting));
     els.ntWorkspaceLabel.value = '';
     els.ntAllowSkillTools.checked = false;
+    applyTeamManagementToForm(0);
     applyLimitsToForm('nt', null);
     addTeamAgentRow({
       title: 'Lead',
@@ -4314,6 +4360,7 @@
       network: master.network || { mode: 'allowlist', allow: [] },
       skills: master.skills || [],
       allow_skill_tools: Boolean(master.allow_skill_tools),
+      max_spawned_agents: 0,
       limits: master.limits || {},
       prompt: '',
       agents: members.map((m) => ({
@@ -4350,8 +4397,12 @@
     els.ntWorkspaceLabelWrap.classList.add('hidden');
     els.ntWorkspaceLabel.value = '';
     els.ntAllowSkillTools.checked = Boolean(team.allow_skill_tools);
+    const managementEnabled = applyTeamManagementToForm(team.max_spawned_agents);
     applyLimitsToForm('nt', team.limits || null);
     const initialSkills = Array.isArray(team.skills) ? team.skills.slice() : [];
+    if (managementEnabled && !initialSkills.includes(TEAM_MANAGEMENT_SKILL_ID)) {
+      initialSkills.push(TEAM_MANAGEMENT_SKILL_ID);
+    }
     renderSkillsPicker(els.ntSkills, { selectedIds: initialSkills });
     fetchSkills().then(() => {
       if (!els.newTeamModal.classList.contains('hidden')) {
@@ -4624,6 +4675,11 @@
       .split(/[\n,;]+/)
       .map((v) => v.trim())
       .filter(Boolean);
+    const management = collectTeamManagementSettings();
+    const payloadSkills = selectedSkillIds(els.ntSkills);
+    if (management.enabled && !payloadSkills.includes(TEAM_MANAGEMENT_SKILL_ID)) {
+      payloadSkills.push(TEAM_MANAGEMENT_SKILL_ID);
+    }
     const payload = {
       name,
       workspace_id: workspaceId === '__new__' ? null : workspaceId,
@@ -4637,8 +4693,9 @@
         mode: els.ntNetworkPolicy.value,
         allow,
       },
-      skills: selectedSkillIds(els.ntSkills),
+      skills: payloadSkills,
       allow_skill_tools: Boolean(els.ntAllowSkillTools?.checked),
+      max_spawned_agents: management.max_spawned_agents,
       limits: collectLimits('nt'),
       agents,
     };
@@ -5051,6 +5108,7 @@
       },
       skills: selectedSkillIds(els.ntSkills),
       allow_skill_tools: Boolean(els.ntAllowSkillTools?.checked),
+      max_spawned_agents: collectTeamManagementSettings().max_spawned_agents,
       limits: collectLimits('nt'),
       agents,
     };
@@ -5065,6 +5123,7 @@
     if (typeof d.model === 'string') els.ntModel.value = d.model;
     if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nt', d.model_options);
     if (typeof d.allow_skill_tools === 'boolean' && els.ntAllowSkillTools) els.ntAllowSkillTools.checked = d.allow_skill_tools;
+    const templateManagement = applyTeamManagementToForm(d.max_spawned_agents || 0);
     applyLimitsToForm('nt', d.limits);
     if (d.network && typeof d.network === 'object') {
       els.ntNetworkPolicy.value = d.network.mode || 'allowlist';
@@ -5094,7 +5153,13 @@
       }
       updateTeamMemberCount();
     }
-    if (Array.isArray(d.skills)) applySkillSelectionToPicker(els.ntSkills, d.skills);
+    if (Array.isArray(d.skills) || templateManagement) {
+      const templateSkills = Array.isArray(d.skills) ? d.skills.slice() : selectedSkillIds(els.ntSkills);
+      if (templateManagement && !templateSkills.includes(TEAM_MANAGEMENT_SKILL_ID)) {
+        templateSkills.push(TEAM_MANAGEMENT_SKILL_ID);
+      }
+      applySkillSelectionToPicker(els.ntSkills, templateSkills);
+    }
   }
 
   async function saveTemplate(kind) {
@@ -5854,6 +5919,24 @@
     bindSkillPicker(els.daSkills);
 
     els.newTeamForm.addEventListener('submit', submitNewTeam);
+    if (els.ntEnableTeamManagement) {
+      els.ntEnableTeamManagement.addEventListener('change', async () => {
+        updateTeamManagementControls();
+        if (els.ntEnableTeamManagement.checked) {
+          await fetchSkills();
+          setTeamManagementSkillSelected(true);
+        } else {
+          setTeamManagementSkillSelected(false);
+        }
+      });
+    }
+    if (els.ntMaxSpawnedAgents) {
+      els.ntMaxSpawnedAgents.addEventListener('change', () => {
+        const parsed = Number.parseInt(els.ntMaxSpawnedAgents.value, 10);
+        const limit = Math.min(MAX_TEAM_MEMBERS, Math.max(1, Number.isFinite(parsed) ? parsed : 4));
+        els.ntMaxSpawnedAgents.value = String(limit);
+      });
+    }
     els.addTeamAgentForm.addEventListener('submit', submitAddTeamAgent);
     els.ntWizardPlan.addEventListener('click', planTeamWithWizard);
     els.ntWizardClear.addEventListener('click', dismissTeamPlan);

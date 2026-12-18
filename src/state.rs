@@ -419,6 +419,12 @@ pub struct ChatMeta {
     /// Set when a configured limit stopped this agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_hit: Option<LimitHit>,
+    /// Agent name of the team leader that dynamically spawned this agent.
+    /// Manual team members and the initial roster leave this unset; only
+    /// manager-spawned agents can be paused, stopped, resumed, or removed by
+    /// the leader's agent-management tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -448,6 +454,10 @@ pub struct TeamMeta {
     pub skills: Vec<String>,
     #[serde(default)]
     pub allow_skill_tools: bool,
+    /// When the team-management skill is enabled this caps how many extra
+    /// agents the master/leader may spawn and manage at the same time.
+    #[serde(default)]
+    pub max_spawned_agents: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -517,6 +527,7 @@ impl Store {
             execution_ms: 0,
             active_since: None,
             limit_hit: None,
+            spawned_by: None,
         };
         self.chats.insert(pane_id.to_string(), meta);
         true
@@ -778,6 +789,7 @@ pub fn build_view_observed(
                 execution_ms: 0,
                 active_since: None,
                 limit_hit: None,
+                spawned_by: None,
             });
         let team_name = meta
             .team_id

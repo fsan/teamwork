@@ -890,6 +890,7 @@ pub fn spec() -> Value {
                                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },
                                         "skills": { "type": "array", "items": { "type": "string" } },
                                         "allow_skill_tools": { "type": "boolean" },
+                                        "max_spawned_agents": { "type": "integer", "minimum": 0, "maximum": 16, "description": "0 disables leader agent management; >0 enables team-management skill for the master and caps live leader-spawned agents." },
                                         "limits": { "$ref": "#/components/schemas/ExecutionLimits" },
                                         "agents": {
                                             "type": "array",
@@ -1069,6 +1070,78 @@ pub fn spec() -> Value {
                         "401": { "description": "Missing/invalid team token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
                         "403": { "description": "Unknown sender", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
                         "404": { "$ref": "#/components/responses/NotFound" }
+                    }
+                }
+            },
+            "/api/team/agents": {
+                "post": {
+                    "tags": ["Teams"],
+                    "summary": "Spawn an agent as the team leader (agent-authenticated)",
+                    "description": "Leader/master only. Requires the team-management skill and a positive max_spawned_agents limit. Creates a new team member that inherits team defaults (workspace, network, limits, model defaults, skills, skill-tool policy) unless overridden. The new agent is marked spawned_by and consumes one slot of the leader's spawn budget.",
+                    "parameters": [
+                        { "name": "X-Team-Token", "in": "header", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["from", "title"],
+                                    "properties": {
+                                        "from": { "type": "string", "description": "Agent name of the current team master/leader" },
+                                        "title": { "type": "string", "maxLength": 80 },
+                                        "agent_name": { "type": "string", "maxLength": 32 },
+                                        "system_prompt": { "type": "string" },
+                                        "provider": { "type": "string" },
+                                        "model": { "type": "string" },
+                                        "model_options": { "$ref": "#/components/schemas/ModelOptions" },
+                                        "skills": { "type": "array", "items": { "type": "string" }, "description": "Omit to inherit team skills; [] means no skills" },
+                                        "allow_skill_tools": { "type": "boolean" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Spawned agent with budget info", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "401": { "description": "Missing/invalid team token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+                        "403": { "description": "Caller is not the master or management is not enabled", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+                        "409": { "description": "Spawn limit reached or name conflict", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+                        "400": { "$ref": "#/components/responses/BadRequest" }
+                    }
+                }
+            },
+            "/api/team/agents/{target}/action": {
+                "post": {
+                    "tags": ["Teams"],
+                    "summary": "Interrupt, pause, stop, resume, or remove a leader-spawned agent (agent-authenticated)",
+                    "description": "Leader/master only. Only agents with spawned_by set (created through POST /api/team/agents) can be managed; the current master cannot manage itself.",
+                    "parameters": [
+                        { "name": "X-Team-Token", "in": "header", "required": true, "schema": { "type": "string" } },
+                        { "name": "target", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Agent name, title, or chat/pane id" }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["from", "action"],
+                                    "properties": {
+                                        "from": { "type": "string" },
+                                        "action": { "type": "string", "enum": ["interrupt", "pause", "stop", "resume", "remove"] }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Action result", "content": { "application/json": { "schema": { "type": "object" } } } },
+                        "401": { "description": "Missing/invalid team token", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+                        "403": { "description": "Not the master, management disabled, or agent was not spawned by the leader", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+                        "404": { "$ref": "#/components/responses/NotFound" },
+                        "400": { "$ref": "#/components/responses/BadRequest" }
                     }
                 }
             },
@@ -1377,6 +1450,7 @@ pub fn spec() -> Value {
                         "network_allow": { "type": "array", "items": { "type": "string" } },
                         "skills": { "type": "array", "items": { "type": "string" } },
                         "allow_skill_tools": { "type": "boolean", "default": false },
+                        "max_spawned_agents": { "type": "integer", "minimum": 0, "maximum": 16, "default": 0, "description": "When > 0, enables the team-management skill for the master/leader and caps how many extra agents it may spawn and manage at once." },
                         "limits": { "$ref": "#/components/schemas/ExecutionLimits" },
                         "agents": {
                             "type": "array",
@@ -1509,6 +1583,8 @@ mod tests {
             "/api/teams/{id}/resume",
             "/api/teams/{id}/agents",
             "/api/teams/{id}/agents/{chat_id}",
+            "/api/team/agents",
+            "/api/team/agents/{target}/action",
             "/api/skills",
             "/api/chats/{id}/network",
             "/api/chats/{id}/files",

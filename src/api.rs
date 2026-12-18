@@ -37,6 +37,9 @@ use crate::state::{
 use crate::usage::{iso8601_from_ms, parse_usage_events, UsageEvent};
 use crate::Shared;
 
+const TEAM_MANAGEMENT_SKILL_ID: &str = "team-management";
+const MAX_TEAM_MEMBERS: usize = 16;
+
 pub fn router(shared: std::sync::Arc<Shared>) -> Router {
     Router::new()
         .route("/", get(index))
@@ -78,6 +81,8 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/teams/{id}/agents/{chat_id}", delete(remove_team_agent))
         .route("/api/team/roster", get(team_roster))
         .route("/api/team/message", post(team_message))
+        .route("/api/team/agents", post(team_spawn_agent))
+        .route("/api/team/agents/{target}/action", post(team_agent_action))
         .route("/api/chats/{id}", get(get_chat_detail).patch(update_chat))
         .route("/api/chats/{id}", delete(delete_chat))
         .route("/api/chats/{id}/usage", get(chat_usage))
@@ -1373,7 +1378,7 @@ async fn delete_workspace(
             let still_used = store
                 .chats
                 .values()
-                .any(|m| m.team_id.as_deref() == Some(team_id.as_str()));
+                .any(|m| m.team_id.as_deref() == Some(&team_id));
             if !still_used {
                 store.teams.remove(&team_id);
             }
@@ -2272,6 +2277,7 @@ async fn create_chat(
                 execution_ms: 0,
                 active_since: None,
                 limit_hit: None,
+                spawned_by: None,
             },
         );
         persist_store(&shared, &store);
@@ -2759,6 +2765,41 @@ struct TeamAgentRequest {
     allow_skill_tools: Option<bool>,
 }
 
+fn is_management_skill_id(id: &str) -> bool {
+    id == TEAM_MANAGEMENT_SKILL_ID || id.rsplit('/').next() == Some(TEAM_MANAGEMENT_SKILL_ID)
+}
+
+fn ensure_management_skill(cfg: &Config, skills: &mut Vec<SkillInfo>) -> Result<(), ApiError> {
+    if skills
+        .iter()
+        .any(|s| is_management_skill_id(&s.id) || s.name == TEAM_MANAGEMENT_SKILL_ID)
+    {
+        return Ok(());
+    }
+    let resolved = resolve_skill_selection(cfg, Some(vec![TEAM_MANAGEMENT_SKILL_ID.to_string()]))?;
+    for skill in resolved {
+        if !skills.iter().any(|s| s.id == skill.id) {
+            skills.push(skill);
+        }
+    }
+    Ok(())
+}
+
+fn team_management_enabled(team: &TeamMeta, master_skills: &[String]) -> bool {
+    team.max_spawned_agents > 0
+        && master_skills.iter().any(|id| is_management_skill_id(id))
+}
+
+fn team_spawned_count(store: &Store, team_id: &str) -> usize {
+    store
+        .chats
+        .values()
+        .filter(|m| {
+            m.team_id.as_deref() == Some(team_id) && m.spawned_by.is_some()
+        })
+        .count()
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct CreateTeamRequest {
     #[serde(default)]
@@ -2791,6 +2832,8 @@ struct CreateTeamRequest {
     allow_skill_tools: Option<bool>,
     #[serde(default)]
     limits: Option<ExecutionLimits>,
+    #[serde(default)]
+    max_spawned_agents: Option<u32>,
     #[serde(default)]
     agents: Vec<TeamAgentRequest>,
 }
@@ -2842,7 +2885,7 @@ fn build_team_context(
         "You are a team member. Focus on the tasks assigned to your role, report concrete results and blockers to the master (or relevant teammates), and ask the master when priorities are unclear."
     };
     format!(
-        "## Stormo team\nYou are \"{title}\" (agent name: {me}) on the team \"{team_name}\".\nRole: {role}. The main/master agent is \"{master_name}\".\n\nTeam members:\n{roster}\n\nCoordination:\n- Use the `team_message` tool to message a teammate by agent name, use to=\"master\" for the main agent, or to=\"*\" to broadcast.\n- Use `team_roster` to list the current members, roles, and statuses (members can be added or removed while the team runs).\n- Messages from teammates arrive in your conversation as user messages beginning with \"[Team message from ...]\".\n- If the team tools are unavailable, POST JSON {{\"from\":\"{me}\",\"to\":\"<agent-name|master|*>\",\"text\":\"...\"}} to $STORMO_APP_URL/api/team/message with header \"X-Team-Token: $STORMO_TEAM_TOKEN\".\n- Keep messages concise and actionable. Do not impersonate other agents.\n\n{role_line}"
+        "## Stormo team\nYou are \"{title}\" (agent name: {me}) on the team \"{team_name}\".\nRole: {role}. The main/master agent is \"{master_name}\".\n\nTeam members:\n{roster}\n\nCoordination:\n- Use the `team_message` tool to message a teammate by agent name, use to=\"master\" for the main agent, or to=\"*\" to broadcast.\n- Use `team_roster` to list the current members, roles, statuses, and any agent-management budget (members can be added or removed while the team runs).\n- Only the master/leader can use `team_spawn_agent` / `team_manage_agent`, and only when the team-management skill is enabled with a configured spawn limit. The leader may manage only agents it spawned.\n- Messages from teammates arrive in your conversation as user messages beginning with \"[Team message from ...]\".\n- If the team tools are unavailable, POST JSON {{\"from\":\"{me}\",\"to\":\"<agent-name|master|*>\",\"text\":\"...\"}} to $STORMO_APP_URL/api/team/message with header \"X-Team-Token: $STORMO_TEAM_TOKEN\".\n- Keep messages concise and actionable. Do not impersonate other agents.\n\n{role_line}"
     )
 }
 
@@ -2918,9 +2961,19 @@ async fn list_teams(
 ) -> Json<Value> {
     let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     let q = query.q.unwrap_or_default().trim().to_ascii_lowercase();
-    let teams_snapshot: Vec<TeamMeta> = {
+    let (teams_snapshot, spawned_by_by_chat): (
+        Vec<TeamMeta>,
+        std::collections::HashMap<String, Option<String>>,
+    ) = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.teams.values().cloned().collect()
+        (
+            store.teams.values().cloned().collect(),
+            store
+                .chats
+                .iter()
+                .map(|(id, meta)| (id.clone(), meta.spawned_by.clone()))
+                .collect(),
+        )
     };
     let mut teams: Vec<Value> = Vec::new();
     for team in teams_snapshot {
@@ -2938,6 +2991,10 @@ async fn list_teams(
             .iter()
             .map(|m| {
                 let chat = view.find_chat(&m.pane_id);
+                let spawned_by = spawned_by_by_chat
+                    .get(&m.pane_id)
+                    .cloned()
+                    .flatten();
                 json!({
                     "chat_id": m.pane_id,
                     "pane_id": m.pane_id,
@@ -2945,6 +3002,7 @@ async fn list_teams(
                     "title": m.title,
                     "role": m.role,
                     "is_master": m.role == "master",
+                    "spawned_by": spawned_by,
                     "status": chat.map(|c| c.status.clone()).unwrap_or_else(|| "unknown".into()),
                     "status_label": chat.map(|c| c.status_label.clone()).unwrap_or_else(|| "Unknown".into()),
                 })
@@ -2972,6 +3030,7 @@ async fn list_teams(
             "workspace_id": team.workspace_id,
             "created_at": team.created_at,
             "limits": team.limits.clone().normalized(),
+            "max_spawned_agents": team.max_spawned_agents,
             "master_agent": master,
             "agents": agents,
         }));
@@ -3022,6 +3081,12 @@ async fn create_team(
     }
     let master_idx = master_flags.iter().position(|v| *v).unwrap_or(0);
     let limits = req.limits.clone().unwrap_or_default().normalized();
+    let max_spawned_agents = req.max_spawned_agents.unwrap_or(0);
+    if max_spawned_agents as usize > MAX_TEAM_MEMBERS {
+        return Err(ApiError::bad_request(format!(
+            "max_spawned_agents cannot exceed {MAX_TEAM_MEMBERS}"
+        )));
+    }
 
     let team_name = {
         let raw = req
@@ -3074,10 +3139,18 @@ async fn create_team(
         .normalized();
 
     let team_skill_ids: Vec<String> = match req.skills.clone() {
-        Some(selection) => resolve_skill_selection(&cfg, Some(selection))?
-            .iter()
-            .map(|s| s.id.clone())
-            .collect(),
+        Some(selection) => {
+            let mut resolved = resolve_skill_selection(&cfg, Some(selection))?;
+            if max_spawned_agents > 0 {
+                ensure_management_skill(&cfg, &mut resolved)?;
+            }
+            resolved.iter().map(|s| s.id.clone()).collect()
+        }
+        None if max_spawned_agents > 0 => {
+            let mut resolved = Vec::new();
+            ensure_management_skill(&cfg, &mut resolved)?;
+            resolved.iter().map(|s| s.id.clone()).collect()
+        }
         None => Vec::new(),
     };
     let used_names: HashSet<String> = view
@@ -3128,7 +3201,10 @@ async fn create_team(
             .map(|p| sanitize_team_text(p, 2000, true))
             .unwrap_or_default();
         let selection = a.skills.clone().or_else(|| req.skills.clone());
-        let skills = resolve_skill_selection(&cfg, selection)?;
+        let mut skills = resolve_skill_selection(&cfg, selection)?;
+        if idx == master_idx && max_spawned_agents > 0 {
+            ensure_management_skill(&cfg, &mut skills)?;
+        }
         let allow_skill_tools = a
             .allow_skill_tools
             .unwrap_or_else(|| req.allow_skill_tools.unwrap_or(false));
@@ -3335,6 +3411,7 @@ async fn create_team(
                 network: network.clone(),
                 skills: team_skill_ids.clone(),
                 allow_skill_tools: req.allow_skill_tools.unwrap_or(false),
+                max_spawned_agents,
             },
         );
         for (idx, (pane_id, _)) in created_tabs.iter().enumerate() {
@@ -3363,6 +3440,7 @@ async fn create_team(
                     execution_ms: 0,
                     active_since: None,
                     limit_hit: None,
+                    spawned_by: None,
                 },
             );
         }
@@ -3417,6 +3495,14 @@ async fn create_team(
         "prompt": team_prompt,
         "network": network,
         "limits": limits,
+        "max_spawned_agents": max_spawned_agents,
+        "management": {
+            "enabled": max_spawned_agents > 0,
+            "skill": TEAM_MANAGEMENT_SKILL_ID,
+            "max_spawned_agents": max_spawned_agents,
+            "spawned_count": 0,
+            "remaining_spawns": max_spawned_agents,
+        },
     })))
 }
 
@@ -3517,6 +3603,14 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
         .iter()
         .find(|(_, m)| m.team_role.as_deref() == Some("master"))
         .and_then(|(_, m)| m.agent_name.clone());
+    let master_skills: Vec<String> = members
+        .iter()
+        .find(|(_, m)| m.team_role.as_deref() == Some("master"))
+        .map(|(_, m)| m.skills.clone())
+        .unwrap_or_default();
+    let management_enabled = team_management_enabled(team, &master_skills);
+    let spawned_count = members.iter().filter(|(_, m)| m.spawned_by.is_some()).count();
+    let remaining_spawns = (team.max_spawned_agents as usize).saturating_sub(spawned_count);
     let agents: Vec<Value> = members
         .iter()
         .map(|(chat_id, meta)| {
@@ -3534,6 +3628,7 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
                 "system_prompt": meta.system_prompt.clone().unwrap_or_default(),
                 "skills": meta.skills.clone(),
                 "allow_skill_tools": meta.allow_skill_tools,
+                "spawned_by": meta.spawned_by.clone(),
                 "status": chat.map(|c| c.status.clone()).unwrap_or_else(|| "unknown".into()),
                 "status_label": chat.map(|c| c.status_label.clone()).unwrap_or_else(|| "Unknown".into()),
             })
@@ -3553,6 +3648,14 @@ fn team_detail_json(shared: &Shared, team: &TeamMeta) -> Value {
         "skills": skills,
         "allow_skill_tools": team.allow_skill_tools,
         "limits": team.limits.clone().normalized(),
+        "max_spawned_agents": team.max_spawned_agents,
+        "management": {
+            "enabled": management_enabled,
+            "skill": TEAM_MANAGEMENT_SKILL_ID,
+            "max_spawned_agents": team.max_spawned_agents,
+            "spawned_count": spawned_count,
+            "remaining_spawns": remaining_spawns,
+        },
         "master_agent": master_agent,
         "agents": agents,
     })
@@ -3669,7 +3772,16 @@ async fn update_team(
             Some(cleaned)
         }
     });
-    let team_skills_update: Option<Vec<String>> = match req.skills.clone() {
+    let max_spawned_update = match req.max_spawned_agents {
+        Some(value) if value as usize > MAX_TEAM_MEMBERS => {
+            return Err(ApiError::bad_request(format!(
+                "max_spawned_agents cannot exceed {MAX_TEAM_MEMBERS}"
+            )))
+        }
+        other => other,
+    };
+    let effective_max_spawned = max_spawned_update.unwrap_or(team.max_spawned_agents);
+    let mut team_skills_update: Option<Vec<String>> = match req.skills.clone() {
         Some(selection) => Some(
             resolve_skill_selection(&cfg, Some(selection))?
                 .iter()
@@ -3678,6 +3790,13 @@ async fn update_team(
         ),
         None => None,
     };
+    if effective_max_spawned > 0 {
+        if let Some(skills) = &mut team_skills_update {
+            if !skills.iter().any(|id| is_management_skill_id(id)) {
+                skills.push(TEAM_MANAGEMENT_SKILL_ID.to_string());
+            }
+        }
+    }
 
     // Per-agent updates keyed by chat id. Agents without a chat_id are matched
     // against existing members by agent name/title so older clients still work.
@@ -3765,8 +3884,14 @@ async fn update_team(
             if let Some(skills) = &team_skills_update {
                 meta.skills = skills.clone();
             }
+            if effective_max_spawned > 0 && !meta.skills.iter().any(|id| is_management_skill_id(id)) {
+                meta.skills.push(TEAM_MANAGEMENT_SKILL_ID.to_string());
+            }
             if let Some(allow) = req.allow_skill_tools {
                 meta.allow_skill_tools = allow;
+            }
+            if let Some(max_agents) = max_spawned_update {
+                meta.max_spawned_agents = max_agents;
             }
         }
         for chat_id in &member_ids {
@@ -3854,6 +3979,13 @@ async fn update_team(
                     "member".to_string()
                 });
             }
+            if effective_max_spawned > 0
+                && meta.team_role.as_deref() == Some("master")
+                && !meta.skills.iter().any(|id| is_management_skill_id(id))
+            {
+                meta.skills.push(TEAM_MANAGEMENT_SKILL_ID.to_string());
+                skills_changed = true;
+            }
             if skills_changed || allow_changed {
                 if let Some(agent_name) = meta.agent_name.clone() {
                     runtime_updates.push((agent_name, meta.skills.clone(), meta.allow_skill_tools));
@@ -3881,16 +4013,21 @@ async fn update_team(
 /// token and network policy, and a fresh team context containing the updated
 /// roster. Existing members can discover the new member immediately via
 /// `team_roster` / `team_message`.
-async fn add_team_agent(
-    State(shared): State<std::sync::Arc<Shared>>,
-    Path(team_id): Path<String>,
-    Json(req): Json<TeamAgentRequest>,
-) -> Result<Json<Value>, ApiError> {
-    if req.is_master.unwrap_or(false) || req.master.unwrap_or(false) {
-        return Err(ApiError::bad_request(
-            "added agents join as team members; a team can only have one master",
-        ));
-    }
+#[derive(Debug, Clone, Default)]
+struct TeamAgentCreateOptions {
+    /// Set for agents created through the leader's team-management skill.
+    spawned_by: Option<String>,
+    /// When true (leader spawns), omitted skills/tool policy inherit the team
+    /// defaults instead of meaning "no skills" / false.
+    inherit_team_defaults: bool,
+}
+
+async fn add_team_agent_internal(
+    shared: &std::sync::Arc<Shared>,
+    team: TeamMeta,
+    req: TeamAgentRequest,
+    opts: TeamAgentCreateOptions,
+) -> Result<Value, ApiError> {
     let cfg = shared.cfg.clone();
     let defaults = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -3905,13 +4042,9 @@ async fn add_team_agent(
         ));
     }
 
-    let (team, team_network) = {
+    let team_id = team.id.clone();
+    let team_network = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        let team = store
-            .teams
-            .get(&team_id)
-            .cloned()
-            .ok_or_else(|| ApiError::not_found(format!("team {team_id} not found")))?;
         let mut metas: Vec<&ChatMeta> = store
             .chats
             .values()
@@ -3923,13 +4056,13 @@ async fn add_team_agent(
                 m.created_at,
             )
         });
-        (team, metas.first().map(|m| m.network.clone()))
+        metas.first().map(|m| m.network.clone())
     };
-    let members = team_members(&shared, &team_id);
-    if members.len() >= 16 {
-        return Err(ApiError::bad_request(
-            "a team can have at most sixteen agents",
-        ));
+    let members = team_members(shared, &team_id);
+    if members.len() >= MAX_TEAM_MEMBERS {
+        return Err(ApiError::bad_request(format!(
+            "a team can have at most {MAX_TEAM_MEMBERS} agents"
+        )));
     }
     let network = team_network
         .map(NetworkPolicy::normalized)
@@ -3996,13 +4129,26 @@ async fn add_team_agent(
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         providers::resolve_provider(&cfg, &store, &provider, &model, &requested_options)
     };
-    let system_prompt = req
+    let mut system_prompt = req
         .system_prompt
         .as_deref()
         .map(|p| sanitize_team_text(p, 2000, true))
         .unwrap_or_default();
-    let skills = resolve_skill_selection(&cfg, req.skills.clone())?;
-    let allow_skill_tools = req.allow_skill_tools.unwrap_or(false);
+    if system_prompt.is_empty() && opts.inherit_team_defaults {
+        system_prompt = "You are a team member. Focus on the tasks assigned to your role, report concrete results and blockers to the master using team_message, and ask when priorities are unclear.".to_string();
+    }
+    let skills = match req.skills.clone() {
+        Some(selection) => resolve_skill_selection(&cfg, Some(selection))?,
+        None if opts.inherit_team_defaults => {
+            resolve_skill_selection(&cfg, Some(team.skills.clone()))?
+        }
+        None => Vec::new(),
+    };
+    let allow_skill_tools = req.allow_skill_tools.unwrap_or(if opts.inherit_team_defaults {
+        team.allow_skill_tools
+    } else {
+        false
+    });
     let master_name = members
         .iter()
         .find(|m| m.role == "master")
@@ -4138,9 +4284,10 @@ async fn add_team_agent(
                 execution_ms: 0,
                 active_since: None,
                 limit_hit: None,
+                spawned_by: opts.spawned_by.clone(),
             },
         );
-        persist_store(&shared, &store);
+        persist_store(shared, &store);
     }
 
     match shared
@@ -4152,7 +4299,7 @@ async fn add_team_agent(
             prepared.disarm();
             let skills: Vec<String> = planned.skills.iter().map(|s| s.id.clone()).collect();
             let is_master = planned.role == "master";
-            Ok(Json(json!({
+            Ok(json!({
                 "ok": true,
                 "team_id": team_id,
                 "team_name": team.name,
@@ -4163,6 +4310,7 @@ async fn add_team_agent(
                 "title": planned.title,
                 "role": planned.role,
                 "is_master": is_master,
+                "spawned_by": opts.spawned_by.clone(),
                 "skills": skills,
                 "allow_skill_tools": planned.allow_skill_tools,
                 "limits": team.limits.clone().normalized(),
@@ -4174,18 +4322,292 @@ async fn add_team_agent(
                     "title": planned.title,
                     "role": planned.role,
                     "is_master": is_master,
+                    "spawned_by": opts.spawned_by,
                     "skills": skills,
                     "allow_skill_tools": planned.allow_skill_tools,
                 }
-            })))
+            }))
         }
         Err(err) => {
             let _ = shared.herdr.close_tab(&tab_id).await;
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
             store.chats.remove(&pane_id);
-            persist_store(&shared, &store);
+            persist_store(shared, &store);
             Err(ApiError::from(err))
         }
+    }
+}
+
+async fn add_team_agent(
+    State(shared): State<std::sync::Arc<Shared>>,
+    Path(team_id): Path<String>,
+    Json(req): Json<TeamAgentRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if req.is_master.unwrap_or(false) || req.master.unwrap_or(false) {
+        return Err(ApiError::bad_request(
+            "added agents join as team members; a team can only have one master",
+        ));
+    }
+    let team = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .teams
+            .get(&team_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("team {team_id} not found")))?
+    };
+    let value = add_team_agent_internal(
+        &shared,
+        team,
+        req,
+        TeamAgentCreateOptions::default(),
+    )
+    .await?;
+    Ok(Json(value))
+}
+
+/// Verify the caller is the current team master and that the team-management
+/// skill + spawn limit are enabled. Returns the sender and current spawned count.
+fn authenticate_team_manager(
+    shared: &Shared,
+    team: &TeamMeta,
+    from: Option<&str>,
+) -> Result<(TeamMemberInfo, usize), ApiError> {
+    let members = team_members(shared, &team.id);
+    let from_raw = from.unwrap_or("").trim();
+    if from_raw.is_empty() {
+        return Err(ApiError::bad_request("from is required"));
+    }
+    let sender = members
+        .iter()
+        .find(|m| m.agent_name.eq_ignore_ascii_case(from_raw) || m.pane_id == from_raw)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "team_sender_unknown",
+                format!("{from_raw} is not a member of this team"),
+            )
+        })?;
+    if sender.role != "master" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "team_manager_only",
+            "only the team master/leader can spawn or manage agents",
+        ));
+    }
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let master_skills = store
+        .chats
+        .get(&sender.pane_id)
+        .map(|m| m.skills.clone())
+        .unwrap_or_default();
+    if !team_management_enabled(team, &master_skills) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "team_management_disabled",
+            "enable the team-management skill and configure max_spawned_agents for this team",
+        ));
+    }
+    let spawned = team_spawned_count(&store, &team.id);
+    Ok((sender, spawned))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TeamSpawnRequest {
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(flatten)]
+    agent: TeamAgentRequest,
+}
+
+/// Spawn an extra member on behalf of the team master (agent-authenticated).
+async fn team_spawn_agent(
+    State(shared): State<std::sync::Arc<Shared>>,
+    headers: HeaderMap,
+    Json(req): Json<TeamSpawnRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let team = authenticate_team(&shared, &headers)?;
+    if req.agent.is_master.unwrap_or(false) || req.agent.master.unwrap_or(false) {
+        return Err(ApiError::bad_request(
+            "spawned agents join as team members; a team can only have one master",
+        ));
+    }
+    let (sender, spawned_before) =
+        authenticate_team_manager(&shared, &team, req.from.as_deref())?;
+    if spawned_before >= team.max_spawned_agents as usize {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "spawn_limit_reached",
+            format!(
+                "leader has already spawned {spawned_before} of {} allowed agents",
+                team.max_spawned_agents
+            ),
+        ));
+    }
+    let spawned_by = sender.agent_name.clone();
+    let max_spawned_agents = team.max_spawned_agents;
+    let team_id = team.id.clone();
+    let mut value = add_team_agent_internal(
+        &shared,
+        team,
+        req.agent,
+        TeamAgentCreateOptions {
+            spawned_by: Some(spawned_by.clone()),
+            inherit_team_defaults: true,
+        },
+    )
+    .await?;
+    let spawned_count = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        team_spawned_count(&store, &team_id)
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("spawned_by".into(), json!(spawned_by));
+        obj.insert("max_spawned_agents".into(), json!(max_spawned_agents));
+        obj.insert("spawned_count".into(), json!(spawned_count));
+        obj.insert(
+            "remaining_spawns".into(),
+            json!((max_spawned_agents as usize).saturating_sub(spawned_count)),
+        );
+    }
+    Ok(Json(value))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TeamAgentActionRequest {
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    action: String,
+}
+
+/// Interrupt, pause, stop, resume, or remove an agent that the leader spawned.
+async fn team_agent_action(
+    State(shared): State<std::sync::Arc<Shared>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    Json(req): Json<TeamAgentActionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let team = authenticate_team(&shared, &headers)?;
+    let (sender, _) = authenticate_team_manager(&shared, &team, req.from.as_deref())?;
+    let members = team_members(&shared, &team.id);
+    let target_member = members
+        .iter()
+        .find(|m| {
+            m.agent_name.eq_ignore_ascii_case(target.trim())
+                || m.title.eq_ignore_ascii_case(target.trim())
+                || m.pane_id == target.trim()
+        })
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("team member {target} not found")))?;
+    if target_member.pane_id == sender.pane_id || target_member.role == "master" {
+        return Err(ApiError::bad_request(
+            "the team master cannot manage itself with the agent-management tool",
+        ));
+    }
+    let target_meta = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.chats.get(&target_member.pane_id).cloned()
+    };
+    let spawned_by = target_meta.as_ref().and_then(|m| m.spawned_by.clone());
+    if spawned_by.is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "agent_not_manager_spawned",
+            "the leader can only manage agents it spawned through team_spawn_agent",
+        ));
+    }
+    let action = req.action.trim().to_ascii_lowercase();
+    let pane_id = target_member.pane_id.clone();
+    match action.as_str() {
+        "interrupt" => {
+            let result = shared
+                .herdr
+                .send_keys(&pane_id, vec!["esc".into()])
+                .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "action": "interrupt",
+                "team_id": team.id,
+                "team_name": team.name,
+                "chat_id": pane_id,
+                "agent_name": target_member.agent_name,
+                "title": target_member.title,
+                "result": result,
+            })))
+        }
+        "pause" => {
+            let result = shared
+                .herdr
+                .send_keys(&pane_id, vec!["esc".into()])
+                .await?;
+            set_chat_restore_state(&shared, &pane_id, "interrupted");
+            Ok(Json(json!({
+                "ok": true,
+                "action": "pause",
+                "team_id": team.id,
+                "team_name": team.name,
+                "chat_id": pane_id,
+                "agent_name": target_member.agent_name,
+                "title": target_member.title,
+                "result": result,
+            })))
+        }
+        "stop" | "cancel" => {
+            let first = shared
+                .herdr
+                .send_keys(&pane_id, vec!["esc".into()])
+                .await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let second = shared
+                .herdr
+                .send_keys(&pane_id, vec!["ctrl+c".into()])
+                .await
+                .unwrap_or(Value::Null);
+            set_chat_restore_state(&shared, &pane_id, "canceled");
+            Ok(Json(json!({
+                "ok": true,
+                "action": "stop",
+                "team_id": team.id,
+                "team_name": team.name,
+                "chat_id": pane_id,
+                "agent_name": target_member.agent_name,
+                "title": target_member.title,
+                "result": first,
+                "clear_result": second,
+            })))
+        }
+        "resume" | "start" => {
+            ensure_chat_not_limited(&shared, &pane_id)?;
+            let result = shared
+                .herdr
+                .prompt_agent(&pane_id, "Continue")
+                .await?;
+            set_chat_restore_state(&shared, &pane_id, "active");
+            Ok(Json(json!({
+                "ok": true,
+                "action": "resume",
+                "team_id": team.id,
+                "team_name": team.name,
+                "chat_id": pane_id,
+                "agent_name": target_member.agent_name,
+                "title": target_member.title,
+                "result": result,
+            })))
+        }
+        "remove" | "delete" => {
+            let mut value = remove_team_agent_impl(&shared, &team.id, &pane_id).await?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("action".into(), json!("remove"));
+                obj.insert("removed_agent_name".into(), json!(target_member.agent_name));
+                obj.insert("removed_title".into(), json!(target_member.title));
+            }
+            Ok(Json(value))
+        }
+        _ => Err(ApiError::bad_request(
+            "action must be interrupt, pause, stop, resume, or remove",
+        )),
     }
 }
 
@@ -4196,6 +4618,16 @@ async fn remove_team_agent(
     State(shared): State<std::sync::Arc<Shared>>,
     Path((team_id, chat_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
+    remove_team_agent_impl(&shared, &team_id, &chat_id)
+        .await
+        .map(Json)
+}
+
+async fn remove_team_agent_impl(
+    shared: &std::sync::Arc<Shared>,
+    team_id: &str,
+    chat_id: &str,
+) -> Result<Value, ApiError> {
     let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     if !view.connected {
         return Err(ApiError::new(
@@ -4208,7 +4640,7 @@ async fn remove_team_agent(
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         store
             .teams
-            .get(&team_id)
+            .get(team_id)
             .cloned()
             .ok_or_else(|| ApiError::not_found(format!("team {team_id} not found")))?
     };
@@ -4217,12 +4649,12 @@ async fn remove_team_agent(
         let count = store
             .chats
             .values()
-            .filter(|m| m.team_id.as_deref() == Some(team_id.as_str()))
+            .filter(|m| m.team_id.as_deref() == Some(team_id))
             .count();
         let is_member = store
             .chats
-            .get(&chat_id)
-            .map(|m| m.team_id.as_deref() == Some(team_id.as_str()))
+            .get(chat_id)
+            .map(|m| m.team_id.as_deref() == Some(team_id))
             .unwrap_or(false);
         (count, is_member)
     };
@@ -4236,7 +4668,7 @@ async fn remove_team_agent(
             "cannot remove the last agent from a team; close the chat instead",
         ));
     }
-    let view_chat = view.find_chat(&chat_id).cloned();
+    let view_chat = view.find_chat(chat_id).cloned();
     if let Some(view_chat) = &view_chat {
         let result = shared.herdr.close_tab(&view_chat.tab_id).await;
         if let Err(err) = result {
@@ -4251,17 +4683,17 @@ async fn remove_team_agent(
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(name) = store
             .chats
-            .get(&chat_id)
+            .get(chat_id)
             .and_then(|m| m.agent_name.as_deref())
         {
             remove_agent_skills(&shared.cfg.agent_skills_dir, name);
         }
     }
-    let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, &chat_id));
+    let _ = std::fs::remove_dir_all(chat_upload_dir(&shared.cfg, chat_id));
 
     let promoted = {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = store.chats.remove(&chat_id);
+        let removed = store.chats.remove(chat_id);
         let was_master = removed
             .as_ref()
             .and_then(|m| m.team_role.as_deref())
@@ -4269,16 +4701,16 @@ async fn remove_team_agent(
         let still_used = store
             .chats
             .values()
-            .any(|m| m.team_id.as_deref() == Some(team_id.as_str()));
+            .any(|m| m.team_id.as_deref() == Some(team_id));
         let promoted = if still_used && was_master {
-            promote_team_master(&mut store, &team_id, &chat_id)
+            promote_team_master(&mut store, team_id, chat_id)
         } else {
             None
         };
         if !still_used {
-            store.teams.remove(&team_id);
+            store.teams.remove(team_id);
         }
-        persist_store(&shared, &store);
+        persist_store(shared, &store);
         promoted
     };
 
@@ -4286,7 +4718,7 @@ async fn remove_team_agent(
         Some((pid, name)) => (Some(pid.clone()), Some(name.clone())),
         None => (None, None),
     };
-    Ok(Json(json!({
+    Ok(json!({
         "ok": true,
         "team_id": team_id,
         "team_name": team.name,
@@ -4300,7 +4732,7 @@ async fn remove_team_agent(
         })),
         "promoted_chat_id": promoted_chat_id,
         "promoted_agent_name": promoted_agent_name,
-    })))
+    }))
 }
 
 fn authenticate_team(shared: &Shared, headers: &HeaderMap) -> Result<TeamMeta, ApiError> {
@@ -4396,6 +4828,24 @@ async fn team_roster(
     let team = authenticate_team(&shared, &headers)?;
     let members = team_members(&shared, &team.id);
     let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let (spawned_metas, master_skills, spawned_count) = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spawned_metas = std::collections::HashMap::new();
+        for (pane_id, meta) in &store.chats {
+            if meta.team_id.as_deref() == Some(team.id.as_str()) {
+                spawned_metas.insert(pane_id.clone(), meta.spawned_by.clone());
+            }
+        }
+        let master_skills = members
+            .iter()
+            .find(|m| m.role == "master")
+            .and_then(|m| store.chats.get(&m.pane_id))
+            .map(|m| m.skills.clone())
+            .unwrap_or_default();
+        let spawned_count = team_spawned_count(&store, &team.id);
+        (spawned_metas, master_skills, spawned_count)
+    };
+    let management_enabled = team_management_enabled(&team, &master_skills);
     let agents: Vec<Value> = members
         .iter()
         .map(|m| {
@@ -4406,6 +4856,7 @@ async fn team_roster(
                 "role": m.role,
                 "is_master": m.role == "master",
                 "pane_id": m.pane_id,
+                "spawned_by": spawned_metas.get(&m.pane_id).cloned().flatten(),
                 "status": chat.map(|c| c.status.clone()).unwrap_or_else(|| "unknown".into()),
                 "status_label": chat.map(|c| c.status_label.clone()).unwrap_or_else(|| "Unknown".into()),
             })
@@ -4420,6 +4871,13 @@ async fn team_roster(
         "team_id": team.id,
         "team_name": team.name,
         "master_agent": master,
+        "management": {
+            "enabled": management_enabled,
+            "skill": TEAM_MANAGEMENT_SKILL_ID,
+            "max_spawned_agents": team.max_spawned_agents,
+            "spawned_count": spawned_count,
+            "remaining_spawns": (team.max_spawned_agents as usize).saturating_sub(spawned_count),
+        },
         "agents": agents,
     })))
 }
@@ -6230,6 +6688,7 @@ mod tests {
             execution_ms: 0,
             active_since: None,
             limit_hit: None,
+            spawned_by: None,
         }
     }
 
@@ -6392,6 +6851,56 @@ mod tests {
         let _ = std::fs::remove_file(a);
         let _ = std::fs::remove_file(b);
         let _ = std::fs::remove_file(c);
+    }
+
+    #[test]
+    fn team_management_requires_skill_and_positive_limit() {
+        let team = TeamMeta {
+            id: "t1".into(),
+            name: "Team".into(),
+            token: "tok".into(),
+            workspace_id: "w1".into(),
+            created_at: 0,
+            limits: ExecutionLimits::default(),
+            provider: None,
+            model: None,
+            model_options: ModelOptions::default(),
+            cwd: None,
+            prompt: None,
+            network: NetworkPolicy::default(),
+            skills: vec![TEAM_MANAGEMENT_SKILL_ID.into()],
+            allow_skill_tools: false,
+            max_spawned_agents: 2,
+        };
+        assert!(is_management_skill_id("team-management"));
+        assert!(is_management_skill_id("session/team-management"));
+        assert!(!is_management_skill_id("herdr"));
+        assert!(team_management_enabled(&team, &["team-management".into()]));
+        assert!(!team_management_enabled(&team, &["code-review".into()]));
+        let mut no_limit = team.clone();
+        no_limit.max_spawned_agents = 0;
+        assert!(!team_management_enabled(&no_limit, &["team-management".into()]));
+    }
+
+    #[test]
+    fn spawned_count_only_counts_live_team_spawned_agents() {
+        let mut store = Store::default();
+        let lead = team_chat("t1", "master", "lead", 100);
+        let mut spawned = team_chat("t1", "member", "helper", 200);
+        spawned.spawned_by = Some("lead".into());
+        let manual = team_chat("t1", "member", "reviewer", 300);
+        let mut other_team = team_chat("t2", "member", "outsider", 400);
+        other_team.spawned_by = Some("other-lead".into());
+        store.chats.insert("p1".into(), lead);
+        store.chats.insert("p2".into(), spawned);
+        store.chats.insert("p3".into(), manual);
+        store.chats.insert("p4".into(), other_team);
+        assert_eq!(team_spawned_count(&store, "t1"), 1);
+        assert_eq!(team_spawned_count(&store, "t2"), 1);
+        let mut lead_spawned = team_chat("t1", "master", "lead", 100);
+        lead_spawned.spawned_by = Some("someone".into());
+        store.chats.insert("p1".into(), lead_spawned);
+        assert_eq!(team_spawned_count(&store, "t1"), 2);
     }
 
     #[test]

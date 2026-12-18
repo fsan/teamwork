@@ -70,7 +70,8 @@
 - `./skills` is bind-mounted read-write at `/data/skills` in `app` only. Each skill is a directory
   with a `SKILL.md` file containing YAML frontmatter (`name`, `description`) and supporting
   files/scripts/binaries. The repo ships `herdr`, `code-review`, `systematic-debugging`,
-  `plan-first`, `web-access`, and `sqlite-coordination`. `herdr` does not mount `/data/skills` or
+  `plan-first`, `web-access`, `sqlite-coordination`, and `team-management` (leader-only dynamic
+  agent spawn/management tools). `herdr` does not mount `/data/skills` or
   `/data/session-skills`; it only sees the `agent-skills` volume at `/data/agent-skills` read-only.
 - `scan_skills` recursively parses `SKILL.md` frontmatter and returns `{id, name, description, path}`.
 - Pi is always launched with `--no-skills` plus one `--skill /data/agent-skills/<agent-name>/<skill>`

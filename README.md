@@ -161,7 +161,16 @@ planner; Settings overrides are stored in app state and take precedence.
   remaining member is promoted automatically if the master is removed). Each agent gets a team
   context prompt and Pi tools:
   - `team_message(to, text)` — send to a teammate name, `"master"`, or `"*"` broadcast.
-  - `team_roster()` — list the current members, roles, titles, and statuses.
+  - `team_roster()` — list the current members, roles, titles, statuses, who spawned each dynamic
+    agent, and the leader's spawn budget.
+  - `team_spawn_agent(...)` / `team_manage_agent(agent, action)` — available to the
+    **master/leader** only when the built-in **`team-management`** skill is enabled and the team's
+    **max spawned agents** (`max_spawned_agents`, set in the New/Edit team modal) is above zero.
+    The leader can spawn up to that many live extra members (they inherit team defaults, can override
+    title/prompt/model/skills, and count against the 16-member team cap) and can `interrupt` (Esc),
+    `pause`, `stop`/cancel (Esc+Ctrl+C), `resume`, or `remove` **only the agents it spawned**.
+    Removed spawned agents free a spawn slot; initial/manual members cannot be managed this way.
+    See `skills/team-management/SKILL.md` and the agent-authenticated `/api/team/agents` endpoints.
   Messages arrive in the target agent's conversation as `[Team message from <name>] ...` and trigger
   the target to run; replies are sent back with `team_message`.
 - **Conversation** — messages, thinking blocks, tool calls, tool results, token usage, model, and
@@ -286,8 +295,8 @@ so coordination uses the same supported Herdr path as user chat messages.
   `code-review`, `systematic-debugging`, `plan-first`, `web-access` (web fetching,
   search, reader/archive fallbacks, and egress-allowlist troubleshooting), and
   `sqlite-coordination` (shared SQLite task queue, inbox, artifacts, KV, and locks for multi-agent
-  coordination). Built-in skills are versioned and mounted read-only in `app`; do not add user
-  uploads there.
+  coordination), and `team-management` (leader-only dynamic agent spawning and control). Built-in
+  skills are versioned and mounted read-only in `app`; do not add user uploads there.
 - User-uploaded and JSON-created skills live in `USER_SKILLS_DIR` (`/data/user-skills`, bind-mounted
   from `./user-skills`, which is git-ignored and not versioned). `app` scans both
   `SKILLS_DIR` (`./skills`) and `USER_SKILLS_DIR` with `src/skills.rs` and exposes `GET /api/skills`

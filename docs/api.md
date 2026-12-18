@@ -307,6 +307,7 @@ Create a multi-agent session in one workspace. Body:
   "network": {"mode": "allowlist", "allow": ["github.com"]},
   "skills": ["code-review", "plan-first"],
   "allow_skill_tools": false,
+  "max_spawned_agents": 4,
   "limits": {
     "max_execution_secs": null,
     "max_input_tokens": null,
@@ -335,6 +336,11 @@ Create a multi-agent session in one workspace. Body:
   `allow_skill_tools` overrides it for that agent. Each agent gets its own runtime skill copy under
   `/data/agent-skills/<agent-name>/` with that agent's execution policy. The response includes
   `allow_skill_tools` per agent.
+- `max_spawned_agents` (0–16, default `0`) enables the built-in `team-management` skill for the
+  master/leader when greater than zero. The app ensures the skill is in the master's skill set and
+  also adds it to the team skill defaults. The leader can then spawn and manage up to that many live
+  extra agents via the agent-authenticated team-management endpoints below. Removing a spawned agent
+  frees a slot; the team-wide 16-member cap still applies.
 - `limits` is optional and off by default; when set it applies to **each agent** in the team
   (same fields and enforcement semantics as `POST /api/chats`). Newly added team agents inherit
   the team's limits.
@@ -396,8 +402,26 @@ upload scratch data, and deletes its `ChatMeta`, while the other team members ke
 These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clients send it in
 `X-Team-Token`. They are normally called by the `stormo-team.ts` Pi extension.
 
-- `GET /api/team/roster` → `{ok, team_id, team_name, master_agent, agents:[{agent_name, title,
-  role, is_master, pane_id, status, status_label}]}`.
+- `GET /api/team/roster` → `{ok, team_id, team_name, master_agent, management:{enabled, skill,
+  max_spawned_agents, spawned_count, remaining_spawns}, agents:[{agent_name, title, role, is_master,
+  pane_id, spawned_by, status, status_label}]}`. `spawned_by` is set only for agents created through
+  the leader management API.
+- `POST /api/team/agents` body `{"from":"lead","title":"Reviewer","agent_name":"reviewer",
+  "system_prompt":"...","provider?":"...","model?":"...","skills?":[...],"allow_skill_tools?":false}`
+  — spawn a new team member as the current master/leader (requires the `team-management` skill and
+  `max_spawned_agents > 0`). Omitted `skills`/`allow_skill_tools` inherit the team defaults; the new
+  agent inherits the team workspace, network policy, limits, and cwd, and starts in a new tab. Returns
+  `{ok, team_id, team_name, chat_id, pane_id, tab_id, agent_name, title, role, is_master,
+  spawned_by, skills, allow_skill_tools, limits, max_spawned_agents, spawned_count,
+  remaining_spawns, agent:{...}}`. Non-master callers get `403 team_manager_only`; disabled
+  management gets `403 team_management_disabled`; the cap returns `409 spawn_limit_reached`.
+- `POST /api/team/agents/{target}/action` body `{"from":"lead","action":"interrupt|pause|stop|resume|remove"}`
+  — manage one agent created by the leader (`target` is agent name, title, or chat/pane id). Only
+  agents with `spawned_by` set can be targeted (`403 agent_not_manager_spawned` otherwise), and the
+  current master cannot target itself. `interrupt` sends `Esc`; `pause` sends `Esc` and marks the
+  agent paused (`restore_state: "interrupted"`); `stop` sends `Esc` + `Ctrl+C` and marks it canceled;
+  `resume` sends `Continue` and marks it active; `remove` closes its tab/pane and deletes it (freeing
+  a spawn slot) using the same cleanup/response as `DELETE /api/teams/{id}/agents/{chat_id}`.
 - `POST /api/team/message` body `{"from":"lead","to":"helper","text":"..."}`:
   - `to`: teammate `agent_name` (or title/pane id), `"master"`, or `"*"` for all other members.
   - Delivers `[Team message from <from>]\n<text>` via Herdr `agent.prompt` to each target.
@@ -489,15 +513,18 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   `agent.prompt "Continue"` once Herdr restores the pane; manual resume remains available
   if the automatic attempt cannot complete.
 - `GET /api/teams/{id}` → `{team:{id, name, workspace_id, provider, model, cwd, prompt, network,
-  skills, allow_skill_tools, limits, master_agent, agents:[{chat_id, pane_id, agent_name, title,
-  role, is_master, provider, model, system_prompt, skills, allow_skill_tools, status,
-  status_label}]}}` —
+  skills, allow_skill_tools, limits, max_spawned_agents, management:{enabled, skill,
+  max_spawned_agents, spawned_count, remaining_spawns}, master_agent, agents:[{chat_id, pane_id,
+  agent_name, title, role, is_master, spawned_by, provider, model, system_prompt, skills,
+  allow_skill_tools, status, status_label}]}}` —
   full team configuration used to prefill `New team from this configuration` and `Edit settings`.
 - `PATCH /api/teams/{id}` body `{name?, provider?, model?, cwd?, prompt?, network?, skills?,
-  allow_skill_tools?, limits?, agents?:[{chat_id?, title?, agent_name?, system_prompt?,
-  is_master?, provider?, model?, skills?, allow_skill_tools?}]}` → updates team settings and existing
-  member settings/roles, returning `{ok, team_id, team}`. An empty `prompt` clears the saved task
-  description. Member rows are matched by `chat_id` (preferred), `agent_name`, or `title`.
+  allow_skill_tools?, max_spawned_agents?, limits?, agents?:[{chat_id?, title?, agent_name?,
+  system_prompt?, is_master?, provider?, model?, skills?, allow_skill_tools?}]}` → updates team
+  settings and existing member settings/roles, returning `{ok, team_id, team}`. An empty `prompt`
+  clears the saved task description. Member rows are matched by `chat_id` (preferred), `agent_name`,
+  or `title`. Setting `max_spawned_agents` above zero ensures the master has the `team-management`
+  skill; zero disables leader agent management.
 - `POST /api/teams/{id}/pause` → pauses every agent in the team (`Esc`).
 - `POST /api/teams/{id}/resume` → resumes the team's paused/stopped agents
   (`restore_state: "interrupted"`, or idle agents with a session; `agent.prompt "Continue"`).

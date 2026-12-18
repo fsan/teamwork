@@ -110,12 +110,14 @@
   `stormo-sandbox` (`docker/landlock-exec.c`), which applies a per-process Landlock filesystem
   allow-list plus a seccomp filter before exec'ing the real Pi binary. Agents can read/list the
   shared `/workspace` tree, and write/execute only inside their workspace cwd subtree (also allowing
-  the actual launch cwd if it is a different `/workspace` subdirectory, to tolerate stale roots). They also get
-  read/write access to their private `/data/agent-state/<agent>` directory (sessions/home/tmp,
-  copied models/settings/extensions), read access to their own runtime skill copy (execute only
-  when enabled), and read-only access to their own chat upload dir. Writes/execution in other
-  workspaces and all access to other agents' state/sessions/skill copies are denied by the kernel;
-  no extra container is required. Workspace sandbox roots are persisted in `Store.workspace_roots`
+  the actual launch cwd if it differs from the recorded root, including `/workspace` itself, to
+  tolerate stale roots). They also get read/write access to their private
+  `/data/agent-state/<agent>` directory (sessions/home/tmp, copied models/settings/extensions),
+  read access to their own runtime skill copy (execute only when enabled), read-only access to the
+  shared `/data/agent-skills` tree (diagnostics/metadata; other agents' scripts are not
+  executable), and read-only access to their own chat upload dir. Writes/execution in other
+  workspaces and all access to other agents' state/sessions are denied by the kernel; no extra
+  container is required. Workspace sandbox roots are persisted in `Store.workspace_roots`
   (the workspace cwd at creation) so later `cd` changes cannot widen them. The app's UI/API file
   endpoints remain unrestricted under `/workspace` so users can still manage files. This still only isolates
   cooperating agents: the Herdr control socket and `/proc` metadata remain reachable, and hostile

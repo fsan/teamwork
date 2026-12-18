@@ -575,9 +575,13 @@ containers are tiny Python scripts in `docker/`.
   - read/write its own private Pi state under `/data/agent-state/<agent>` (sessions, `HOME`,
     `TMPDIR`, `models.json`, settings, extensions),
   - read its own runtime skill copy under `/data/agent-skills/<agent>` (execute only when that
-    skill's tools are enabled), and read its own chat upload directory.
+    skill's tools are enabled), read the shared `/data/agent-skills` tree read-only (for
+    diagnostics/metadata; other agents' skill scripts are not executable), and read its own chat
+    upload directory.
   Other workspaces are read-only: writes and execution outside this agent's cwd subtree return
-  `EACCES`, as do other agents' private state, sessions, and runtime skill copies.
+  `EACCES`, as do other agents' private state and sessions. If Herdr launches an agent in a
+  directory other than its recorded root, that actual cwd is also made writable (including
+  `/workspace` itself) so stale workspace roots cannot wedge an agent.
   A team shares its team workspace root, so teammates can still collaborate on the same files, while
   a different workspace/team cannot modify them **as long as they use distinct cwd subtrees** (for
   example `/workspace/project-a` and `/workspace/project-b`). Workspaces that share the same cwd

@@ -75,7 +75,7 @@
 #define DEV_RIGHTS                                                          \
     (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
 
-#define STORMO_SANDBOX_VERSION "4"
+#define STORMO_SANDBOX_VERSION "5"
 
 static int verbose = 0;
 static FILE *diag_file = NULL;
@@ -204,13 +204,14 @@ static int apply_landlock(const char *root, const char *agent_dir,
         }
     }
 
-    // If Herdr launched the agent in a workspace subdirectory that differs from
+    // If Herdr launched the agent in a directory that differs from
     // STORMO_SANDBOX_ROOT (for example a stale root left over from a reused
-    // workspace id), also allow its actual working directory. This is still
-    // inside the mounted `/workspace` tree; `/workspace` itself stays read-only
-    // unless it is explicitly the configured root.
+    // workspace id), also allow its actual working directory. This self-heals
+    // launches where the configured root is stale; if the process really was
+    // launched in `/workspace` itself, that becomes writable so the agent can
+    // still do its work.
     if (cwd && *cwd && strcmp(cwd, root) != 0 &&
-        strcmp(cwd, "/workspace") != 0 && strncmp(cwd, "/workspace/", 11) == 0) {
+        (strcmp(cwd, "/workspace") == 0 || strncmp(cwd, "/workspace/", 11) == 0)) {
         if (add_path_rule(ruleset_fd, cwd,
                           write_dir | LANDLOCK_ACCESS_FS_EXECUTE, 1,
                           "rwx (cwd)") != 0) {
@@ -229,7 +230,10 @@ static int apply_landlock(const char *root, const char *agent_dir,
         }
     }
 
-    // Read-only access to this agent's runtime skill copy.
+    // Read-only access to this agent's runtime skill copy. Also expose the
+    // whole skill tree read-only so diagnostics like `ls /data/agent-skills`
+    // or inspecting a sibling skill copy work; execution remains limited to
+    // this agent's own skill dir (and only when skill tools are allowed).
     if (skill_dir && *skill_dir) {
         uint64_t skill_rights = READ_EXEC_RIGHTS;
         if (!skill_exec) {
@@ -237,6 +241,13 @@ static int apply_landlock(const char *root, const char *agent_dir,
         }
         if (add_path_rule(ruleset_fd, skill_dir, skill_rights, 1,
                           skill_exec ? "r-x" : "r--") != 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+        if (add_path_rule(ruleset_fd, "/data/agent-skills",
+                          LANDLOCK_ACCESS_FS_READ_FILE |
+                              LANDLOCK_ACCESS_FS_READ_DIR,
+                          1, "r-- (skill tree)") != 0) {
             close(ruleset_fd);
             return -1;
         }

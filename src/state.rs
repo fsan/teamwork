@@ -51,6 +51,57 @@ impl NetworkPolicy {
     }
 }
 
+/// Optional per-agent execution budgets. Every field is disabled when unset or
+/// zero, so limits are off by default.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ExecutionLimits {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "max_time_secs",
+        alias = "max_execution_time_secs"
+    )]
+    pub max_execution_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+}
+
+impl ExecutionLimits {
+    pub fn normalized(self) -> Self {
+        Self {
+            max_execution_secs: self
+                .max_execution_secs
+                .filter(|v| *v > 0)
+                .map(|v| v.min(365 * 24 * 60 * 60)),
+            max_input_tokens: self
+                .max_input_tokens
+                .filter(|v| *v > 0)
+                .map(|v| v.min(1_000_000_000)),
+            max_output_tokens: self
+                .max_output_tokens
+                .filter(|v| *v > 0)
+                .map(|v| v.min(1_000_000_000)),
+        }
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.max_execution_secs.is_none()
+            && self.max_input_tokens.is_none()
+            && self.max_output_tokens.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LimitHit {
+    /// "execution_time", "input_tokens", or "output_tokens"
+    pub kind: String,
+    pub limit: u64,
+    pub observed: u64,
+    pub triggered_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +169,18 @@ pub struct ChatMeta {
     /// "interrupted" (restore) or "canceled" (do not restore).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_state: Option<String>,
+    /// Optional execution budgets (all disabled by default).
+    #[serde(default)]
+    pub limits: ExecutionLimits,
+    /// Accumulated active execution time in milliseconds (while working/starting).
+    #[serde(default)]
+    pub execution_ms: u64,
+    /// Start of the currently open active execution interval, in unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_since: Option<u64>,
+    /// Set when a configured limit stopped this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_hit: Option<LimitHit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +191,9 @@ pub struct TeamMeta {
     pub workspace_id: String,
     #[serde(default)]
     pub created_at: u64,
+    /// Limits inherited by every agent in this team (disabled by default).
+    #[serde(default)]
+    pub limits: ExecutionLimits,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -183,6 +249,10 @@ impl Store {
             allow_skill_tools: false,
             attachment_groups: Vec::new(),
             restore_state: None,
+            limits: ExecutionLimits::default(),
+            execution_ms: 0,
+            active_since: None,
+            limit_hit: None,
         };
         self.chats.insert(pane_id.to_string(), meta);
         true
@@ -238,6 +308,13 @@ pub struct ChatView {
     pub skills: Vec<String>,
     pub allow_skill_tools: bool,
     pub restore_state: Option<String>,
+    pub limits: ExecutionLimits,
+    pub execution_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_since: Option<u64>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub limit_hit: Option<LimitHit>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -381,6 +458,7 @@ pub fn build_view(
         .map(|p| (p.pane_id.clone(), p))
         .collect();
 
+    let now = unix_ms();
     let mut chats: Vec<(usize, usize, usize, ChatView)> = Vec::new();
     for agent in &snapshot.agents {
         if agent.pane_id.is_empty() {
@@ -389,7 +467,7 @@ pub fn build_view(
         if store.ensure_chat(&agent.pane_id, cfg) {
             store_changed = true;
         }
-        let meta = store
+        let mut meta = store
             .chats
             .get(&agent.pane_id)
             .cloned()
@@ -400,7 +478,7 @@ pub fn build_view(
                     mode: cfg.default_network_policy.clone(),
                     allow: cfg.network_default_allow.clone(),
                 },
-                created_at: unix_ms(),
+                created_at: now,
                 token: uuid::Uuid::new_v4().simple().to_string(),
                 team_id: None,
                 team_role: None,
@@ -408,11 +486,16 @@ pub fn build_view(
                 allow_skill_tools: false,
                 attachment_groups: Vec::new(),
                 restore_state: None,
+                limits: ExecutionLimits::default(),
+                execution_ms: 0,
+                active_since: None,
+                limit_hit: None,
             });
-        let team = meta
+        let team_name = meta
             .team_id
             .as_deref()
-            .and_then(|id| store.teams.get(id));
+            .and_then(|id| store.teams.get(id))
+            .map(|t| t.name.clone());
         let workspace = workspace_by_id.get(&agent.workspace_id);
         let tab = tab_by_id.get(&agent.tab_id);
         let pane = pane_by_id.get(&agent.pane_id);
@@ -466,6 +549,16 @@ pub fn build_view(
 
         let status = normalize_status(&agent.agent_status, agent.launch_pending);
         let status_label = status_label(&status, &agent.state_labels);
+        let exec_before = (meta.execution_ms, meta.active_since);
+        track_execution_time(&mut meta, &status, now);
+        if (meta.execution_ms, meta.active_since) != exec_before {
+            if let Some(stored) = store.chats.get_mut(&agent.pane_id) {
+                stored.execution_ms = meta.execution_ms;
+                stored.active_since = meta.active_since;
+            }
+            store_changed = true;
+        }
+        let execution_ms = meta.execution_ms;
         let model = summary
             .model
             .clone()
@@ -514,11 +607,17 @@ pub fn build_view(
             network: meta.network.normalized(),
             has_session,
             team_id: meta.team_id.clone(),
-            team_name: team.map(|t| t.name.clone()),
+            team_name,
             team_role: meta.team_role.clone(),
             skills: meta.skills.clone(),
             allow_skill_tools: meta.allow_skill_tools,
             restore_state: meta.restore_state.clone(),
+            limits: meta.limits.clone().normalized(),
+            execution_ms,
+            active_since: meta.active_since,
+            input_tokens: summary.input_tokens,
+            output_tokens: summary.output_tokens,
+            limit_hit: meta.limit_hit.clone(),
         };
         let tab_number = tab.map(|t| t.number).unwrap_or(usize::MAX);
         let pane_order = pane_order_key(&agent.pane_id);
@@ -585,6 +684,25 @@ pub fn build_view(
         },
         store_changed,
     )
+}
+
+/// Count time spent actively executing (working or starting). Pauses, waiting
+/// for input, and idle time do not consume the budget. Returns true when the
+/// persisted tracking fields changed.
+pub fn track_execution_time(meta: &mut ChatMeta, status: &str, now: u64) -> bool {
+    let active = matches!(status, "working" | "starting");
+    match (active, meta.active_since) {
+        (true, None) => {
+            meta.active_since = Some(now);
+            true
+        }
+        (false, Some(since)) => {
+            meta.execution_ms = meta.execution_ms.saturating_add(now.saturating_sub(since));
+            meta.active_since = None;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn session_summary_revision(summary: &SessionSummary, path: Option<&str>) -> String {

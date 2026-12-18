@@ -30,7 +30,7 @@ use crate::skill_upload::{build_template_zip, create_library_skill, store_upload
 use crate::skills::{scan_skills, search_skills, SkillInfo};
 use crate::state::{
     unix_ms, write_policy_file, AgentTemplate, AttachmentFile, AttachmentGroup,
-    ChatMeta, ChatView, NetworkPolicy, Store, TeamMeta, WorkspaceView,
+    ChatMeta, ChatView, ExecutionLimits, LimitHit, NetworkPolicy, Store, TeamMeta, WorkspaceView,
 };
 use crate::usage::{iso8601_from_ms, parse_usage_events};
 use crate::Shared;
@@ -1600,6 +1600,8 @@ struct CreateChatRequest {
     network_policy: Option<String>,
     #[serde(default)]
     network_allow: Option<Vec<String>>,
+    #[serde(default)]
+    limits: Option<ExecutionLimits>,
 }
 
 async fn create_chat(
@@ -1668,6 +1670,7 @@ async fn create_chat(
     let selected_skills = resolve_skill_selection(&cfg, req.skills.clone())?;
     let skill_ids: Vec<String> = selected_skills.iter().map(|s| s.id.clone()).collect();
     let allow_skill_tools = req.allow_skill_tools.unwrap_or(false);
+    let limits = req.limits.unwrap_or_default().normalized();
     let mut prepared_skills = PreparedAgentSkills::prepare(
         &cfg.agent_skills_dir,
         &agent_name,
@@ -1837,6 +1840,10 @@ async fn create_chat(
                 allow_skill_tools,
                 attachment_groups: Vec::new(),
                 restore_state: Some("active".into()),
+                limits: limits.clone(),
+                execution_ms: 0,
+                active_since: None,
+                limit_hit: None,
             },
         );
         store.save(&shared.cfg.data_dir.join("state.json"));
@@ -1861,6 +1868,7 @@ async fn create_chat(
                 "network": network,
                 "skills": skill_ids,
                 "allow_skill_tools": allow_skill_tools,
+                "limits": limits,
             })))
         }
         Err(err) => {
@@ -2322,6 +2330,8 @@ struct CreateTeamRequest {
     #[serde(default)]
     allow_skill_tools: Option<bool>,
     #[serde(default)]
+    limits: Option<ExecutionLimits>,
+    #[serde(default)]
     agents: Vec<TeamAgentRequest>,
 }
 
@@ -2495,6 +2505,7 @@ async fn list_teams(
             "name": team.name,
             "workspace_id": team.workspace_id,
             "created_at": team.created_at,
+            "limits": team.limits.clone().normalized(),
             "master_agent": master,
             "agents": agents,
         }));
@@ -2544,6 +2555,7 @@ async fn create_team(
         master_flags[0] = true;
     }
     let master_idx = master_flags.iter().position(|v| *v).unwrap_or(0);
+    let limits = req.limits.clone().unwrap_or_default().normalized();
 
     let team_name = {
         let raw = req
@@ -2804,6 +2816,7 @@ async fn create_team(
                 token: team_token.clone(),
                 workspace_id: workspace_id.clone(),
                 created_at: unix_ms(),
+                limits: limits.clone(),
             },
         );
         for (idx, (pane_id, _)) in created_tabs.iter().enumerate() {
@@ -2822,6 +2835,10 @@ async fn create_team(
                     allow_skill_tools: agent.allow_skill_tools,
                     attachment_groups: Vec::new(),
                     restore_state: Some("active".into()),
+                    limits: limits.clone(),
+                    execution_ms: 0,
+                    active_since: None,
+                    limit_hit: None,
                 },
             );
         }
@@ -2876,6 +2893,7 @@ async fn create_team(
         "master_agent": master_name,
         "agents": started,
         "network": network,
+        "limits": limits,
     })))
 }
 
@@ -3104,6 +3122,10 @@ async fn add_team_agent(
                 allow_skill_tools: planned.allow_skill_tools,
                 attachment_groups: Vec::new(),
                 restore_state: Some("active".into()),
+                limits: team.limits.clone().normalized(),
+                execution_ms: 0,
+                active_since: None,
+                limit_hit: None,
             },
         );
         store.save(&shared.cfg.data_dir.join("state.json"));
@@ -3132,6 +3154,7 @@ async fn add_team_agent(
                 "is_master": is_master,
                 "skills": skills,
                 "allow_skill_tools": planned.allow_skill_tools,
+                "limits": team.limits.clone().normalized(),
                 "agent": {
                     "chat_id": pane_id,
                     "pane_id": pane_id,
@@ -3464,6 +3487,23 @@ async fn team_message(
             continue;
         }
         let formatted = format!("[Team message from {}]\n{}", sender.agent_name, text);
+        let target_hit = {
+            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .chats
+                .get(&target.pane_id)
+                .and_then(|m| m.limit_hit.clone())
+        };
+        if let Some(hit) = target_hit {
+            delivered.push(json!({
+                "to": target.agent_name,
+                "pane_id": target.pane_id,
+                "ok": false,
+                "code": "limit_reached",
+                "error": limit_reached_error(&hit).message,
+            }));
+            continue;
+        }
         match shared.herdr.prompt_agent(&target.pane_id, &formatted).await {
             Ok(_) => delivered.push(json!({
                 "to": target.agent_name,
@@ -3846,6 +3886,7 @@ async fn send_message(
         )));
     }
     let chat = get_chat(&shared, &id)?;
+    ensure_chat_not_limited(&shared, &id)?;
     if chat.agent_name.is_none() && chat.agent_kind.is_none() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -4580,12 +4621,35 @@ async fn resume_chat(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let chat = get_chat(&shared, &id)?;
+    ensure_chat_not_limited(&shared, &id)?;
     let result = shared
         .herdr
         .prompt_agent(&chat.pane_id, "Continue")
         .await?;
     set_chat_restore_state(&shared, &id, "active");
     Ok(Json(json!({"ok": true, "action": "resume", "result": result})))
+}
+
+fn limit_reached_error(hit: &LimitHit) -> ApiError {
+    let what = match hit.kind.as_str() {
+        "execution_time" => format!("max execution time ({}s)", hit.limit),
+        "input_tokens" => format!("max input tokens ({})", hit.limit),
+        "output_tokens" => format!("max output tokens ({})", hit.limit),
+        other => format!("{other} limit ({})", hit.limit),
+    };
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "limit_reached",
+        format!("agent stopped: {what} reached (observed {})", hit.observed),
+    )
+}
+
+fn ensure_chat_not_limited(shared: &Shared, id: &str) -> Result<(), ApiError> {
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = store.chats.get(id).and_then(|m| m.limit_hit.as_ref()) {
+        return Err(limit_reached_error(hit));
+    }
+    Ok(())
 }
 
 fn get_team_chats(shared: &Shared, team_id: &str) -> Result<Vec<ChatView>, ApiError> {
@@ -4978,6 +5042,10 @@ mod tests {
             allow_skill_tools: false,
             attachment_groups: Vec::new(),
             restore_state: None,
+            limits: ExecutionLimits::default(),
+            execution_ms: 0,
+            active_since: None,
+            limit_hit: None,
         }
     }
 

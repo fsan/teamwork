@@ -90,6 +90,9 @@
     ntSkillSave: $('ntSkillSave'),
     ntSkillUploadStatus: $('ntSkillUploadStatus'),
     ntAllowSkillTools: $('ntAllowSkillTools'),
+    ntMaxExecutionSecs: $('ntMaxExecutionSecs'),
+    ntMaxInputTokens: $('ntMaxInputTokens'),
+    ntMaxOutputTokens: $('ntMaxOutputTokens'),
     ntAddAgent: $('ntAddAgent'),
     ntAddCount: $('ntAddCount'),
     ntMemberCount: $('ntMemberCount'),
@@ -130,6 +133,9 @@
     ncSkillSave: $('ncSkillSave'),
     ncSkillUploadStatus: $('ncSkillUploadStatus'),
     ncAllowSkillTools: $('ncAllowSkillTools'),
+    ncMaxExecutionSecs: $('ncMaxExecutionSecs'),
+    ncMaxInputTokens: $('ncMaxInputTokens'),
+    ncMaxOutputTokens: $('ncMaxOutputTokens'),
     ncAgentName: $('ncAgentName'),
     ncSystemPrompt: $('ncSystemPrompt'),
     ncSubmit: $('ncSubmit'),
@@ -728,6 +734,65 @@
 
   function statusText(chat) {
     return chat.status_label || chat.status || 'unknown';
+  }
+
+  function parseLimitValue(raw) {
+    const value = String(raw ?? '').trim();
+    if (!value) return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return Math.floor(num);
+  }
+
+  function collectLimits(prefix) {
+    return {
+      max_execution_secs: parseLimitValue(els[`${prefix}MaxExecutionSecs`]?.value),
+      max_input_tokens: parseLimitValue(els[`${prefix}MaxInputTokens`]?.value),
+      max_output_tokens: parseLimitValue(els[`${prefix}MaxOutputTokens`]?.value),
+    };
+  }
+
+  function applyLimitsToForm(prefix, limits) {
+    const data = limits && typeof limits === 'object' ? limits : {};
+    const set = (suffix, value) => {
+      const input = els[`${prefix}${suffix}`];
+      if (input) input.value = value ? String(value) : '';
+    };
+    set('MaxExecutionSecs', data.max_execution_secs);
+    set('MaxInputTokens', data.max_input_tokens);
+    set('MaxOutputTokens', data.max_output_tokens);
+  }
+
+  function formatDuration(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (total >= 3600 && total % 3600 === 0) return `${total / 3600}h`;
+    if (total >= 60 && total % 60 === 0) return `${total / 60}m`;
+    return `${total}s`;
+  }
+
+  function limitsLabel(limits) {
+    if (!limits || typeof limits !== 'object') return '';
+    const parts = [];
+    if (limits.max_execution_secs) parts.push(`⏱ ${formatDuration(limits.max_execution_secs)}`);
+    if (limits.max_input_tokens) parts.push(`↑ ${Number(limits.max_input_tokens).toLocaleString()}`);
+    if (limits.max_output_tokens) parts.push(`↓ ${Number(limits.max_output_tokens).toLocaleString()}`);
+    return parts.length ? `Limits: ${parts.join(' · ')}` : '';
+  }
+
+  function limitHitText(hit) {
+    if (!hit) return '';
+    const limit = Number(hit.limit) || 0;
+    const observed = Number(hit.observed) || 0;
+    if (hit.kind === 'execution_time') {
+      return `Agent stopped: max execution time reached (${formatDuration(observed)} of ${formatDuration(limit)}).`;
+    }
+    if (hit.kind === 'input_tokens') {
+      return `Agent stopped: max input tokens reached (${observed.toLocaleString()} of ${limit.toLocaleString()}).`;
+    }
+    if (hit.kind === 'output_tokens') {
+      return `Agent stopped: max output tokens reached (${observed.toLocaleString()} of ${limit.toLocaleString()}).`;
+    }
+    return 'Agent stopped: an execution limit was reached.';
   }
 
   function initials(title) {
@@ -1806,6 +1871,7 @@
       chat.model,
       chat.skills?.length ? `🧩 ${chat.skills.map(skillLabel).join(', ')}` : null,
       chat.skills?.length ? `🔧 Skill tools ${chat.allow_skill_tools ? 'allowed' : 'blocked'}` : null,
+      limitsLabel(chat.limits) || null,
     ].filter(Boolean);
     els.chatMeta.textContent = metaParts.join(' · ');
     els.chatMeta.title = metaParts.join(' · ');
@@ -1828,31 +1894,44 @@
     netBtn.textContent = `${networkIcon(chat.network)} Network`;
     netBtn.title = `Internet access: ${networkLabel(chat.network)} (click to configure)`;
 
-    if (chat.status === 'blocked') {
+    if (chat.limit_hit) {
+      els.chatBanner.textContent = limitHitText(chat.limit_hit);
+      els.chatBanner.classList.add('limit');
+      els.chatBanner.classList.remove('hidden');
+      els.keyBar.classList.add('hidden');
+    } else if (chat.status === 'blocked') {
       els.chatBanner.textContent = 'This agent is waiting for input. Use the quick keys below or open the terminal to see the prompt.';
+      els.chatBanner.classList.remove('limit');
       els.chatBanner.classList.remove('hidden');
       els.keyBar.classList.remove('hidden');
     } else if (!state.connected) {
       els.chatBanner.textContent = state.error || 'Herdr is not connected.';
+      els.chatBanner.classList.remove('limit');
       els.chatBanner.classList.remove('hidden');
       els.keyBar.classList.add('hidden');
     } else {
+      els.chatBanner.classList.remove('limit');
       els.chatBanner.classList.add('hidden');
       els.keyBar.classList.add('hidden');
     }
 
     const isWorking = chat.status === 'working' || chat.status === 'starting';
-    els.pauseBtn.classList.toggle('hidden', !isWorking);
+    const isLimited = Boolean(chat.limit_hit);
+    els.pauseBtn.classList.toggle('hidden', !isWorking || isLimited);
     els.cancelBtn.classList.toggle('hidden', !isWorking);
-    els.messageInput.placeholder = chat.status === 'blocked'
-      ? 'Type a reply or use the keys above…'
+    els.messageInput.placeholder = isLimited
+      ? 'Execution limit reached — this agent is stopped.'
+      : chat.status === 'blocked'
+        ? 'Type a reply or use the keys above…'
+        : isWorking
+          ? 'Queue guidance while the agent is working…'
+          : 'Write a message…';
+    els.composerHint.textContent = isLimited
+      ? 'Limit reached · sending new messages is disabled'
       : isWorking
-        ? 'Queue guidance while the agent is working…'
-        : 'Write a message…';
-    els.composerHint.textContent = isWorking
-      ? 'Agent is working · messages are queued/steer · Enter to send'
-      : 'Enter to send · Shift+Enter for a new line';
-    els.sendBtn.disabled = !state.connected;
+        ? 'Agent is working · messages are queued/steer · Enter to send'
+        : 'Enter to send · Shift+Enter for a new line';
+    els.sendBtn.disabled = !state.connected || isLimited;
     els.sendBtn.title = isWorking ? 'Queue / steer message (Enter)' : 'Send (Enter)';
   }
 
@@ -2146,6 +2225,7 @@
             <span class="role-badge ${isMaster ? 'master' : ''}">${isMaster ? 'MASTER' : 'member'}</span>
             ${m.skills?.length ? `<span class="skill-badge" title="Skills: ${escapeHtml(m.skills.join(', '))}">🧩 ${escapeHtml(m.skills.map(skillLabel).join(', '))}</span>` : ''}
             ${m.skills?.length ? `<span class="tool-policy-badge ${m.allow_skill_tools ? 'allowed' : ''}" title="Skill tool execution ${m.allow_skill_tools ? 'allowed' : 'blocked'} for this agent">🔧 ${m.allow_skill_tools ? 'tools allowed' : 'tools blocked'}</span>` : ''}
+            ${m.limit_hit ? `<span class="limit-badge" title="${escapeHtml(limitHitText(m.limit_hit))}">limit reached</span>` : ''}
           </div>
           <div class="team-pane-meta">
             <span class="status-pill small ${escapeHtml(m.status || 'unknown')}">${escapeHtml(status)}</span>
@@ -2349,6 +2429,10 @@
   async function sendMessage(text) {
     const chat = selectedChat();
     if (!chat) return;
+    if (chat.limit_hit) {
+      toast(limitHitText(chat.limit_hit), 'error');
+      return;
+    }
     const body = String(text ?? '').trim();
     const attachments = pendingAttachments.slice();
     if (!body && !attachments.length) return;
@@ -2382,7 +2466,7 @@
         toast(err.message, 'error');
       }
     } finally {
-      els.sendBtn.disabled = !state.connected;
+      els.sendBtn.disabled = !state.connected || Boolean(selectedChat()?.limit_hit);
       els.messageInput.focus();
     }
   }
@@ -3122,6 +3206,7 @@
     els.ncWorkspaceLabelWrap.classList.toggle('hidden', Boolean(firstExisting));
     els.ncWorkspaceLabel.value = '';
     els.ncAllowSkillTools.checked = false;
+    applyLimitsToForm('nc', null);
     populateModelInputs();
     populateTemplateSelect(els.ncTemplateSelect, 'chat');
     els.ncTemplateSelect.value = '';
@@ -3176,6 +3261,7 @@
       system_prompt: els.ncSystemPrompt.value.trim() || null,
       skills: selectedSkillIds(els.ncSkills),
       allow_skill_tools: Boolean(els.ncAllowSkillTools?.checked),
+      limits: collectLimits('nc'),
       network: {
         mode: els.ncNetworkPolicy.value,
         allow,
@@ -3315,6 +3401,7 @@
     els.ntWorkspaceLabelWrap.classList.toggle('hidden', Boolean(firstExisting));
     els.ntWorkspaceLabel.value = '';
     els.ntAllowSkillTools.checked = false;
+    applyLimitsToForm('nt', null);
     populateModelInputs();
     populateTemplateSelect(els.ntTemplateSelect, 'team');
     els.ntTemplateSelect.value = '';
@@ -3561,6 +3648,7 @@
       },
       skills: selectedSkillIds(els.ntSkills),
       allow_skill_tools: Boolean(els.ntAllowSkillTools?.checked),
+      limits: collectLimits('nt'),
       agents,
     };
     els.ntSubmit.disabled = true;
@@ -3893,6 +3981,7 @@
       system_prompt: els.ncSystemPrompt.value.trim() || null,
       skills: selectedSkillIds(els.ncSkills),
       allow_skill_tools: Boolean(els.ncAllowSkillTools?.checked),
+      limits: collectLimits('nc'),
       network: {
         mode: els.ncNetworkPolicy.value || 'allowlist',
         allow: splitListInput(els.ncAllow.value),
@@ -3909,6 +3998,7 @@
     if (typeof d.agent_name === 'string') els.ncAgentName.value = d.agent_name;
     if (typeof d.system_prompt === 'string') els.ncSystemPrompt.value = d.system_prompt;
     if (typeof d.allow_skill_tools === 'boolean' && els.ncAllowSkillTools) els.ncAllowSkillTools.checked = d.allow_skill_tools;
+    applyLimitsToForm('nc', d.limits);
     if (d.network && typeof d.network === 'object') {
       els.ncNetworkPolicy.value = d.network.mode || 'allowlist';
       els.ncAllow.value = (Array.isArray(d.network.allow) ? d.network.allow : []).join('\n');
@@ -3935,6 +4025,7 @@
       },
       skills: selectedSkillIds(els.ntSkills),
       allow_skill_tools: Boolean(els.ntAllowSkillTools?.checked),
+      limits: collectLimits('nt'),
       agents,
     };
   }
@@ -3946,6 +4037,7 @@
     if (typeof d.provider === 'string') els.ntProvider.value = d.provider;
     if (typeof d.model === 'string') els.ntModel.value = d.model;
     if (typeof d.allow_skill_tools === 'boolean' && els.ntAllowSkillTools) els.ntAllowSkillTools.checked = d.allow_skill_tools;
+    applyLimitsToForm('nt', d.limits);
     if (d.network && typeof d.network === 'object') {
       els.ntNetworkPolicy.value = d.network.mode || 'allowlist';
       els.ntAllow.value = (Array.isArray(d.network.allow) ? d.network.allow : []).join('\n');

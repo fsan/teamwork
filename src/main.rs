@@ -21,7 +21,10 @@ use tracing::info;
 use crate::config::Config;
 use crate::herdr::HerdrClient;
 use crate::pi_session::SessionCache;
-use crate::state::{build_view, write_policy_file, AppView, Store};
+use crate::skill_tools::set_restore_state;
+use crate::state::{
+    build_view, unix_ms, write_policy_file, AppView, ChatView, ExecutionLimits, LimitHit, Store,
+};
 
 pub struct Shared {
     pub cfg: Config,
@@ -116,6 +119,8 @@ async fn poll_loop(shared: Arc<Shared>) {
             Err(err) => AppView::disconnected(&shared.cfg, err.to_string()),
         };
 
+        enforce_execution_limits(&shared, &next_view).await;
+
         let changed = {
             let mut current = shared.view.write().unwrap_or_else(|e| e.into_inner());
             let same = views_equal(&current, &next_view);
@@ -136,6 +141,127 @@ fn views_equal(a: &AppView, b: &AppView) -> bool {
         && a.network_backend == b.network_backend
         && a.workspaces == b.workspaces
         && a.chats == b.chats
+}
+
+fn exceeded_limit(limits: &ExecutionLimits, chat: &ChatView, now: u64) -> Option<LimitHit> {
+    let limits = limits.clone().normalized();
+    let execution_ms = chat.execution_ms.saturating_add(
+        chat.active_since
+            .map(|since| now.saturating_sub(since))
+            .unwrap_or(0),
+    );
+    if let Some(secs) = limits.max_execution_secs {
+        let limit_ms = secs.saturating_mul(1000);
+        if execution_ms >= limit_ms {
+            return Some(LimitHit {
+                kind: "execution_time".into(),
+                limit: secs,
+                observed: execution_ms.saturating_add(999) / 1000,
+                triggered_at: now,
+            });
+        }
+    }
+    if let Some(max) = limits.max_input_tokens {
+        if chat.input_tokens >= max {
+            return Some(LimitHit {
+                kind: "input_tokens".into(),
+                limit: max,
+                observed: chat.input_tokens,
+                triggered_at: now,
+            });
+        }
+    }
+    if let Some(max) = limits.max_output_tokens {
+        if chat.output_tokens >= max {
+            return Some(LimitHit {
+                kind: "output_tokens".into(),
+                limit: max,
+                observed: chat.output_tokens,
+                triggered_at: now,
+            });
+        }
+    }
+    None
+}
+
+async fn enforce_execution_limits(shared: &Arc<Shared>, view: &AppView) {
+    if !view.connected {
+        return;
+    }
+    let now = unix_ms();
+    let mut hits: Vec<(String, String, LimitHit, bool)> = Vec::new();
+    {
+        let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for chat in &view.chats {
+            if chat.limit_hit.is_some() {
+                continue;
+            }
+            let Some(hit) = exceeded_limit(&chat.limits, chat, now) else {
+                continue;
+            };
+            if let Some(meta) = store.chats.get_mut(&chat.id) {
+                if meta.limit_hit.is_some() {
+                    continue;
+                }
+                meta.limit_hit = Some(hit.clone());
+                meta.restore_state = Some("canceled".into());
+                if let Some(since) = meta.active_since.take() {
+                    meta.execution_ms = meta
+                        .execution_ms
+                        .saturating_add(now.saturating_sub(since));
+                }
+                let needs_interrupt = matches!(
+                    chat.status.as_str(),
+                    "working" | "starting" | "blocked"
+                );
+                hits.push((
+                    chat.id.clone(),
+                    chat.agent_name.clone().unwrap_or_default(),
+                    hit,
+                    needs_interrupt,
+                ));
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let path = shared.cfg.data_dir.join("state.json");
+        store.save(&path);
+    }
+
+    let mut to_interrupt: Vec<String> = Vec::new();
+    for (chat_id, agent_name, hit, needs_interrupt) in &hits {
+        info!(
+            chat_id = %chat_id,
+            kind = %hit.kind,
+            limit = hit.limit,
+            observed = hit.observed,
+            "execution limit reached; stopping agent"
+        );
+        if !agent_name.is_empty() {
+            let _ = set_restore_state(&shared.cfg.agent_skills_dir, agent_name, "canceled");
+        }
+        if *needs_interrupt {
+            to_interrupt.push(chat_id.clone());
+        }
+    }
+    for chat_id in &to_interrupt {
+        let _ = shared
+            .herdr
+            .send_keys(chat_id, vec!["esc".into()])
+            .await;
+    }
+    if !to_interrupt.is_empty() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        for chat_id in &to_interrupt {
+            let _ = shared
+                .herdr
+                .send_keys(chat_id, vec!["ctrl+c".into()])
+                .await;
+        }
+    }
 }
 
 async fn shutdown_signal() {

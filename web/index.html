@@ -211,6 +211,24 @@
             <textarea id="ntAllow" rows="2" placeholder="github.com, npmjs.org, pypi.org"></textarea>
           </label>
         </div>
+        <div class="field limits-field">
+          <span>Execution limits <span class="muted">(optional, applies to each agent; leave blank for unlimited)</span></span>
+          <div class="field-row limits-row">
+            <label class="field">
+              <span>Max execution time (seconds)</span>
+              <input id="ntMaxExecutionSecs" type="number" min="1" step="1" placeholder="Unlimited" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Max input tokens</span>
+              <input id="ntMaxInputTokens" type="number" min="1" step="1" placeholder="Unlimited" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Max output tokens</span>
+              <input id="ntMaxOutputTokens" type="number" min="1" step="1" placeholder="Unlimited" autocomplete="off">
+            </label>
+          </div>
+          <span class="help">All limits are off by default. When a limit is reached the agent is stopped and cannot be resumed.</span>
+        </div>
         <div class="field skills-field">
           <div class="skills-field-head">
             <span>Skills <span class="muted">(applies to all agents in this team)</span></span>
@@ -365,6 +383,24 @@
             <span>Allowed hosts (one per line or comma separated)</span>
             <textarea id="ncAllow" rows="2" placeholder="github.com, npmjs.org, pypi.org"></textarea>
           </label>
+        </div>
+        <div class="field limits-field">
+          <span>Execution limits <span class="muted">(optional; leave blank for unlimited)</span></span>
+          <div class="field-row limits-row">
+            <label class="field">
+              <span>Max execution time (seconds)</span>
+              <input id="ncMaxExecutionSecs" type="number" min="1" step="1" placeholder="Unlimited" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Max input tokens</span>
+              <input id="ncMaxInputTokens" type="number" min="1" step="1" placeholder="Unlimited" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Max output tokens</span>
+              <input id="ncMaxOutputTokens" type="number" min="1" step="1" placeholder="Unlimited" autocomplete="off">
+            </label>
+          </div>
+          <span class="help">All limits are off by default. When a limit is reached the agent is stopped and cannot be resumed.</span>
         </div>
         <div class="field skills-field">
           <div class="skills-field-head">

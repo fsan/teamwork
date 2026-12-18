@@ -188,6 +188,17 @@ The sidebar workspace header supports right-click and an explicit `⋯` context 
 - **Delete** calls Herdr `workspace.close` (with `close_group` fallback) and cleans up chat/team
   metadata, egress tokens, and archive entries.
 
+## Execution limits
+
+Chats and teams can carry an optional `ExecutionLimits` object (`max_execution_secs`,
+`max_input_tokens`, `max_output_tokens`), all unset/off by default. `ChatMeta` accumulates active
+`execution_ms` whenever the poller observes status `working`/`starting` (pausing, blocked input and
+idle time do not count), and `src/pi_session.rs` accumulates `input_tokens`/`output_tokens` from Pi
+assistant `usage` records as it tails the JSONL session. The 400 ms poller checks limits for every
+connected chat and, on a hit, records `limit_hit`, marks `restore_state: "canceled"`, interrupts
+the pane with Esc + Ctrl+C, and blocks subsequent prompts, resumes, and team messages. Team limits
+are stored on `TeamMeta` and copied to every member's `ChatMeta` (including later additions).
+
 ## Pause / cancel / keys
 
 Pi's keybindings define `escape` as interrupt (`app.interrupt`) and `ctrl+c` as clear/exit

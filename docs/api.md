@@ -105,9 +105,10 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   Saving an existing `(kind, name)` case-insensitively updates its `data` and `updated_at` in place;
   otherwise a new `tpl_<uuid>` is created. Returns `{ok, template}`.
   - Chat template `data` (stored by the UI): `title, cwd, provider, model, agent_name,
-    system_prompt, skills, allow_skill_tools, network:{mode, allow}`.
+    system_prompt, skills, allow_skill_tools, network:{mode, allow}, limits:{max_execution_secs,
+    max_input_tokens, max_output_tokens}`.
   - Team template `data`: `name, cwd, provider, model, network, skills, allow_skill_tools,
-    agents:[{title, agent_name, system_prompt, is_master}]`.
+    limits:{...}, agents:[{title, agent_name, system_prompt, is_master}]`.
 - `DELETE /api/templates/{id}` → deletes a template and returns `{ok, id}`; `404` if not found.
 - `GET /api/workspaces` → `{workspaces: WorkspaceView[]}`. Each workspace includes `archived: bool`.
 - `GET /api/workspaces/{id}/usage?from_ms=&to_ms=&bucket_ms=` → workspace token analytics:
@@ -186,7 +187,12 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
   "system_prompt": "You are terse.",
   "skills": ["code-review", "plan-first"],
   "allow_skill_tools": false,
-  "network": { "mode": "allowlist", "allow": ["github.com"] }
+  "network": { "mode": "allowlist", "allow": ["github.com"] },
+  "limits": {
+    "max_execution_secs": null,
+    "max_input_tokens": null,
+    "max_output_tokens": null
+  }
 }
 ```
 
@@ -208,9 +214,16 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
   executable bits are kept (and applied to ELF/`#!` files when the archive lacked modes). See
   [Skill tool execution policy](#skill-tool-execution-policy).
 - `network` may be omitted; then `network_policy`/`network_allow` or server defaults are used.
+- `limits` is optional and off by default: `max_execution_secs` (active execution time while
+  working/starting; idle, paused, and blocked time do not count), `max_input_tokens`, and
+  `max_output_tokens` (cumulative Pi usage records). Null, omitted, or `0` disables a field.
+  When a limit is reached the app interrupts the agent, marks `limit_hit` (`{kind, limit,
+  observed, triggered_at}`), sets `restore_state: "canceled"`, and rejects further messages,
+  resumes, and team messages with `409 limit_reached`.
 - Returns `{ok, chat_id, workspace_id, tab_id, agent_name, title, created_workspace, network,
-  skills, allow_skill_tools}`. `chat_id` is the Herdr pane id. Chat objects from `/api/state` also
-  include `skills` (selected skill ids) and `allow_skill_tools`.
+  skills, allow_skill_tools, limits}`. `chat_id` is the Herdr pane id. Chat objects from
+  `/api/state` also include `skills`, `allow_skill_tools`, `limits`, `execution_ms`,
+  `input_tokens`, `output_tokens`, and `limit_hit`.
 
 ### `POST /api/teams/plan`
 
@@ -278,6 +291,11 @@ Create a multi-agent session in one workspace. Body:
   "network": {"mode": "allowlist", "allow": ["github.com"]},
   "skills": ["code-review", "plan-first"],
   "allow_skill_tools": false,
+  "limits": {
+    "max_execution_secs": null,
+    "max_input_tokens": null,
+    "max_output_tokens": null
+  },
   "agents": [
     {"title": "Lead", "agent_name": "lead", "is_master": true,
      "system_prompt": "Coordinate the team and own final delivery."},
@@ -301,9 +319,13 @@ Create a multi-agent session in one workspace. Body:
   `allow_skill_tools` overrides it for that agent. Each agent gets its own runtime skill copy under
   `/data/agent-skills/<agent-name>/` with that agent's execution policy. The response includes
   `allow_skill_tools` per agent.
+- `limits` is optional and off by default; when set it applies to **each agent** in the team
+  (same fields and enforcement semantics as `POST /api/chats`). Newly added team agents inherit
+  the team's limits.
 - Agents get the same network policy (unique proxy token per chat), per-agent `system_prompt`, and
   team env vars. The response returns `{ok, team_id, name, workspace_id, created_workspace,
-  master_agent, agents:[{chat_id, pane_id, tab_id, agent_name, title, role, is_master}]}`.
+  master_agent, agents:[{chat_id, pane_id, tab_id, agent_name, title, role, is_master}],
+  limits}`.
 - Team membership/role is included on `GET /api/state` chat objects as `team_id`, `team_name`,
   `team_role` (`"master"` or `"member"`).
 
@@ -333,7 +355,7 @@ Body (same shape as an agent in `POST /api/teams`; `title` is required):
 - Added agents always join as `member` (sending `is_master`/`master: true` returns `400`).
 - `provider`/`model` default to effective **Settings**; `skills` follow `POST /api/chats` semantics
   (omitted/`[]` means no skills). `cwd` and the network policy are inherited from the team and its
-  existing members.
+  existing members. Execution limits are inherited from the team's `TeamMeta.limits`.
 - Returns `{ok, team_id, team_name, chat_id, pane_id, tab_id, agent_name, title, role, is_master,
   skills, allow_skill_tools, agent:{...same fields...}}`.
 

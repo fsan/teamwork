@@ -114,7 +114,10 @@ modal; those overrides are stored in the app state and take precedence over `.en
   `working`, `needs input`, `ready`, and `done`.
 - **New chat (＋)** — choose an existing workspace or create a new one, working directory, provider
   and model (suggestions from `/api/models`), optional agent name, extra system prompt, the
-  **skills** to load, and the initial internet policy. Fields start from the saved **Settings**
+  **skills** to load, the initial internet policy, and optional **execution limits** (max active
+  execution time in seconds, max input tokens, max output tokens). All limits are blank/off by
+  default; when a configured limit is reached the agent is interrupted and further messages,
+  resumes, and team messages are blocked. Fields start from the saved **Settings**
   defaults (falling back to `.env`). Use the **Agent template** picker to load a saved configuration
   or **Save as template…** to store the current form in the backend (`POST /api/templates`).
   Creating a chat creates a Herdr workspace/tab/pane, installs the per-chat proxy token in the pane
@@ -130,8 +133,9 @@ modal; those overrides are stored in the app state and take precedence over `.en
   Use the **Add member(s)** control (with a count) to append several additional member rows at once;
   remove any row before creating the team.
   Pick the skills that apply to all agents in the team (API callers can also override `skills` per
-  agent). Team templates can be saved/loaded/deleted from the same modal, capturing agent rows,
-  roles, prompts, skills, network and tool policy.
+  agent). Optional execution limits in the same modal apply to each agent (all off by default) and
+  are inherited by agents added later. Team templates can be saved/loaded/deleted from the same
+  modal, capturing agent rows, roles, prompts, skills, network, tool policy and limits.
   Team chats open in a multi-pane grid with visibility toggles per agent; click a pane to make it
   the composer target, **double-click** a pane (or use its ⤢ button) to focus it as the main pane,
   and use **Restore layout** (or double-click again) to return to the multi-pane layout. **Drag**
@@ -186,6 +190,13 @@ modal; those overrides are stored in the app state and take precedence over `.en
   (`docker/stormo-skill-tools.ts`) also adds a policy note and blocks `bash` commands that
   reference skill directories. When on, executable permissions are preserved/restored for ELF
   binaries and `#!` scripts so bundled tools can run.
+- **Execution limits** — both creation modals accept optional `max_execution_secs`,
+  `max_input_tokens`, and `max_output_tokens` (via the nested `limits` object; everything is off by
+  default). Active execution time is accumulated only while an agent is working/starting; token
+  totals come from Pi JSONL `usage` records. The 400 ms poller enforces limits, interrupts the
+  agent (Esc + Ctrl+C), persists a `limit_hit` marker plus `restore_state: "canceled"`, and rejects
+  further prompts/resumes with `409 limit_reached`. Team limits are stored on `TeamMeta` and
+  applied per agent, including agents added via `POST /api/teams/{id}/agents`.
 - **Workspace context menu** — right-click a workspace group (or click its `⋯` button) for:
   - **Token usage & plot** — totals (tokens, input/output, cache read/write, requests, used agents),
     per-agent breakdown, a stacked SVG plot of usage over time with selectable time ranges

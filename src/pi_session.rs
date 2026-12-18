@@ -203,6 +203,8 @@ pub struct SessionSummary {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub title: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -220,6 +222,8 @@ struct CachedSession {
     meta: SessionMeta,
     last_revision: String,
     exists: bool,
+    input_tokens: u64,
+    output_tokens: u64,
 }
 
 impl Default for CachedSession {
@@ -231,6 +235,8 @@ impl Default for CachedSession {
             meta: SessionMeta::default(),
             last_revision: "0".into(),
             exists: false,
+            input_tokens: 0,
+            output_tokens: 0,
         }
     }
 }
@@ -300,6 +306,8 @@ fn summarize(path: &Path, entry: &CachedSession) -> SessionSummary {
         session_id: entry.meta.session_id.clone(),
         cwd: entry.meta.cwd.clone(),
         title: entry.meta.title.clone(),
+        input_tokens: entry.input_tokens,
+        output_tokens: entry.output_tokens,
     }
 }
 
@@ -336,6 +344,8 @@ fn refresh_entry(path: &Path, entry: &mut CachedSession) {
         entry.partial.clear();
         entry.messages.clear();
         entry.meta = SessionMeta::default();
+        entry.input_tokens = 0;
+        entry.output_tokens = 0;
     }
     if file_len > entry.offset {
         let mut file = match File::open(path) {
@@ -459,6 +469,22 @@ fn ingest_line(value: &Value, entry: &mut CachedSession) {
                         entry.meta.model = Some(m);
                     }
                     let usage = format_usage(msg.get("usage"));
+                    if let Some(raw_usage) = msg.get("usage").and_then(Value::as_object) {
+                        entry.input_tokens = entry.input_tokens.saturating_add(
+                            raw_usage
+                                .get("input")
+                                .or_else(|| raw_usage.get("inputTokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                        );
+                        entry.output_tokens = entry.output_tokens.saturating_add(
+                            raw_usage
+                                .get("output")
+                                .or_else(|| raw_usage.get("outputTokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                        );
+                    }
                     let stop_reason = msg
                         .get("stopReason")
                         .and_then(Value::as_str)

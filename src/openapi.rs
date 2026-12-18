@@ -1092,6 +1092,24 @@ pub fn spec() -> Value {
                         }
                     }
                 },
+                "ExecutionLimits": {
+                    "type": "object",
+                    "description": "Optional execution budgets. Every field is unset/off by default; zero or null also disables a field. For teams, limits apply to each agent.",
+                    "properties": {
+                        "max_execution_secs": { "type": "integer", "minimum": 1, "nullable": true, "description": "Maximum active execution time in seconds (idle and paused time do not count)." },
+                        "max_input_tokens": { "type": "integer", "minimum": 1, "nullable": true, "description": "Maximum cumulative input tokens reported by Pi usage records." },
+                        "max_output_tokens": { "type": "integer", "minimum": 1, "nullable": true, "description": "Maximum cumulative output tokens reported by Pi usage records." }
+                    }
+                },
+                "LimitHit": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["execution_time", "input_tokens", "output_tokens"] },
+                        "limit": { "type": "integer" },
+                        "observed": { "type": "integer" },
+                        "triggered_at": { "type": "integer" }
+                    }
+                },
                 "CreateTemplateRequest": {
                     "type": "object",
                     "required": ["name", "kind", "data"],
@@ -1117,7 +1135,8 @@ pub fn spec() -> Value {
                         "allow_skill_tools": { "type": "boolean", "default": false },
                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },
                         "network_policy": { "type": "string" },
-                        "network_allow": { "type": "array", "items": { "type": "string" } }
+                        "network_allow": { "type": "array", "items": { "type": "string" } },
+                        "limits": { "$ref": "#/components/schemas/ExecutionLimits" }
                     }
                 },
                 "PlanTeamRequest": {
@@ -1147,6 +1166,7 @@ pub fn spec() -> Value {
                         "network_allow": { "type": "array", "items": { "type": "string" } },
                         "skills": { "type": "array", "items": { "type": "string" } },
                         "allow_skill_tools": { "type": "boolean", "default": false },
+                        "limits": { "$ref": "#/components/schemas/ExecutionLimits" },
                         "agents": {
                             "type": "array",
                             "minItems": 2,
@@ -1186,6 +1206,12 @@ pub fn spec() -> Value {
                         "skills": { "type": "array", "items": { "type": "string" } },
                         "allow_skill_tools": { "type": "boolean" },
                         "network": { "$ref": "#/components/schemas/NetworkPolicy" },
+                        "limits": { "$ref": "#/components/schemas/ExecutionLimits" },
+                        "execution_ms": { "type": "integer" },
+                        "active_since": { "type": "integer", "nullable": true },
+                        "input_tokens": { "type": "integer" },
+                        "output_tokens": { "type": "integer" },
+                        "limit_hit": { "allOf": [{ "$ref": "#/components/schemas/LimitHit" }, { "nullable": true }] },
                         "team_id": { "type": "string", "nullable": true },
                         "team_role": { "type": "string", "nullable": true }
                     },

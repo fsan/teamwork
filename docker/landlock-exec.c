@@ -182,6 +182,21 @@ static int apply_landlock(const char *root, const char *agent_dir,
         return -1;
     }
 
+    // The shared workspace mount is readable (list/read) even when the agent's
+    // own sandbox root is a subdirectory, so commands like `ls /workspace`,
+    // `find`, and `git` can inspect parent paths. Writes and execution remain
+    // confined to this agent's workspace subtree above.
+    if (strcmp(root, "/workspace") != 0 &&
+        strncmp(root, "/workspace/", 11) == 0) {
+        if (add_path_rule(ruleset_fd, "/workspace",
+                          LANDLOCK_ACCESS_FS_READ_FILE |
+                              LANDLOCK_ACCESS_FS_READ_DIR,
+                          1, "r-- (workspace tree)") != 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+
     // Per-agent private Pi state (sessions, home, tmp, settings, extensions).
     if (agent_dir && *agent_dir) {
         if (add_path_rule(ruleset_fd, agent_dir,

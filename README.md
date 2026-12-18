@@ -564,15 +564,19 @@ containers are tiny Python scripts in `docker/`.
 - **Per-workspace filesystem sandbox:** every Pi launch goes through a small
   `stormo-sandbox` launcher (`docker/landlock-exec.c`, invoked by the `pi` wrapper in the `herdr`
   image) that applies a Landlock filesystem allow-list and a companion seccomp filter. Inside the
-  existing `herdr` container (no extra containers), an agent can read/write only:
-  - its Herdr workspace's working-directory subtree (`STORMO_SANDBOX_ROOT`; the isolation boundary),
-  - its own private Pi state under `/data/agent-state/<agent>` (sessions, `HOME`, `TMPDIR`,
-    `models.json`, settings, extensions),
-  - its own runtime skill copy under `/data/agent-skills/<agent>` (execute only when that skill's
-    tools are enabled), and its own chat upload directory read-only.
-  Other workspaces' directories, agent state, sessions, and runtime skill copies return `EACCES`.
+  existing `herdr` container (no extra containers), an agent can:
+  - read/list the shared `/workspace` tree (so commands like `ls /workspace`, `find`, and `git`
+    work across parent paths),
+  - read/write/execute inside its Herdr workspace's working-directory subtree
+    (`STORMO_SANDBOX_ROOT`; the write isolation boundary),
+  - read/write its own private Pi state under `/data/agent-state/<agent>` (sessions, `HOME`,
+    `TMPDIR`, `models.json`, settings, extensions),
+  - read its own runtime skill copy under `/data/agent-skills/<agent>` (execute only when that
+    skill's tools are enabled), and read its own chat upload directory.
+  Other workspaces are read-only: writes and execution outside this agent's cwd subtree return
+  `EACCES`, as do other agents' private state, sessions, and runtime skill copies.
   A team shares its team workspace root, so teammates can still collaborate on the same files, while
-  a different workspace/team cannot reach them **as long as they use distinct cwd subtrees** (for
+  a different workspace/team cannot modify them **as long as they use distinct cwd subtrees** (for
   example `/workspace/project-a` and `/workspace/project-b`). Workspaces that share the same cwd
   (such as the default `/workspace`) or nest one inside another intentionally share that subtree.
   The app container and the UI/API file browser are not sandboxed, so users can still view, upload,

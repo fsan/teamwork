@@ -108,13 +108,15 @@
   by basename for session uploads).
 - **Per-workspace Landlock/seccomp sandbox:** the `pi` wrapper in the `herdr` image launches
   `stormo-sandbox` (`docker/landlock-exec.c`), which applies a per-process Landlock filesystem
-  allow-list plus a seccomp filter before exec'ing the real Pi binary. Each agent is allowed its
-  workspace cwd subtree, its private `/data/agent-state/<agent>` directory (sessions/home/tmp,
-  copied models/settings/extensions), its own runtime skill copy, and its own chat upload dir
-  read-only. Other workspaces, agents, and sessions are denied by the kernel; no extra container is
-  required. Workspace sandbox roots are persisted in `Store.workspace_roots` (the workspace cwd at
-  creation) so later `cd` changes cannot widen them. The app's UI/API file endpoints remain
-  unrestricted under `/workspace` so users can still manage files. This still only isolates
+  allow-list plus a seccomp filter before exec'ing the real Pi binary. Agents can read/list the
+  shared `/workspace` tree, and write/execute only inside their workspace cwd subtree. They also get
+  read/write access to their private `/data/agent-state/<agent>` directory (sessions/home/tmp,
+  copied models/settings/extensions), read access to their own runtime skill copy (execute only
+  when enabled), and read-only access to their own chat upload dir. Writes/execution in other
+  workspaces and all access to other agents' state/sessions/skill copies are denied by the kernel;
+  no extra container is required. Workspace sandbox roots are persisted in `Store.workspace_roots`
+  (the workspace cwd at creation) so later `cd` changes cannot widen them. The app's UI/API file
+  endpoints remain unrestricted under `/workspace` so users can still manage files. This still only isolates
   cooperating agents: the Herdr control socket and `/proc` metadata remain reachable, and hostile
   kernel-level code would need separate containers or stronger sandboxing; see
   `docs/network-policy.md#sandboxing-skill-code-open-shell-seccomp-noexec-landlock`.

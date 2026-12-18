@@ -568,7 +568,8 @@ containers are tiny Python scripts in `docker/`.
   - read/list the shared `/workspace` tree (so commands like `ls /workspace`, `find`, and `git`
     work across parent paths),
   - read/write/execute inside its Herdr workspace's working-directory subtree
-    (`STORMO_SANDBOX_ROOT`; the write isolation boundary),
+    (`STORMO_SANDBOX_ROOT`; the write isolation boundary), plus its actual launch cwd when that is
+    a different subdirectory of `/workspace` (self-healing against stale roots),
   - read/write its own private Pi state under `/data/agent-state/<agent>` (sessions, `HOME`,
     `TMPDIR`, `models.json`, settings, extensions),
   - read its own runtime skill copy under `/data/agent-skills/<agent>` (execute only when that

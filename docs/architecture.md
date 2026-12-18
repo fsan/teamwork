@@ -109,7 +109,8 @@
 - **Per-workspace Landlock/seccomp sandbox:** the `pi` wrapper in the `herdr` image launches
   `stormo-sandbox` (`docker/landlock-exec.c`), which applies a per-process Landlock filesystem
   allow-list plus a seccomp filter before exec'ing the real Pi binary. Agents can read/list the
-  shared `/workspace` tree, and write/execute only inside their workspace cwd subtree. They also get
+  shared `/workspace` tree, and write/execute only inside their workspace cwd subtree (also allowing
+  the actual launch cwd if it is a different `/workspace` subdirectory, to tolerate stale roots). They also get
   read/write access to their private `/data/agent-state/<agent>` directory (sessions/home/tmp,
   copied models/settings/extensions), read access to their own runtime skill copy (execute only
   when enabled), and read-only access to their own chat upload dir. Writes/execution in other

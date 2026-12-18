@@ -133,7 +133,7 @@ static int add_path_rule(int ruleset_fd, const char *path, uint64_t rights,
 
 static int apply_landlock(const char *root, const char *agent_dir,
                           const char *skill_dir, int skill_exec,
-                          const char *upload_dir) {
+                          const char *upload_dir, const char *cwd) {
     long abi = syscall(__NR_landlock_create_ruleset, NULL, 0,
                        LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1) {
@@ -185,13 +185,29 @@ static int apply_landlock(const char *root, const char *agent_dir,
     // The shared workspace mount is readable (list/read) even when the agent's
     // own sandbox root is a subdirectory, so commands like `ls /workspace`,
     // `find`, and `git` can inspect parent paths. Writes and execution remain
-    // confined to this agent's workspace subtree above.
-    if (strcmp(root, "/workspace") != 0 &&
-        strncmp(root, "/workspace/", 11) == 0) {
+    // confined to this agent's workspace subtree above. Add the rule whenever
+    // the root is not `/workspace` itself so a mismatched/legacy root cannot
+    // hide the shared workspace tree.
+    if (strcmp(root, "/workspace") != 0) {
         if (add_path_rule(ruleset_fd, "/workspace",
                           LANDLOCK_ACCESS_FS_READ_FILE |
                               LANDLOCK_ACCESS_FS_READ_DIR,
                           1, "r-- (workspace tree)") != 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+    }
+
+    // If Herdr launched the agent in a workspace subdirectory that differs from
+    // STORMO_SANDBOX_ROOT (for example a stale root left over from a reused
+    // workspace id), also allow its actual working directory. This is still
+    // inside the mounted `/workspace` tree; `/workspace` itself stays read-only
+    // unless it is explicitly the configured root.
+    if (cwd && *cwd && strcmp(cwd, root) != 0 &&
+        strcmp(cwd, "/workspace") != 0 && strncmp(cwd, "/workspace/", 11) == 0) {
+        if (add_path_rule(ruleset_fd, cwd,
+                          write_dir | LANDLOCK_ACCESS_FS_EXECUTE, 1,
+                          "rwx (cwd)") != 0) {
             close(ruleset_fd);
             return -1;
         }
@@ -538,7 +554,19 @@ int main(int argc, char **argv) {
     }
     const char *upload_dir = getenv("STORMO_SANDBOX_UPLOAD_DIR");
 
-    if (apply_landlock(root, agent_dir, skill_dir, skill_exec, upload_dir) != 0) {
+    const char *current_cwd = getcwd(cwd, sizeof(cwd)) ? cwd : NULL;
+    // If the configured root no longer exists, fall back to the actual working
+    // directory (when it is inside /workspace) instead of refusing to start Pi.
+    char fallback_root[4096];
+    if (access(root, F_OK) != 0 && current_cwd &&
+        strncmp(current_cwd, "/workspace", 10) == 0 &&
+        (current_cwd[10] == '\0' || current_cwd[10] == '/')) {
+        snprintf(fallback_root, sizeof(fallback_root), "%s", current_cwd);
+        root = fallback_root;
+    }
+
+    if (apply_landlock(root, agent_dir, skill_dir, skill_exec, upload_dir,
+                       current_cwd) != 0) {
         return 126;
     }
     if (apply_seccomp() != 0) {

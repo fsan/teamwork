@@ -2208,12 +2208,13 @@ async fn create_chat(
             let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
             store.workspace_roots.get(&ws.id).cloned()
         };
-        stored_root.unwrap_or_else(|| {
-            sandbox::canonical_root(
-                &cfg,
-                ws.cwd.as_deref().unwrap_or(&defaults.cwd),
-            )
-        })
+        let workspace_cwd = ws
+            .cwd
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&defaults.cwd);
+        effective_workspace_root(&cfg, stored_root.as_deref(), workspace_cwd, &app_root)
+            .unwrap_or_else(|| sandbox::canonical_root(&cfg, workspace_cwd))
     });
     let sandbox_root = if let Some(root) = &existing_root {
         resolve_cwd_in_root(root, root, &app_root, false)?
@@ -2367,10 +2368,12 @@ async fn create_chat(
 
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        // Always record the root for a newly created workspace. Herdr may
+        // reuse workspace ids (for example `w1` after a server restart), so a
+        // stale entry from a previous workspace must not win.
         store
             .workspace_roots
-            .entry(workspace_id.clone())
-            .or_insert_with(|| sandbox_root.clone());
+            .insert(workspace_id.clone(), sandbox_root.clone());
         store.chats.insert(
             pane_id.clone(),
             ChatMeta {
@@ -3422,12 +3425,13 @@ async fn create_team(
             let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
             store.workspace_roots.get(&ws.id).cloned()
         };
-        stored_root.unwrap_or_else(|| {
-            sandbox::canonical_root(
-                &cfg,
-                ws.cwd.as_deref().unwrap_or(&defaults.cwd),
-            )
-        })
+        let workspace_cwd = ws
+            .cwd
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&defaults.cwd);
+        effective_workspace_root(&cfg, stored_root.as_deref(), workspace_cwd, &app_root)
+            .unwrap_or_else(|| sandbox::canonical_root(&cfg, workspace_cwd))
     });
     let sandbox_root = if let Some(root) = &existing_root {
         resolve_cwd_in_root(root, root, &app_root, false)?
@@ -3586,10 +3590,12 @@ async fn create_team(
 
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        // Always record the root for a newly created workspace. Herdr may
+        // reuse workspace ids (for example `w1` after a server restart), so a
+        // stale entry from a previous workspace must not win.
         store
             .workspace_roots
-            .entry(workspace_id.clone())
-            .or_insert_with(|| sandbox_root.clone());
+            .insert(workspace_id.clone(), sandbox_root.clone());
         store.teams.insert(
             team_id.clone(),
             TeamMeta {
@@ -4529,9 +4535,8 @@ async fn add_team_agent_internal(
         .unwrap_or_else(|| defaults.cwd.clone());
     let cwd = ensure_absolute_cwd(&cwd, &defaults.cwd);
     let app_root = workspace_root(&cfg).to_string_lossy().to_string();
-    let sandbox_root = stored_root.unwrap_or_else(|| {
-        sandbox::canonical_root(&cfg, team.cwd.as_deref().unwrap_or(&cwd))
-    });
+    let sandbox_root = effective_workspace_root(&cfg, stored_root.as_deref(), &cwd, &app_root)
+        .unwrap_or_else(|| sandbox::canonical_root(&cfg, team.cwd.as_deref().unwrap_or(&cwd)));
     let sandbox_root = resolve_cwd_in_root(&sandbox_root, &sandbox_root, &app_root, false)?;
     let cwd = validate_cwd_in_sandbox(&sandbox_root, &cwd)?;
     let agent_sandbox = sandbox::prepare_agent(&cfg, &planned.agent_name, &sandbox_root)
@@ -4578,6 +4583,9 @@ async fn add_team_agent_internal(
 
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .workspace_roots
+            .insert(team.workspace_id.clone(), sandbox_root.clone());
         store.chats.insert(
             pane_id.clone(),
             ChatMeta {
@@ -7112,6 +7120,36 @@ fn validate_cwd_in_sandbox(root: &str, cwd: &str) -> Result<String, ApiError> {
     resolve_cwd_in_root(cwd, cwd, root, true)
 }
 
+/// Choose the sandbox root for an existing workspace. The stored root is
+/// normally authoritative (so later `cd`s cannot widen the sandbox), but if it
+/// no longer contains the workspace's persisted cwd it is stale — typically a
+/// reused Herdr workspace id left over from a previous server session. In that
+/// case re-anchor to the workspace cwd instead of sandboxing new agents to the
+/// wrong directory.
+fn effective_workspace_root(
+    cfg: &Config,
+    stored_root: Option<&str>,
+    workspace_cwd: &str,
+    app_root: &str,
+) -> Option<String> {
+    let stored = stored_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let workspace_cwd = workspace_cwd.trim();
+    if workspace_cwd.is_empty() {
+        return stored;
+    }
+    let canonical_cwd = sandbox::canonical_root(cfg, workspace_cwd);
+    if !sandbox::path_within(app_root, &canonical_cwd) {
+        return stored;
+    }
+    match stored {
+        Some(root) if sandbox::path_within(&root, &canonical_cwd) => Some(root),
+        _ => Some(canonical_cwd),
+    }
+}
+
 fn make_unique_agent_name(raw: &str, used: &HashSet<String>) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
@@ -7415,6 +7453,47 @@ mod tests {
             assert!(!outside.join("sub").exists());
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_workspace_root_is_reanchored_to_workspace_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "stormo-root-test-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let app_root_dir = base.join("workspace");
+        let old_dir = app_root_dir.join("old-workspace");
+        let new_dir = app_root_dir.join("new-workspace");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let app_root = std::fs::canonicalize(&app_root_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let old = std::fs::canonicalize(&old_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let new = std::fs::canonicalize(&new_dir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mut cfg = Config::from_env();
+        cfg.default_cwd = app_root.clone();
+
+        // A root from a reused Herdr workspace id that does not contain the
+        // workspace's persisted cwd is stale and must be re-anchored.
+        assert_eq!(
+            effective_workspace_root(&cfg, Some(&old), &new, &app_root),
+            Some(new.clone())
+        );
+        // An ancestor root still containing the workspace cwd is preserved.
+        assert_eq!(
+            effective_workspace_root(&cfg, Some(&app_root), &new, &app_root),
+            Some(app_root.clone())
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

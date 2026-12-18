@@ -225,6 +225,50 @@ pub fn write_resume_script(
     Ok(path)
 }
 
+/// Update a single exported environment variable in an existing resume script.
+/// Used to repair scripts whose workspace root predates a workspace id reuse or
+/// another root reconciliation. Missing scripts are ignored.
+pub fn patch_resume_script_env(
+    agent_skills_dir: &Path,
+    agent_name: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    if !is_env_key(key) {
+        return Ok(());
+    }
+    let path = agent_runtime_dir(agent_skills_dir, agent_name).join("resume.sh");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let assignment = format!("export {}={}", key, shell_quote(value));
+    let prefix = format!("export {}=", key);
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in text.lines() {
+        if line.starts_with(&prefix) {
+            lines.push(assignment.clone());
+            found = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        if let Some(idx) = lines.iter().position(|l| l.starts_with("exec pi")) {
+            lines.insert(idx, assignment);
+        } else {
+            lines.push(assignment);
+        }
+    }
+    let mut updated = lines.join("\n");
+    updated.push('\n');
+    if updated != text {
+        fs::write(&path, updated)
+            .map_err(|e| format!("cannot write resume script '{}': {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Persist whether this agent should be restored by Herdr: `active`,
 /// `interrupted` (restore) or `canceled` (do not restore).
 pub fn set_restore_state(
@@ -418,6 +462,21 @@ mod tests {
         assert_eq!(
             fs::read_to_string(agent_runtime_dir(&root, "my-agent").join(".stormo-restore")).unwrap(),
             "canceled"
+        );
+
+        patch_resume_script_env(&root, "my-agent", "STORMO_SANDBOX_ROOT", "/workspace/new-root")
+            .unwrap();
+        let content = fs::read_to_string(&script).unwrap();
+        assert!(content.contains("export STORMO_SANDBOX_ROOT='/workspace/new-root'\n"));
+        patch_resume_script_env(&root, "my-agent", "STORMO_SANDBOX_ROOT", "/workspace/new-root")
+            .unwrap();
+        let content_again = fs::read_to_string(&script).unwrap();
+        assert_eq!(
+            content_again
+                .lines()
+                .filter(|l| *l == "export STORMO_SANDBOX_ROOT='/workspace/new-root'")
+                .count(),
+            1
         );
         let _ = fs::remove_dir_all(&root);
     }

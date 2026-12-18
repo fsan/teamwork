@@ -769,6 +769,30 @@ pub fn build_view(
     build_view_observed(snapshot_value, store, cache, cfg, &mut observed, 0)
 }
 
+fn reconcile_workspace_root(
+    cfg: &Config,
+    app_root: &str,
+    candidate: &str,
+    workspace_cwds: &[String],
+) -> String {
+    let canonical_candidate = crate::sandbox::canonical_root(cfg, candidate);
+    if !crate::sandbox::path_within(app_root, &canonical_candidate) {
+        return app_root.to_string();
+    }
+    let contains_any = workspace_cwds
+        .iter()
+        .any(|cwd| crate::sandbox::path_within(&canonical_candidate, cwd));
+    if !workspace_cwds.is_empty() && !contains_any {
+        if let Some(cwd) = workspace_cwds
+            .iter()
+            .find(|cwd| crate::sandbox::path_within(app_root, cwd))
+        {
+            return crate::sandbox::canonical_root(cfg, cwd);
+        }
+    }
+    canonical_candidate
+}
+
 /// Same as [`build_view`], with a caller-owned set of chats already observed in
 /// the current Herdr connection epoch so first observations after a restart or
 /// reconnect can be checked for interrupted runs.
@@ -821,25 +845,67 @@ pub fn build_view_observed(
         }
         for w in &snapshot.workspaces {
             let existing = store.workspace_roots.get(&w.workspace_id).cloned();
+            let workspace_cwds: Vec<String> = snapshot
+                .agents
+                .iter()
+                .filter(|a| a.workspace_id == w.workspace_id)
+                .filter_map(|a| {
+                    store
+                        .chats
+                        .get(&a.pane_id)
+                        .and_then(|m| m.cwd.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| a.foreground_cwd.clone().filter(|s| !s.trim().is_empty()))
+                        .or_else(|| a.cwd.clone().filter(|s| !s.trim().is_empty()))
+                        .or_else(|| {
+                            snapshot
+                                .panes
+                                .iter()
+                                .find(|p| p.workspace_id == w.workspace_id)
+                                .and_then(|p| {
+                                    p.foreground_cwd
+                                        .clone()
+                                        .or_else(|| p.cwd.clone())
+                                })
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                })
+                .collect();
             let candidate = existing.unwrap_or_else(|| {
-                let cwd = snapshot
-                    .panes
-                    .iter()
-                    .find(|p| p.workspace_id == w.workspace_id)
-                    .and_then(|p| p.cwd.clone().filter(|s| !s.trim().is_empty()))
-                    .unwrap_or_else(|| cfg.default_cwd.clone());
-                crate::sandbox::canonical_root(cfg, &cwd)
+                workspace_cwds
+                    .first()
+                    .map(|cwd| crate::sandbox::canonical_root(cfg, cwd))
+                    .unwrap_or_else(|| {
+                        let cwd = snapshot
+                            .panes
+                            .iter()
+                            .find(|p| p.workspace_id == w.workspace_id)
+                            .and_then(|p| p.cwd.clone().filter(|s| !s.trim().is_empty()))
+                            .unwrap_or_else(|| cfg.default_cwd.clone());
+                        crate::sandbox::canonical_root(cfg, &cwd)
+                    })
             });
-            // A workspace root must stay inside the mounted workspace tree.
-            // Discard stale/out-of-tree roots (for example `/workspace_new`)
-            // so they cannot break sandboxing or file listing.
-            let root = if crate::sandbox::path_within(&app_root, &candidate) {
-                candidate
-            } else {
-                app_root.clone()
-            };
+            // A workspace root must stay inside the mounted workspace tree,
+            // and it must still contain this workspace's chats. Discard
+            // stale/out-of-tree roots (for example `/workspace_new`) and
+            // re-anchor roots left behind by a reused Herdr workspace id.
+            let root = reconcile_workspace_root(cfg, &app_root, &candidate, &workspace_cwds);
             if store.workspace_roots.get(&w.workspace_id) != Some(&root) {
-                store.workspace_roots.insert(w.workspace_id.clone(), root);
+                store.workspace_roots.insert(w.workspace_id.clone(), root.clone());
+                for agent in snapshot
+                    .agents
+                    .iter()
+                    .filter(|a| a.workspace_id == w.workspace_id)
+                {
+                    if let Some(name) = agent.name.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let _ = crate::skill_tools::patch_resume_script_env(
+                            &cfg.agent_skills_dir,
+                            name,
+                            "STORMO_SANDBOX_ROOT",
+                            &root,
+                        );
+                    }
+                }
                 store_changed = true;
             }
         }

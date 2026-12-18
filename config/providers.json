@@ -1,0 +1,132 @@
+{
+  "defaults": {
+    "provider": "${PI_PROVIDER:-ollama}",
+    "model": "${PI_MODEL:-deepseek-v4.1-flash:1214-cloud}"
+  },
+  "providers": [
+    {
+      "id": "ollama",
+      "name": "Ollama",
+      "provider": "ollama",
+      "api": "${LLM_API:-openai-completions}",
+      "api_key": "${LLM_API_KEY:-ollama}",
+      "via_relay": true,
+      "models": [
+        {
+          "id": "${PI_MODEL:-deepseek-v4.1-flash:1214-cloud}",
+          "name": "Default · ${PI_MODEL:-deepseek-v4.1-flash:1214-cloud}"
+        },
+        {
+          "id": "${PI_MODEL:-deepseek-v4.1-flash:1214-cloud}",
+          "name": "Creative · ${PI_MODEL:-deepseek-v4.1-flash:1214-cloud}",
+          "options": {
+            "temperature": 0.9,
+            "top_p": 0.95
+          }
+        }
+      ]
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "provider": "openai",
+      "api": "openai-responses",
+      "base_url": "https://api.openai.com/v1",
+      "via_relay": true,
+      "models": [
+        {
+          "id": "gpt-4.1",
+          "name": "GPT-4.1",
+          "options": {
+            "context_window": 1047576,
+            "max_tokens": 32768,
+            "reasoning": false,
+            "supports_images": true
+          }
+        },
+        {
+          "id": "gpt-4.1-mini",
+          "name": "GPT-4.1 mini",
+          "options": {
+            "context_window": 1047576,
+            "max_tokens": 32768,
+            "reasoning": false,
+            "supports_images": true
+          }
+        },
+        {
+          "id": "gpt-4o",
+          "name": "GPT-4o",
+          "options": {
+            "context_window": 128000,
+            "max_tokens": 16384,
+            "reasoning": false,
+            "supports_images": true
+          }
+        },
+        {
+          "id": "gpt-4o-mini",
+          "name": "GPT-4o mini",
+          "options": {
+            "context_window": 128000,
+            "max_tokens": 16384,
+            "reasoning": false,
+            "supports_images": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "bedrock",
+      "name": "Amazon Bedrock",
+      "provider": "amazon-bedrock",
+      "api": "bedrock-converse-stream",
+      "via_relay": false,
+      "env": {
+        "AWS_REGION": "${AWS_REGION:-us-east-1}"
+      },
+      "models": [
+        {
+          "id": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+          "name": "Claude 3.5 Sonnet v2",
+          "options": {
+            "context_window": 200000,
+            "max_tokens": 8192,
+            "reasoning": false,
+            "supports_images": true
+          }
+        },
+        {
+          "id": "anthropic.claude-3-7-sonnet-20250219-v1:0",
+          "name": "Claude 3.7 Sonnet",
+          "options": {
+            "context_window": 200000,
+            "max_tokens": 64000,
+            "reasoning": true,
+            "supports_images": true
+          }
+        },
+        {
+          "id": "amazon.nova-pro-v1:0",
+          "name": "Nova Pro",
+          "options": {
+            "context_window": 300000,
+            "max_tokens": 10000,
+            "reasoning": false,
+            "supports_images": true
+          }
+        },
+        {
+          "id": "amazon.nova-lite-v1:0",
+          "name": "Nova Lite",
+          "options": {
+            "context_window": 300000,
+            "max_tokens": 10000,
+            "reasoning": false,
+            "supports_images": true
+          }
+        }
+      ]
+    }
+  ]
+}

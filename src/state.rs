@@ -143,9 +143,30 @@ pub fn normalize_thinking_level(raw: &str) -> Option<String> {
 
 impl ModelOptions {
     pub fn normalized(self) -> Self {
-        let sampling_params = self.sampling_params.filter(|v| v.is_object());
-        let compat = self.compat.filter(|v| v.is_object());
-        let extra = self.extra.filter(|v| v.is_object());
+        let mut sampling_params = self.sampling_params.filter(|v| v.is_object());
+        let mut compat = self.compat.filter(|v| v.is_object());
+        let mut extra = self.extra.filter(|v| v.is_object());
+        // The UI folds `compat` and `sampling_params` into the advanced JSON
+        // field. Lift those keys back into their typed fields so the same
+        // configuration round-trips to an equal value and can be matched to its
+        // named model preset.
+        if let Some(map) = extra.as_mut().and_then(Value::as_object_mut) {
+            if compat.is_none() {
+                if let Some(value) = map.get("compat").filter(|v| v.is_object()).cloned() {
+                    map.remove("compat");
+                    compat = Some(value);
+                }
+            }
+            if sampling_params.is_none() {
+                if let Some(value) = map.get("samplingParams").filter(|v| v.is_object()).cloned() {
+                    map.remove("samplingParams");
+                    sampling_params = Some(value);
+                }
+            }
+            if map.is_empty() {
+                extra = None;
+            }
+        }
         Self {
             thinking_level: self
                 .thinking_level

@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cfg = Config::from_env();
+    let mut cfg = Config::from_env();
     let _ = std::fs::create_dir_all(&cfg.data_dir);
     if let Some(parent) = cfg.policy_file.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -55,7 +55,10 @@ async fn main() -> anyhow::Result<()> {
 
     let store_path = cfg.data_dir.join("state.json");
     let mut store = Store::load(&store_path);
-    providers::seed_default_providers(&mut store, &cfg);
+    let catalog_loaded = providers::apply_provider_catalog(&mut cfg, &mut store);
+    if !catalog_loaded {
+        providers::seed_default_providers(&mut store, &cfg);
+    }
     store.save(&store_path);
     providers::sync_pi_models(&cfg, &store);
     write_policy_file(&cfg, &store);

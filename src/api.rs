@@ -283,6 +283,7 @@ fn effective_defaults(cfg: &Config, store: &Store) -> EffectiveDefaults {
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
+        .or_else(|| cfg.catalog_default_provider.as_deref())
         .unwrap_or(&cfg.default_provider)
         .to_string();
     let model = s
@@ -290,6 +291,7 @@ fn effective_defaults(cfg: &Config, store: &Store) -> EffectiveDefaults {
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
+        .or_else(|| cfg.catalog_default_model.as_deref())
         .unwrap_or(&cfg.default_model)
         .to_string();
     let cwd = s
@@ -316,10 +318,17 @@ fn effective_defaults(cfg: &Config, store: &Store) -> EffectiveDefaults {
             network_allow.push(entry);
         }
     }
+    let model_options = if !s.default_model_options.is_empty() {
+        s.default_model_options.clone().normalized()
+    } else if !cfg.catalog_default_model_options.is_empty() {
+        cfg.catalog_default_model_options.clone().normalized()
+    } else {
+        ModelOptions::default()
+    };
     EffectiveDefaults {
         provider,
         model,
-        model_options: s.default_model_options.clone().normalized(),
+        model_options,
         cwd,
         network_policy,
         network_allow,
@@ -337,7 +346,7 @@ async fn get_models(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value>
     Json(json!({
         "default_provider": d.provider,
         "default_model": d.model,
-        "default_model_options": store.settings.default_model_options.clone().normalized(),
+        "default_model_options": d.model_options.clone(),
         "providers": templates,
         "network_backend": shared.cfg.network_backend,
     }))
@@ -1533,7 +1542,7 @@ fn settings_json(cfg: &Config, store: &Store) -> Value {
         "defaults": {
             "provider": d.provider,
             "model": d.model,
-            "model_options": store.settings.default_model_options.clone().normalized(),
+            "model_options": d.model_options.clone(),
             "cwd": d.cwd,
             "network_policy": d.network_policy,
             "network_allow": d.network_allow,
@@ -1902,8 +1911,39 @@ fn apply_skill_args(args: &mut Vec<String>, skills: &[SkillInfo]) {
     args.push("--no-skills".into());
     for skill in skills {
         args.push("--skill".into());
-        args.push(skill.path.clone());
+        args.push(cli_safe_arg(&skill.path));
     }
+}
+
+const AGENT_SYSTEM_PROMPT_FILE: &str = ".stormo-system-prompt.md";
+
+fn cli_safe_arg(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Pi reads `--append-system-prompt` arguments as file contents when the value
+/// is an existing path. Store the prompt inside the per-agent runtime
+/// directory (mounted read-only into Herdr) instead of passing it on the
+/// terminal command line: that preserves formatting and avoids control
+/// characters or long prompts breaking Herdr's shell encoding.
+fn write_agent_system_prompt(
+    agent_skills_dir: &PathBuf,
+    agent_name: &str,
+    system_prompt: &str,
+) -> Result<Option<String>, String> {
+    let dir = agent_runtime_dir(agent_skills_dir, agent_name);
+    let path = dir.join(AGENT_SYSTEM_PROMPT_FILE);
+    if system_prompt.trim().is_empty() {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create agent runtime dir '{}': {e}", dir.display()))?;
+    std::fs::write(&path, system_prompt)
+        .map_err(|e| format!("cannot write agent system prompt '{}': {e}", path.display()))?;
+    Ok(Some(cli_safe_arg(&path.to_string_lossy())))
 }
 
 fn build_pi_args(
@@ -1911,37 +1951,40 @@ fn build_pi_args(
     provider: &str,
     model: &str,
     model_options: &ModelOptions,
-    system_prompt: &str,
+    system_prompt_path: Option<&str>,
     skills: &[SkillInfo],
     session_id: &str,
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     if !title.is_empty() {
         args.push("--name".into());
-        args.push(title.to_string());
+        args.push(cli_safe_arg(title));
     }
     if !model.trim().is_empty() {
         if !provider.trim().is_empty() {
             args.push("--provider".into());
-            args.push(provider.trim().to_string());
+            args.push(cli_safe_arg(provider.trim()));
         }
         args.push("--model".into());
-        args.push(model.trim().to_string());
+        args.push(cli_safe_arg(model.trim()));
     }
     if let Some(level) = model_options.thinking_level.as_deref() {
         if !level.trim().is_empty() {
             args.push("--thinking".into());
-            args.push(level.trim().to_string());
+            args.push(cli_safe_arg(level.trim()));
         }
     }
-    if !system_prompt.is_empty() {
-        args.push("--append-system-prompt".into());
-        args.push(system_prompt.to_string());
+    if let Some(path) = system_prompt_path {
+        let path = cli_safe_arg(path);
+        if !path.trim().is_empty() {
+            args.push("--append-system-prompt".into());
+            args.push(path);
+        }
     }
     apply_skill_args(&mut args, skills);
     if !session_id.trim().is_empty() {
         args.push("--session-id".into());
-        args.push(session_id.trim().to_string());
+        args.push(cli_safe_arg(session_id.trim()));
     }
     args
 }
@@ -2250,13 +2293,19 @@ async fn create_chat(
     let session_id = uuid::Uuid::new_v4().to_string();
     let resume_script = agent_resume_script_path(&cfg.agent_skills_dir, &agent_name);
     set_env("STORMO_RESUME_SCRIPT", &resume_script.to_string_lossy());
+    let system_prompt_path = write_agent_system_prompt(
+        &cfg.agent_skills_dir,
+        &agent_name,
+        &system_prompt,
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "system_prompt_error", e))?;
     let env_json = Value::Object(env_map);
     let args = build_pi_args(
         &safe_title,
         &resolved.provider_key,
         &model,
         &model_options,
-        &system_prompt,
+        system_prompt_path.as_deref(),
         prepared_skills.skills(),
         &session_id,
     );
@@ -3435,18 +3484,24 @@ async fn create_team(
     }
     let agent_args: Vec<Vec<String>> = planned
         .iter()
-        .map(|agent| {
-            build_pi_args(
+        .map(|agent| -> Result<Vec<String>, String> {
+            let system_prompt_path = write_agent_system_prompt(
+                &cfg.agent_skills_dir,
+                &agent.agent_name,
+                &agent.system_prompt,
+            )?;
+            Ok(build_pi_args(
                 &agent.title,
                 &agent.provider_key,
                 &agent.model,
                 &agent.model_options,
-                &agent.system_prompt,
+                system_prompt_path.as_deref(),
                 agent.skills.as_slice(),
                 &agent.session_id,
-            )
+            ))
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "system_prompt_error", e))?;
     for idx in 0..planned.len() {
         write_resume_script(
             &cfg.agent_skills_dir,
@@ -3649,6 +3704,7 @@ fn refresh_agent_skills_runtime(
     let dir = agent_runtime_dir(&cfg.agent_skills_dir, agent_name);
     let saved_resume = std::fs::read(dir.join("resume.sh")).ok();
     let saved_state = std::fs::read(dir.join(".stormo-restore")).ok();
+    let saved_prompt = std::fs::read(dir.join(AGENT_SYSTEM_PROMPT_FILE)).ok();
     let mut prepared = PreparedAgentSkills::prepare(
         &cfg.agent_skills_dir,
         agent_name,
@@ -3663,6 +3719,9 @@ fn refresh_agent_skills_runtime(
     }
     if let Some(content) = saved_state {
         let _ = std::fs::write(dir.join(".stormo-restore"), content);
+    }
+    if let Some(content) = saved_prompt {
+        let _ = std::fs::write(dir.join(AGENT_SYSTEM_PROMPT_FILE), content);
     }
     write_agent_skill_policy(
         &cfg.agent_skills_dir,
@@ -4008,6 +4067,7 @@ async fn update_team(
     }
 
     let mut runtime_updates: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut prompt_file_updates: Vec<(String, String)> = Vec::new();
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         let member_ids: HashSet<String> = store
@@ -4101,6 +4161,12 @@ async fn update_team(
                 if let Some(prompt) = &update.system_prompt {
                     let cleaned = sanitize_team_text(prompt, 2000, true);
                     meta.system_prompt = if cleaned.is_empty() { None } else { Some(cleaned) };
+                    if let Some(agent_name) = meta.agent_name.clone() {
+                        prompt_file_updates.push((
+                            agent_name,
+                            meta.system_prompt.clone().unwrap_or_default(),
+                        ));
+                    }
                 }
                 if let Some(provider) = &update.provider {
                     let t = provider.trim();
@@ -4180,6 +4246,9 @@ async fn update_team(
             }
         }
         persist_store(&shared, &store);
+    }
+    for (agent_name, prompt) in prompt_file_updates {
+        let _ = write_agent_system_prompt(&cfg.agent_skills_dir, &agent_name, &prompt);
     }
     for (agent_name, skills, skill_tools) in runtime_updates {
         let _ = refresh_agent_skills_runtime(&cfg, &agent_name, &skills, &skill_tools);
@@ -4449,12 +4518,18 @@ async fn add_team_agent_internal(
         &ctx,
         &blocked,
     );
+    let system_prompt_path = write_agent_system_prompt(
+        &cfg.agent_skills_dir,
+        &planned.agent_name,
+        &planned.system_prompt,
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "system_prompt_error", e))?;
     let args = build_pi_args(
         &planned.title,
         &planned.provider_key,
         &planned.model,
         &planned.model_options,
-        &planned.system_prompt,
+        system_prompt_path.as_deref(),
         prepared.skills(),
         &planned.session_id,
     );
@@ -5365,6 +5440,7 @@ async fn update_chat(
     };
 
     let mut updated_title = new_title.clone();
+    let mut prompt_file_update: Option<(String, String)> = None;
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         let Some(meta) = store.chats.get_mut(&id) else {
@@ -5413,6 +5489,12 @@ async fn update_chat(
             } else {
                 Some(trimmed.to_string())
             };
+            if let Some(agent_name) = meta.agent_name.clone() {
+                prompt_file_update = Some((
+                    agent_name,
+                    meta.system_prompt.clone().unwrap_or_default(),
+                ));
+            }
         }
         meta.skills = new_skills;
         meta.skill_tools = new_skill_tools;
@@ -5427,6 +5509,10 @@ async fn update_chat(
             updated_title = meta.title.clone();
         }
         persist_store(&shared, &store);
+    }
+    if let Some((agent_name, prompt)) = prompt_file_update {
+        write_agent_system_prompt(&cfg.agent_skills_dir, &agent_name, &prompt)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "system_prompt_error", e))?;
     }
     Ok(Json(json!({
         "ok": true,
@@ -7127,6 +7213,43 @@ mod tests {
         let _ = std::fs::remove_file(a);
         let _ = std::fs::remove_file(b);
         let _ = std::fs::remove_file(c);
+    }
+
+    #[test]
+    fn multiline_system_prompt_uses_runtime_file_and_args_stay_shell_safe() {
+        let root = std::env::temp_dir().join(format!(
+            "stormo-prompt-test-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let prompt = "First line\nSecond\tline\u{0007}";
+        let path = write_agent_system_prompt(&root, "agent-test", prompt)
+            .unwrap()
+            .expect("prompt path");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), prompt);
+        assert!(!path.chars().any(char::is_control));
+
+        let args = build_pi_args(
+            "Title\nbad",
+            "p",
+            "m",
+            &ModelOptions::default(),
+            Some(&path),
+            &[],
+            "session",
+        );
+        assert!(args.iter().all(|arg| !arg.chars().any(char::is_control)));
+        let flag_idx = args
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .unwrap();
+        assert_eq!(args[flag_idx + 1], path);
+
+        assert!(write_agent_system_prompt(&root, "agent-test", " ")
+            .unwrap()
+            .is_none());
+        assert!(!PathBuf::from(&path).exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

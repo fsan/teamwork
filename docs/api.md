@@ -49,8 +49,13 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   An initial event is sent immediately; subsequent events are sent when the polled view changes.
   Use this lightweight stream for workspace/agent status monitoring; for conversation content use the
   per-chat stream below (or fetch `/api/chats/{id}/messages` when `message_revision` changes).
-- `GET /api/models` → `{default_provider, default_model, providers:[{provider, api, base_url,
-  models:[{id, name}]}], network_backend}`.
+- `GET /api/models` → `{default_provider, default_model, default_model_options, providers:[{id,
+  name, provider, api, base_url, ..., models:[{id, name, options}]}], network_backend}`. A provider
+  may contain multiple model entries with the same upstream `id` and distinct `name`/`options` to
+  define reusable configurations of the same model. Provider templates and default selections can be
+  seeded from the deploy-mounted `PROVIDERS_CONFIG_FILE` (`config/providers.json`, supporting
+  `${VAR}` / `${VAR:-fallback}` placeholders) and managed at runtime through `/api/providers` and
+  `/api/settings`.
 - `GET /api/skills` → `{skills:[{id, name, description, path}], skills_dir, user_skills_dir, query,
   include_session}`. Library skills are discovered recursively from `USER_SKILLS_DIR`
   (`/data/user-skills`, bind-mounted from the git-ignored `./user-skills`) and the read-only

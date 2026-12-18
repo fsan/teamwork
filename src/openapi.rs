@@ -1341,10 +1341,11 @@ pub fn spec() -> Value {
                 },
                 "ProviderModel": {
                     "type": "object",
+                    "description": "A model entry. Multiple entries may share the same upstream id when they have different names/options, enabling reusable named configurations of the same model.",
                     "required": ["id"],
                     "properties": {
-                        "id": { "type": "string" },
-                        "name": { "type": "string", "nullable": true },
+                        "id": { "type": "string", "description": "Upstream model ID sent to the provider/Pi." },
+                        "name": { "type": "string", "nullable": true, "description": "Display/configuration name. Use a distinct name to define another configuration for the same id." },
                         "options": { "$ref": "#/components/schemas/ModelOptions" }
                     }
                 },
@@ -1363,7 +1364,8 @@ pub fn spec() -> Value {
                         "compat": { "type": "object", "nullable": true },
                         "models": { "type": "array", "items": { "$ref": "#/components/schemas/ProviderModel" } }
                     },
-                    "additionalProperties": true
+                    "additionalProperties": true,
+                    "description": "Reusable provider connection and model catalogue. Seeded/merged from PROVIDERS_CONFIG_FILE (config/providers.json, supports ${VAR} / ${VAR:-fallback}) and editable via /api/providers."
                 },
                 "SettingsUpdateRequest": {
                     "type": "object",

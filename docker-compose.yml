@@ -115,6 +115,8 @@ services:
       DEFAULT_CWD: /workspace
       PI_PROVIDER: ${LLM_PROVIDER:-ollama}
       PI_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
       LLM_BASE_URL: ${LLM_BASE_URL:-http://model-relay:18999/v1}
       LLM_UPSTREAM_URL: ${LLM_UPSTREAM_URL:-http://host.docker.internal:11434}
       LLM_API: ${LLM_API:-openai-completions}
@@ -125,6 +127,7 @@ services:
       LLM_COMPAT_NO_REASONING_EFFORT: ${LLM_COMPAT_NO_REASONING_EFFORT:-1}
       MODEL_RELAY_URL: ${MODEL_RELAY_URL:-http://model-relay:18999}
       RELAY_ROUTES_FILE: /data/relay/routes.json
+      PROVIDERS_CONFIG_FILE: ${PROVIDERS_CONFIG_FILE:-/config/providers.json}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       AWS_REGION: ${AWS_REGION:-}
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
@@ -148,6 +151,7 @@ services:
       - ./workspace:/workspace
       - ./skills:/data/skills:ro
       - ./user-skills:/data/user-skills
+      - ./config:/config:ro
       - session-skills:/data/session-skills
       - agent-skills:/data/agent-skills
       - agent-state:/data/agent-state

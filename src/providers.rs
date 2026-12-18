@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::config::Config;
@@ -217,6 +218,231 @@ fn default_bedrock_template() -> ProviderTemplate {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ProviderCatalogDefaults {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub model_options: ModelOptions,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ProviderCatalogFile {
+    #[serde(default)]
+    pub defaults: ProviderCatalogDefaults,
+    #[serde(default)]
+    pub providers: Vec<ProviderTemplate>,
+}
+
+/// Expand `${NAME}` and `${NAME:-fallback}` placeholders from the process
+/// environment. Bare `$NAME` references are intentionally left untouched so
+/// provider credentials such as `$OPENAI_API_KEY` can still be resolved by Pi
+/// or the planner at request time.
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let expr = &after[..end];
+        let (name, default) = if let Some((n, d)) = expr.split_once(":-") {
+            (n.trim(), Some(d.to_string()))
+        } else if let Some((n, d)) = expr.split_once('-') {
+            (n.trim(), Some(d.to_string()))
+        } else {
+            (expr.trim(), None)
+        };
+        let value = if name.is_empty() {
+            String::new()
+        } else {
+            match std::env::var(name) {
+                Ok(v) if !v.is_empty() || default.is_none() => v,
+                _ => default.unwrap_or_default(),
+            }
+        };
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_env_in_value(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text.contains("${") {
+                *text = expand_env_vars(text);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                expand_env_in_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, item) in map.iter_mut() {
+                expand_env_in_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn load_provider_catalog(path: &std::path::Path) -> Option<ProviderCatalogFile> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut value: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "ignoring invalid provider catalogue");
+            return None;
+        }
+    };
+    expand_env_in_value(&mut value);
+    match serde_json::from_value::<ProviderCatalogFile>(value) {
+        Ok(catalog) => Some(catalog),
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "ignoring invalid provider catalogue");
+            None
+        }
+    }
+}
+
+fn apply_ollama_env_defaults(cfg: &Config, template: &ProviderTemplate) -> ProviderTemplate {
+    let mut out = template.clone();
+    if template_provider_id(&out) != "ollama" && !out.id.eq_ignore_ascii_case("ollama") {
+        return out;
+    }
+    if out.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        out.base_url = Some(ollama_upstream_base(cfg));
+    }
+    if out.api.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        out.api = Some(cfg.llm_api.clone());
+    }
+    if out.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        out.api_key = Some(cfg.llm_api_key.clone());
+    }
+    let env_defaults = default_ollama_options(cfg);
+    if out.compat.is_none() {
+        out.compat = env_defaults.compat.clone();
+    }
+    if out.models.is_empty() && !cfg.default_model.trim().is_empty() {
+        out.models.push(ProviderModel {
+            id: cfg.default_model.trim().to_string(),
+            name: Some(format!("{} ({})", out.name, cfg.default_model.trim())),
+            options: ModelOptions::default(),
+        });
+    }
+    for model in &mut out.models {
+        model.options = model.options.clone().normalized().merge_over(&env_defaults);
+    }
+    out
+}
+
+/// Merge the optional declarative provider/model catalogue file that ships
+/// with the deployment into app state. Providers and models that already exist
+/// in `Store` (for example ones edited through the UI) are preserved; missing
+/// providers/models are added. Catalogue defaults populate `Config` fallbacks
+/// and are overridden by saved Settings overrides.
+///
+/// Returns true when the file supplied at least one provider template, so the
+/// caller can skip seeding the built-in templates.
+pub fn apply_provider_catalog(cfg: &mut Config, store: &mut Store) -> bool {
+    let Some(catalog) = load_provider_catalog(&cfg.providers_config_file) else {
+        return false;
+    };
+    if let Some(provider) = catalog
+        .defaults
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.catalog_default_provider = Some(provider.chars().take(120).collect());
+    }
+    if let Some(model) = catalog
+        .defaults
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.catalog_default_model = Some(model.chars().take(160).collect());
+    }
+    let options = catalog.defaults.model_options.clone().normalized();
+    if !options.is_empty() {
+        cfg.catalog_default_model_options = options;
+    }
+    if catalog.providers.is_empty() {
+        return false;
+    }
+    for raw in catalog.providers {
+        let template = normalize_provider_template(raw)
+            .unwrap_or_else(|_| ProviderTemplate::default());
+        if template.id.is_empty() {
+            continue;
+        }
+        let template = apply_ollama_env_defaults(cfg, &template);
+        if let Some(existing) = store
+            .providers
+            .iter_mut()
+            .find(|p| p.id.eq_ignore_ascii_case(&template.id))
+        {
+            if existing.name.trim().is_empty() {
+                existing.name = template.name.clone();
+            }
+            if existing.provider.trim().is_empty() {
+                existing.provider = template.provider.clone();
+            }
+            if existing.api.is_none() {
+                existing.api = template.api.clone();
+            }
+            if existing.base_url.is_none() {
+                existing.base_url = template.base_url.clone();
+            }
+            if existing.api_key.is_none() {
+                existing.api_key = template.api_key.clone();
+            }
+            if existing.auth_header.is_none() {
+                existing.auth_header = template.auth_header;
+            }
+            for (k, v) in &template.headers {
+                existing.headers.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            for (k, v) in &template.env {
+                existing.env.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if existing.compat.is_none() {
+                existing.compat = template.compat.clone();
+            }
+            if existing.via_relay.is_none() {
+                existing.via_relay = template.via_relay;
+            }
+            for model in template.models {
+                let duplicate = existing.models.iter().any(|m| {
+                    m.id.eq_ignore_ascii_case(&model.id)
+                        && m.name.as_deref().unwrap_or("").trim().eq_ignore_ascii_case(
+                            model.name.as_deref().unwrap_or("").trim(),
+                        )
+                });
+                if !duplicate {
+                    existing.models.push(model);
+                }
+            }
+            existing.updated_at = unix_ms();
+        } else {
+            store.providers.push(template);
+        }
+    }
+    store.providers_initialized = true;
+    true
+}
+
 /// Seed the built-in Ollama, OpenAI and Amazon Bedrock provider templates on
 /// first run. Existing user templates are left untouched.
 pub fn seed_default_providers(store: &mut Store, cfg: &Config) {
@@ -335,30 +561,65 @@ pub fn find_template<'a>(store: &'a Store, key: &str) -> Option<&'a ProviderTemp
         })
 }
 
-fn find_template_model<'a>(
+fn find_template_models<'a>(
     template: &'a ProviderTemplate,
     model_id: &str,
-) -> Option<&'a ProviderModel> {
+) -> Vec<&'a ProviderModel> {
     let needle = model_id.trim();
     if needle.is_empty() {
-        return None;
+        return Vec::new();
+    }
+    let by_id: Vec<&ProviderModel> = template
+        .models
+        .iter()
+        .filter(|m| m.id.eq_ignore_ascii_case(needle))
+        .collect();
+    if !by_id.is_empty() {
+        return by_id;
     }
     template
         .models
         .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(needle))
-        .or_else(|| {
-            template
-                .models
-                .iter()
-                .find(|m| m.name.as_deref().map(|n| n.eq_ignore_ascii_case(needle)).unwrap_or(false))
+        .filter(|m| {
+            m.name
+                .as_deref()
+                .map(|n| n.eq_ignore_ascii_case(needle))
+                .unwrap_or(false)
         })
+        .collect()
 }
 
-pub fn template_model_options(template: &ProviderTemplate, model: &str) -> ModelOptions {
-    find_template_model(template, model)
+fn find_template_model<'a>(
+    template: &'a ProviderTemplate,
+    model_id: &str,
+) -> Option<&'a ProviderModel> {
+    find_template_models(template, model_id).into_iter().next()
+}
+
+/// Compute the effective options for a provider/model selection. A provider may
+/// contain several configurations for the same upstream model ID (distinct
+/// `name` + `options`); when the requested options match one of them, that
+/// configuration is used as the base instead of the canonical first entry.
+/// Returns `(canonical, effective)` where `canonical` is the entry emitted in
+/// the base provider config in Pi's models.json.
+fn resolve_model_options(
+    template: &ProviderTemplate,
+    model: &str,
+    requested: &ModelOptions,
+) -> (ModelOptions, ModelOptions) {
+    let requested = requested.clone().normalized();
+    let candidates = find_template_models(template, model);
+    let canonical = candidates
+        .first()
         .map(|m| m.options.clone().normalized())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let selected = candidates
+        .iter()
+        .find(|m| m.options.clone().normalized().model_level_eq(&requested))
+        .map(|m| m.options.clone().normalized())
+        .unwrap_or_else(|| canonical.clone());
+    let effective = requested.merge_over(&selected);
+    (canonical, effective)
 }
 
 fn alias_api_key(template: &ProviderTemplate) -> Option<String> {
@@ -454,13 +715,10 @@ pub fn resolve_provider(
             env: BTreeMap::new(),
         };
     };
-    let base_options = template_model_options(template, &model);
-    let effective = requested_options
-        .clone()
-        .normalized()
-        .merge_over(&base_options);
+    let (canonical_options, effective) =
+        resolve_model_options(template, &model, requested_options);
     let provider_id = template_provider_id(template);
-    let provider_key = if !effective.model_level_eq(&base_options)
+    let provider_key = if !effective.model_level_eq(&canonical_options)
         && alias_api_key(template).is_some()
     {
         alias_provider_key(template, &model, &effective)
@@ -609,10 +867,16 @@ pub fn sync_pi_models(cfg: &Config, store: &Store) {
                 routes.insert(template.id.clone(), Value::String(base));
             }
         }
+        // Pi keys models by ID, so emit one canonical entry per upstream model
+        // ID in the base provider config. Additional configurations for the
+        // same model ID are exposed through deterministic alias providers below
+        // when an agent/team selects them.
+        let mut seen_model_ids: HashSet<String> = HashSet::new();
         let mut models: Vec<Value> = template
             .models
             .iter()
             .filter(|m| !m.id.trim().is_empty())
+            .filter(|m| seen_model_ids.insert(m.id.trim().to_ascii_lowercase()))
             .map(|m| m.options.to_model_entry(m.id.trim(), m.name.as_deref()))
             .collect();
 
@@ -684,13 +948,9 @@ pub fn sync_pi_models(cfg: &Config, store: &Store) {
         let Some(model) = chat.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let base_options = template_model_options(template, model);
-        let effective = chat
-            .model_options
-            .clone()
-            .normalized()
-            .merge_over(&base_options);
-        if effective.model_level_eq(&base_options) {
+        let (canonical_options, effective) =
+            resolve_model_options(template, model, &chat.model_options);
+        if effective.model_level_eq(&canonical_options) {
             continue;
         }
         let Some(api_key) = alias_api_key(template) else {
@@ -937,7 +1197,7 @@ pub fn normalize_provider_template(mut template: ProviderTemplate) -> Result<Pro
     let mut seen: HashSet<String> = HashSet::new();
     for mut model in template.models {
         model.id = model.id.trim().chars().take(200).collect();
-        if model.id.is_empty() || !seen.insert(model.id.to_ascii_lowercase()) {
+        if model.id.is_empty() {
             continue;
         }
         model.name = model
@@ -947,6 +1207,17 @@ pub fn normalize_provider_template(mut template: ProviderTemplate) -> Result<Pro
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(160).collect());
         model.options = model.options.normalized();
+        // Allow multiple configurations for the same upstream model ID as long
+        // as they have distinct display names (for example "Creative" and
+        // "Precise" presets). Identical id+name rows are de-duplicated.
+        let unique_key = format!(
+            "{}\u{1f}{}",
+            model.id.to_ascii_lowercase(),
+            model.name.as_deref().unwrap_or("").to_ascii_lowercase()
+        );
+        if !seen.insert(unique_key) {
+            continue;
+        }
         models.push(model);
     }
     template.models = models;
@@ -1042,5 +1313,101 @@ mod tests {
         assert!(hosts.contains(&"api.openai.com".to_string()));
         assert!(hosts.contains(&"bedrock-runtime.*.amazonaws.com".to_string()));
         assert!(hosts.contains(&"host.docker.internal".to_string()));
+    }
+
+    #[test]
+    fn catalog_file_seeds_providers_models_and_defaults() {
+        let mut cfg = test_cfg("catalog");
+        let dir = std::env::temp_dir().join(format!(
+            "stormo-catalog-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("providers.json");
+        std::fs::write(
+            &path,
+            r#"{
+              "defaults": {"provider": "custom", "model": "m1"},
+              "providers": [{
+                "id": "custom",
+                "name": "Custom",
+                "provider": "custom",
+                "base_url": "https://example.test/v1",
+                "api_key": "${STORMOP_TEST_MISSING:-fallback-key}",
+                "models": [{"id": "m1", "name": "Model One", "options": {"temperature": 0.2}}]
+              }]
+            }"#,
+        )
+        .unwrap();
+        cfg.providers_config_file = path;
+        let mut store = Store::default();
+        assert!(apply_provider_catalog(&mut cfg, &mut store));
+        assert_eq!(store.providers.len(), 1);
+        assert_eq!(store.providers[0].id, "custom");
+        assert_eq!(
+            store.providers[0].base_url.as_deref(),
+            Some("https://example.test/v1")
+        );
+        assert_eq!(
+            store.providers[0].api_key.as_deref(),
+            Some("fallback-key")
+        );
+        assert_eq!(store.providers[0].models.len(), 1);
+        assert_eq!(cfg.catalog_default_provider.as_deref(), Some("custom"));
+        assert_eq!(cfg.catalog_default_model.as_deref(), Some("m1"));
+
+        // Merging again keeps existing entries and only adds missing ones.
+        store.providers[0].models.clear();
+        assert!(apply_provider_catalog(&mut cfg, &mut store));
+        assert_eq!(store.providers.len(), 1);
+        assert_eq!(store.providers[0].models.len(), 1);
+    }
+
+    #[test]
+    fn same_model_id_allows_named_configurations_and_aliases() {
+        let cfg = test_cfg("variants");
+        let mut template = default_ollama_template(&cfg);
+        template.models.push(ProviderModel {
+            id: "test-model".into(),
+            name: Some("Creative".into()),
+            options: ModelOptions {
+                temperature: Some(0.9),
+                ..Default::default()
+            },
+        });
+        let normalized = normalize_provider_template(template.clone()).unwrap();
+        assert_eq!(normalized.models.len(), 2);
+
+        let mut store = Store::default();
+        store.providers.push(normalized);
+        let canonical = resolve_provider(&cfg, &store, "ollama", "test-model", &ModelOptions::default());
+        let creative = resolve_provider(
+            &cfg,
+            &store,
+            "ollama",
+            "test-model",
+            &ModelOptions {
+                temperature: Some(0.9),
+                ..Default::default()
+            },
+        );
+        assert_eq!(canonical.provider_key, "ollama");
+        assert_ne!(creative.provider_key, "ollama");
+        assert!(creative.provider_key.starts_with("ollama__m"));
+        assert_eq!(creative.options.temperature, Some(0.9));
+
+        sync_pi_models(&cfg, &store);
+        let models: Value = serde_json::from_str(
+            &std::fs::read_to_string(cfg.pi_agent_dir.join("models.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            models["providers"]["ollama"]["models"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

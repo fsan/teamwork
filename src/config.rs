@@ -1,6 +1,8 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::state::ModelOptions;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: String,
@@ -17,6 +19,13 @@ pub struct Config {
     pub default_cwd: String,
     pub default_provider: String,
     pub default_model: String,
+    /// Optional declarative provider/model catalogue mounted with the deploy.
+    pub providers_config_file: PathBuf,
+    /// Defaults declared in the catalogue file (overridden by Settings and
+    /// used as a fallback over the environment defaults).
+    pub catalog_default_provider: Option<String>,
+    pub catalog_default_model: Option<String>,
+    pub catalog_default_model_options: ModelOptions,
     pub egress_proxy_host: String,
     pub egress_proxy_port: u16,
     pub default_network_policy: String,
@@ -69,6 +78,13 @@ impl Config {
             default_cwd: env_or("DEFAULT_CWD", "/workspace"),
             default_provider: env_or("PI_PROVIDER", "ollama"),
             default_model: env_or("PI_MODEL", ""),
+            providers_config_file: PathBuf::from(env_or(
+                "PROVIDERS_CONFIG_FILE",
+                "/config/providers.json",
+            )),
+            catalog_default_provider: None,
+            catalog_default_model: None,
+            catalog_default_model_options: ModelOptions::default(),
             egress_proxy_host,
             egress_proxy_port,
             default_network_policy,

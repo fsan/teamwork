@@ -271,6 +271,8 @@
   let teamDragId = null;
   const skillPickerStates = new WeakMap();
   const boundSkillPickers = new WeakSet();
+  const modelPickerStates = new WeakMap();
+  let openModelPickerRoot = null;
   const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/avif']);
   const MAX_PENDING_IMAGES = 8;
   const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
@@ -3942,6 +3944,468 @@
     fillModelOptions(scope, prefix, model && model.options ? model.options : {});
   }
 
+  function modelPickerStateFor(root) {
+    let st = modelPickerStates.get(root);
+    if (!st) {
+      st = { query: '', collapsed: new Set() };
+      modelPickerStates.set(root, st);
+    }
+    if (!(st.collapsed instanceof Set)) st.collapsed = new Set();
+    return st;
+  }
+
+  function safeCollectedModelOptions(scope, prefix) {
+    try {
+      return collectModelOptions(scope, prefix);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function normalizedOptionsForMatch(opts) {
+    const o = { ...(opts && typeof opts === 'object' ? opts : {}) };
+    if (o.extra && typeof o.extra === 'object' && !Array.isArray(o.extra)) {
+      const extra = { ...o.extra };
+      if (!o.compat && extra.compat && typeof extra.compat === 'object' && !Array.isArray(extra.compat)) {
+        o.compat = extra.compat;
+        delete extra.compat;
+      }
+      if (!o.sampling_params && extra.samplingParams && typeof extra.samplingParams === 'object' && !Array.isArray(extra.samplingParams)) {
+        o.sampling_params = extra.samplingParams;
+        delete extra.samplingParams;
+      }
+      if (Object.keys(extra).length) o.extra = extra;
+      else delete o.extra;
+    }
+    return o;
+  }
+
+  function stableOptionsString(opts) {
+    if (!opts || typeof opts !== 'object') return '';
+    const normalized = normalizedOptionsForMatch(opts);
+    const out = {};
+    for (const key of Object.keys(normalized).sort()) {
+      const value = normalized[key];
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const nested = {};
+        for (const nk of Object.keys(value).sort()) nested[nk] = value[nk];
+        out[key] = nested;
+      } else {
+        out[key] = value;
+      }
+    }
+    return JSON.stringify(out);
+  }
+
+  function modelOptionsSummary(opts) {
+    if (!opts || typeof opts !== 'object') return '';
+    const parts = [];
+    if (opts.thinking_level) parts.push(`thinking ${opts.thinking_level}`);
+    if (opts.temperature !== undefined && opts.temperature !== null) parts.push(`temp ${opts.temperature}`);
+    if (opts.top_p !== undefined && opts.top_p !== null) parts.push(`top_p ${opts.top_p}`);
+    if (opts.context_window) parts.push(`${Math.round(opts.context_window / 1000)}k ctx`);
+    if (opts.supports_images === true) parts.push('images');
+    if (opts.reasoning === true) parts.push('reasoning');
+    return parts.join(' · ');
+  }
+
+  function modelPickerDisplayText(root) {
+    const { providerEl, modelEl, options } = root._modelPicker;
+    const pid = providerEl.value.trim();
+    const mid = modelEl.value.trim();
+    if (!pid && !mid) return options.emptyLabel || 'Select model…';
+    const tpl = findProviderTemplate(pid);
+    const pname = (tpl && (tpl.name || tpl.id)) || pid || 'Provider';
+    if (!mid) return `${pname} / provider default`;
+    const entries = tpl && Array.isArray(tpl.models)
+      ? tpl.models.filter((m) => String(m.id || '').trim().toLowerCase() === mid.toLowerCase())
+      : [];
+    let entry = entries[0] || null;
+    if (entries.length > 1) {
+      const current = safeCollectedModelOptions(options.scope, options.prefix);
+      if (current) {
+        const expected = stableOptionsString(current);
+        entry = entries.find((m) => stableOptionsString(m.options || {}) === expected) || entry;
+      }
+    }
+    const mname = (entry && entry.name) || mid;
+    if (entry && entry.name && String(entry.id) !== String(entry.name)) {
+      return `${pname} / ${mname} (${entry.id})`;
+    }
+    return `${pname} / ${mname}`;
+  }
+
+  function syncModelPickerRoot(root) {
+    if (!root) return;
+    const trigger = root.querySelector('[data-model-picker-trigger]');
+    const valueEl = root.querySelector('[data-model-picker-value]');
+    const text = modelPickerDisplayText(root);
+    if (valueEl) valueEl.textContent = text;
+    if (trigger) trigger.title = text;
+  }
+
+  function syncModelPickerFor(providerEl) {
+    if (!providerEl) return;
+    const root = providerEl._modelPickerRoot;
+    if (root) syncModelPickerRoot(root);
+  }
+
+  function syncAllModelPickers() {
+    for (const providerEl of [els.ncProvider, els.ntProvider, els.daProvider, els.settingsProvider]) {
+      syncModelPickerFor(providerEl);
+    }
+    document.querySelectorAll('[data-field="provider"]').forEach((providerEl) => syncModelPickerFor(providerEl));
+  }
+
+  function modelPickerTreeHtml(root) {
+    const st = modelPickerStateFor(root);
+    const { providerEl, modelEl, options } = root._modelPicker;
+    const query = st.query.trim();
+    const currentPid = providerEl.value.trim().toLowerCase();
+    const currentMid = modelEl.value.trim().toLowerCase();
+    const currentOpts = safeCollectedModelOptions(options.scope, options.prefix);
+    const currentOptsStr = currentOpts ? stableOptionsString(currentOpts) : '';
+    const providers = providerTemplates()
+      .map((p) => {
+        const pid = String(p.id || p.provider || '').trim();
+        const models = Array.isArray(p.models) ? p.models : [];
+        return {
+          p,
+          pid,
+          name: p.name || pid,
+          provider: p.provider || '',
+          models: models.map((m, index) => ({ model: m, index, id: String(m.id || '').trim() })).filter((m) => m.id),
+        };
+      })
+      .filter((g) => g.pid);
+    const groups = [];
+    for (const group of providers) {
+      const providerHaystack = `${group.name} ${group.pid} ${group.provider}`;
+      const providerScore = query ? fuzzyScore(query, providerHaystack) : 1;
+      const scoredModels = group.models.map((item) => {
+        const haystack = `${item.model.name || ''} ${item.id} ${group.name} ${group.pid}`;
+        let score = query ? fuzzyScore(query, haystack) : 1;
+        if (query && providerScore >= 0) score = Math.max(score, providerScore);
+        return { ...item, score };
+      }).filter((item) => !query || item.score >= 0);
+      if (query && !scoredModels.length) continue;
+      let best = providerScore;
+      for (const item of scoredModels) best = Math.max(best, item.score);
+      groups.push({ ...group, models: scoredModels, best });
+    }
+    if (query) {
+      groups.sort((a, b) => b.best - a.best || a.name.localeCompare(b.name));
+      for (const group of groups) {
+        group.models.sort((a, b) => b.score - a.score || (a.model.name || a.id).localeCompare(b.model.name || b.id));
+      }
+    }
+    const clearHtml = options.allowEmpty
+      ? `<button type="button" class="model-picker-item model-picker-clear${!currentPid && !currentMid ? ' active' : ''}" data-picker-empty>
+          <span class="model-picker-item-name">↳ ${escapeHtml(options.emptyLabel || 'Use default')}</span>
+        </button>`
+      : '';
+    if (!groups.length) {
+      let customHtml = '';
+      if (query) {
+        const fallbackPid = providerEl.value.trim()
+          || (providerTemplates()[0] ? (providerTemplates()[0].id || providerTemplates()[0].provider) : '');
+        if (fallbackPid) {
+          customHtml = `<button type="button" class="model-picker-item model-picker-custom" data-picker-custom="${escapeHtml(query)}">
+            <span class="model-picker-item-name">Use custom model id “${escapeHtml(query)}”</span>
+            <span class="model-picker-item-meta muted">Provider: ${escapeHtml(fallbackPid)}</span>
+          </button>`;
+        }
+      }
+      return `${clearHtml}<div class="model-picker-empty">${query ? `No provider or model matches “${escapeHtml(query)}”.` : 'No provider/model templates yet. Add one in Settings → Provider / model templates.'}</div>${customHtml}`;
+    }
+    const groupsHtml = groups.map((group) => {
+      const collapsed = !query && st.collapsed.has(group.pid);
+      const itemHtml = group.models.map((item) => {
+        const m = item.model;
+        const matchesProvider = currentPid && (currentPid === group.pid.toLowerCase()
+          || currentPid === String(group.provider || '').toLowerCase());
+        const matchesModel = currentMid && item.id.toLowerCase() === currentMid;
+        let active = Boolean(matchesProvider && matchesModel);
+        if (active && group.models.filter((x) => x.id.toLowerCase() === currentMid).length > 1) {
+          active = stableOptionsString(m.options || {}) === (currentOptsStr || '');
+        }
+        const summary = modelOptionsSummary(m.options);
+        const label = m.name || item.id;
+        const meta = summary ? `${item.id} · ${summary}` : item.id;
+        return `<button type="button" class="model-picker-item${active ? ' active' : ''}" data-picker-item="${escapeHtml(group.pid)}" data-picker-index="${item.index}">
+          <span class="model-picker-item-name">${escapeHtml(label)}</span>
+          <span class="model-picker-item-meta muted">${escapeHtml(meta)}</span>
+        </button>`;
+      }).join('');
+      const sub = group.provider && group.provider !== group.pid ? ` · ${group.provider}` : '';
+      return `<div class="model-picker-group${collapsed ? ' collapsed' : ''}">
+        <button type="button" class="model-picker-group-head" data-picker-toggle="${escapeHtml(group.pid)}">
+          <span class="chev">▾</span>
+          <span class="model-picker-group-icon">📦</span>
+          <span class="model-picker-group-label">${escapeHtml(group.name)}<span class="muted">${escapeHtml(sub)}</span></span>
+          <span class="muted model-picker-group-count">${group.models.length}</span>
+        </button>
+        <div class="model-picker-group-body">${itemHtml}</div>
+      </div>`;
+    }).join('');
+    let customHtml = '';
+    if (query) {
+      const fallbackPid = providerEl.value.trim()
+        || (providerTemplates()[0] ? (providerTemplates()[0].id || providerTemplates()[0].provider) : '');
+      if (fallbackPid) {
+        customHtml = `<button type="button" class="model-picker-item model-picker-custom" data-picker-custom="${escapeHtml(query)}">
+          <span class="model-picker-item-name">Use custom model id “${escapeHtml(query)}”</span>
+          <span class="model-picker-item-meta muted">Provider: ${escapeHtml(fallbackPid)}</span>
+        </button>`;
+      }
+    }
+    return `${clearHtml}<div class="model-picker-tree">${groupsHtml}</div>${customHtml}`;
+  }
+
+  function renderModelPickerTree(root) {
+    const tree = root.querySelector('[data-model-picker-tree]');
+    if (!tree) return;
+    tree.innerHTML = modelPickerTreeHtml(root);
+    const search = root.querySelector('[data-model-picker-search]');
+    const clearBtn = root.querySelector('[data-model-picker-search-clear]');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !(search && search.value.trim()));
+  }
+
+  function positionModelPickerMenu(root) {
+    const menu = root.querySelector('[data-model-picker-menu]');
+    const trigger = root.querySelector('[data-model-picker-trigger]');
+    if (!menu || !trigger || menu.classList.contains('hidden')) return;
+    const rect = trigger.getBoundingClientRect();
+    const width = Math.max(340, Math.min(540, rect.width));
+    const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - width - 8));
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const openUp = spaceBelow < 220 && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(180, Math.min(380, openUp ? spaceAbove : spaceBelow));
+    menu.style.left = `${left}px`;
+    menu.style.width = `${width}px`;
+    menu.style.maxHeight = `${maxHeight}px`;
+    if (openUp) {
+      menu.style.top = '';
+      menu.style.bottom = `${window.innerHeight - rect.top + 4}px`;
+    } else {
+      menu.style.bottom = '';
+      menu.style.top = `${rect.bottom + 4}px`;
+    }
+  }
+
+  function closeAllModelPickers(exceptRoot = null) {
+    document.querySelectorAll('[data-model-picker]').forEach((root) => {
+      if (root === exceptRoot) return;
+      const menu = root.querySelector('[data-model-picker-menu]');
+      if (menu) menu.classList.add('hidden');
+    });
+    if (openModelPickerRoot && openModelPickerRoot !== exceptRoot) openModelPickerRoot = null;
+  }
+
+  function openModelPicker(root) {
+    syncModelPickerRoot(root);
+    closeAllModelPickers(root);
+    const st = modelPickerStateFor(root);
+    st.query = '';
+    const menu = root.querySelector('[data-model-picker-menu]');
+    const search = root.querySelector('[data-model-picker-search]');
+    if (search) search.value = '';
+    renderModelPickerTree(root);
+    if (menu) menu.classList.remove('hidden');
+    openModelPickerRoot = root;
+    positionModelPickerMenu(root);
+    if (search) {
+      requestAnimationFrame(() => {
+        search.focus();
+        search.select();
+      });
+    }
+  }
+
+  function closeModelPicker(root) {
+    const menu = root && root.querySelector('[data-model-picker-menu]');
+    if (menu) menu.classList.add('hidden');
+    if (openModelPickerRoot === root) openModelPickerRoot = null;
+  }
+
+  function setModelPickerSelection(root, providerId, modelId, modelOptions, clearOptions = false) {
+    if (!root) return;
+    const { providerEl, modelEl, options } = root._modelPicker;
+    const pid = String(providerId || '').trim();
+    const mid = String(modelId || '').trim();
+    if (pid) {
+      fillProviderSelect(providerEl, pid, options.allowEmpty === true);
+      providerEl.value = pid;
+    } else {
+      providerEl.value = '';
+    }
+    modelEl.value = mid;
+    if (clearOptions) fillModelOptions(options.scope, options.prefix, {});
+    else if (modelOptions && typeof modelOptions === 'object') fillModelOptions(options.scope, options.prefix, modelOptions);
+    closeModelPicker(root);
+    syncModelPickerRoot(root);
+  }
+
+  function attachModelPicker(providerEl, modelEl, options = {}) {
+    if (!providerEl || !modelEl) return null;
+    if (providerEl._modelPickerRoot) {
+      syncModelPickerRoot(providerEl._modelPickerRoot);
+      return providerEl._modelPickerRoot;
+    }
+    const legacyRow = providerEl.closest('.field-row');
+    if (!legacyRow || !legacyRow.parentNode) return null;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'field model-picker-field';
+    const label = options.label || 'Provider / model';
+    wrapper.innerHTML = `<span>${escapeHtml(label)}</span>
+      <div class="model-picker" data-model-picker>
+        <button type="button" class="model-picker-trigger" data-model-picker-trigger aria-haspopup="listbox">
+          <span class="model-picker-value" data-model-picker-value>Select model…</span>
+          <span class="chev">▾</span>
+        </button>
+        <div class="model-picker-menu hidden" data-model-picker-menu role="listbox">
+          <div class="model-picker-search-wrap">
+            <span class="model-picker-search-icon">⌕</span>
+            <input type="search" class="model-picker-search" data-model-picker-search placeholder="Fuzzy search providers or models…" autocomplete="off">
+            <button type="button" class="model-picker-search-clear hidden" data-model-picker-search-clear title="Clear search">×</button>
+          </div>
+          <div class="model-picker-tree-wrap" data-model-picker-tree></div>
+        </div>
+      </div>`;
+    legacyRow.parentNode.insertBefore(wrapper, legacyRow);
+    legacyRow.classList.add('model-legacy-row');
+    const root = wrapper.querySelector('[data-model-picker]');
+    root._modelPicker = {
+      providerEl,
+      modelEl,
+      options: {
+        scope: options.scope || document,
+        prefix: options.prefix ?? null,
+        allowEmpty: options.allowEmpty === true,
+        emptyLabel: options.emptyLabel || 'Use default',
+      },
+    };
+    providerEl._modelPickerRoot = root;
+    modelEl._modelPickerRoot = root;
+    const trigger = root.querySelector('[data-model-picker-trigger]');
+    const menu = root.querySelector('[data-model-picker-menu]');
+    const search = root.querySelector('[data-model-picker-search]');
+    const clearSearch = root.querySelector('[data-model-picker-search-clear]');
+    trigger.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (menu.classList.contains('hidden')) openModelPicker(root);
+      else closeModelPicker(root);
+    });
+    search.addEventListener('input', () => {
+      const st = modelPickerStateFor(root);
+      st.query = search.value || '';
+      renderModelPickerTree(root);
+      positionModelPickerMenu(root);
+    });
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeModelPicker(root);
+        trigger.focus();
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        const first = root.querySelector('[data-picker-item]:not(.active), [data-picker-item].active') || root.querySelector('[data-picker-item], [data-picker-custom]');
+        if (first) first.click();
+      }
+    });
+    if (clearSearch) {
+      clearSearch.addEventListener('click', () => {
+        search.value = '';
+        const st = modelPickerStateFor(root);
+        st.query = '';
+        renderModelPickerTree(root);
+        positionModelPickerMenu(root);
+        search.focus();
+      });
+    }
+    root.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const toggle = event.target.closest('[data-picker-toggle]');
+      if (toggle) {
+        const pid = toggle.getAttribute('data-picker-toggle') || '';
+        const st = modelPickerStateFor(root);
+        if (st.collapsed.has(pid)) st.collapsed.delete(pid);
+        else st.collapsed.add(pid);
+        renderModelPickerTree(root);
+        positionModelPickerMenu(root);
+        return;
+      }
+      const item = event.target.closest('[data-picker-item]');
+      if (item) {
+        const pid = item.getAttribute('data-picker-item') || '';
+        const idx = Number.parseInt(item.getAttribute('data-picker-index') || '', 10);
+        const tpl = findProviderTemplate(pid);
+        const entry = tpl && Array.isArray(tpl.models) && Number.isFinite(idx) ? tpl.models[idx] : null;
+        if (entry) setModelPickerSelection(root, pid, entry.id || '', entry.options || {});
+        return;
+      }
+      const emptyBtn = event.target.closest('[data-picker-empty]');
+      if (emptyBtn) {
+        const { providerEl, modelEl, options } = root._modelPicker;
+        providerEl.value = '';
+        modelEl.value = '';
+        fillModelOptions(options.scope, options.prefix, {});
+        closeModelPicker(root);
+        syncModelPickerRoot(root);
+        return;
+      }
+      const customBtn = event.target.closest('[data-picker-custom]');
+      if (customBtn) {
+        const customId = customBtn.getAttribute('data-picker-custom') || '';
+        const { providerEl, options } = root._modelPicker;
+        const pid = providerEl.value.trim()
+          || (providerTemplates()[0] ? (providerTemplates()[0].id || providerTemplates()[0].provider) : '');
+        if (!pid || !customId) return;
+        const tpl = findProviderTemplate(pid);
+        const entry = findProviderModel(tpl, customId);
+        setModelPickerSelection(root, pid, customId, entry && entry.options ? entry.options : {}, !entry);
+      }
+    });
+    syncModelPickerRoot(root);
+    return root;
+  }
+
+  function initModelPickers() {
+    attachModelPicker(els.ncProvider, els.ncModel, {
+      scope: document,
+      prefix: 'nc',
+      label: 'Provider / model',
+    });
+    attachModelPicker(els.ntProvider, els.ntModel, {
+      scope: document,
+      prefix: 'nt',
+      label: 'Provider / model (team default)',
+    });
+    attachModelPicker(els.daProvider, els.daModel, {
+      scope: document,
+      prefix: 'da',
+      label: 'Provider / model',
+    });
+    attachModelPicker(els.settingsProvider, els.settingsModel, {
+      scope: document,
+      prefix: 'settings',
+      label: 'Default provider / model',
+      allowEmpty: true,
+      emptyLabel: 'Use environment default',
+    });
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('[data-model-picker]')) closeAllModelPickers();
+    });
+    window.addEventListener('resize', () => {
+      if (openModelPickerRoot) positionModelPickerMenu(openModelPickerRoot);
+    });
+    window.addEventListener('scroll', () => {
+      if (openModelPickerRoot) positionModelPickerMenu(openModelPickerRoot);
+    }, true);
+  }
+
   function populateModelInputs() {
     const providerList = $('providerList');
     const modelList = $('modelList');
@@ -3979,6 +4443,7 @@
       select.value = current;
     });
     if (els.settingsModal && !els.settingsModal.classList.contains('hidden')) renderSettingsProvidersList();
+    syncAllModelPickers();
   }
 
   function workspaceOptions() {
@@ -4035,6 +4500,7 @@
     fillModelOptions(document, 'nc', (defaults.model_options && Object.keys(defaults.model_options).length)
       ? defaults.model_options
       : (defaultTplModel && defaultTplModel.options ? defaultTplModel.options : {}));
+    syncModelPickerFor(els.ncProvider);
     els.ncNetworkPolicy.value = defaults.network_policy || 'allowlist';
     els.ncAllow.value = (defaults.network_allow || []).join('\n');
     updateNewChatNetworkFields();
@@ -4069,6 +4535,7 @@
       ? chat.model_options
       : (editTplModel && editTplModel.options ? editTplModel.options : {});
     fillModelOptions(document, 'nc', savedOpts);
+    syncModelPickerFor(els.ncProvider);
     const net = chat.network || { mode: defaults.network_policy, allow: defaults.network_allow };
     els.ncNetworkPolicy.value = net.mode || 'allowlist';
     els.ncAllow.value = (net.allow || []).join('\n');
@@ -4309,9 +4776,17 @@
     fillProviderSelect(rowProvider, opts.provider || '', true);
     rowModel.value = opts.model || '';
     fillModelOptions(row, null, opts.model_options || {});
+    attachModelPicker(rowProvider, rowModel, {
+      scope: row,
+      prefix: null,
+      label: 'Provider / model (this agent)',
+      allowEmpty: true,
+      emptyLabel: 'Use team default',
+    });
     rowModel.addEventListener('change', () => {
       const provider = rowProvider.value || els.ntProvider.value;
       applyModelDefaultsForSelection(row, null, provider, rowModel.value.trim());
+      syncModelPickerFor(rowProvider);
     });
     if (opts.master) {
       const radio = row.querySelector('input[name="teamMaster"]');
@@ -4463,6 +4938,7 @@
     fillModelOptions(document, 'nt', (defaults.model_options && Object.keys(defaults.model_options).length)
       ? defaults.model_options
       : (ntDefaultModel && ntDefaultModel.options ? ntDefaultModel.options : {}));
+    syncModelPickerFor(els.ntProvider);
     els.ntNetworkPolicy.value = defaults.network_policy || 'allowlist';
     els.ntAllow.value = (defaults.network_allow || []).join('\n');
     updateNewTeamNetworkFields();
@@ -4535,6 +5011,7 @@
       ? team.model_options
       : (teamTplModel && teamTplModel.options ? teamTplModel.options : {});
     fillModelOptions(document, 'nt', teamOpts);
+    syncModelPickerFor(els.ntProvider);
     const net = team.network || { mode: defaults.network_policy, allow: defaults.network_allow };
     els.ntNetworkPolicy.value = net.mode || 'allowlist';
     els.ntAllow.value = (net.allow || []).join('\n');
@@ -4918,6 +5395,7 @@
     fillModelOptions(document, 'da', (defaults.model_options && Object.keys(defaults.model_options).length)
       ? defaults.model_options
       : (daTplModel && daTplModel.options ? daTplModel.options : {}));
+    syncModelPickerFor(els.daProvider);
     populateModelInputs();
     sessionSkills = [];
     skillPickerStates.delete(els.daSkills);
@@ -5232,6 +5710,7 @@
     if (typeof d.provider === 'string') fillProviderSelect(els.ncProvider, d.provider);
     if (typeof d.model === 'string') els.ncModel.value = d.model;
     if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nc', d.model_options);
+    syncModelPickerFor(els.ncProvider);
     if (typeof d.agent_name === 'string') els.ncAgentName.value = d.agent_name;
     if (typeof d.system_prompt === 'string') els.ncSystemPrompt.value = d.system_prompt;
     applyLimitsToForm('nc', d.limits);
@@ -5289,6 +5768,7 @@
     if (typeof d.provider === 'string') fillProviderSelect(els.ntProvider, d.provider);
     if (typeof d.model === 'string') els.ntModel.value = d.model;
     if (d.model_options && typeof d.model_options === 'object') fillModelOptions(document, 'nt', d.model_options);
+    syncModelPickerFor(els.ntProvider);
     const templateManagement = applyTeamManagementToForm(d.max_spawned_agents || 0);
     applyLimitsToForm('nt', d.limits);
     if (d.network && typeof d.network === 'object') {
@@ -5420,9 +5900,12 @@
       <div class="provider-model-row-head">
         <div class="field-row provider-model-fields">
           <label class="field"><span>Model ID</span><input data-model-field="id" value="${escapeHtml(model.id || '')}" placeholder="e.g. gpt-4.1" autocomplete="off"></label>
-          <label class="field"><span>Display name</span><input data-model-field="name" value="${escapeHtml(model.name || '')}" placeholder="Optional" autocomplete="off"></label>
+          <label class="field"><span>Configuration name</span><input data-model-field="name" value="${escapeHtml(model.name || '')}" placeholder="e.g. Creative, Precise" autocomplete="off"></label>
         </div>
-        <button type="button" class="btn ghost small danger" data-remove-provider-model>Remove</button>
+        <div class="provider-model-row-actions">
+          <button type="button" class="btn ghost small" data-duplicate-provider-model title="Duplicate this model configuration">⧉ Duplicate</button>
+          <button type="button" class="btn ghost small danger" data-remove-provider-model>Remove</button>
+        </div>
       </div>
       <details class="model-options">
         <summary>Model options <span class="muted">(thinking, limits, sampling)</span></summary>
@@ -5480,9 +5963,10 @@
         <span class="help">Bedrock authenticates with AWS credentials from the container environment or the env vars above. OpenAI can use the API key above or OPENAI_API_KEY from .env.</span>
       </details>
       <div class="provider-models-head">
-        <span>Models</span>
+        <span>Models and configurations</span>
         <button type="button" class="btn ghost small" data-add-provider-model>＋ Add model</button>
       </div>
+      <span class="help">Tip: add the same Model ID more than once with different Configuration names and options to create reusable presets (e.g. “Creative” vs “Precise”) for different agents and teams.</span>
       <div class="provider-models-list" data-provider-models>
         ${models.map((m) => providerModelRowHtml(m)).join('')}
       </div>
@@ -5498,6 +5982,28 @@
   function bindProviderModelRow(row) {
     const removeBtn = row.querySelector('[data-remove-provider-model]');
     if (removeBtn) removeBtn.addEventListener('click', () => row.remove());
+    const duplicateBtn = row.querySelector('[data-duplicate-provider-model]');
+    if (duplicateBtn) {
+      duplicateBtn.addEventListener('click', () => {
+        const clone = row.cloneNode(true);
+        row.querySelectorAll('[data-model-field], [data-opt]').forEach((control) => {
+          const key = control.dataset.modelField
+            ? `[data-model-field="${control.dataset.modelField}"]`
+            : `[data-opt="${control.dataset.opt}"]`;
+          const target = clone.querySelector(key);
+          if (target) target.value = control.value;
+        });
+        const nameInput = clone.querySelector('[data-model-field="name"]');
+        if (nameInput) {
+          const base = nameInput.value.trim() || 'Configuration';
+          nameInput.value = `${base} (copy)`;
+        }
+        row.after(clone);
+        bindProviderModelRow(clone);
+        nameInput?.focus();
+        nameInput?.select();
+      });
+    }
   }
 
   function readProviderCard(card) {
@@ -5653,6 +6159,7 @@
       ? d.model_options
       : (tplModel && tplModel.options ? tplModel.options : {});
     fillModelOptions(document, 'settings', opts);
+    syncModelPickerFor(els.settingsProvider);
     els.settingsCwd.value = d.cwd || '/workspace';
     els.settingsNetworkPolicy.value = d.network_policy || 'allowlist';
     els.settingsAllow.value = (d.network_allow || []).join('\n');
@@ -6388,6 +6895,7 @@
   }
 
   async function init() {
+    initModelPickers();
     bindEvents();
     await Promise.all([fetchState(), fetchModels(), fetchSkills(), fetchSettings(), fetchTemplates()]);
     connectEvents();

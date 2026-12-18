@@ -1,0 +1,133 @@
+name: herdr-chat
+
+services:
+  egress-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.proxy
+    environment:
+      PROXY_PORT: "8888"
+      HEALTH_PORT: "8088"
+      POLICY_FILE: /data/policy/policies.json
+      LOG_FILE: /data/policy/access.log.jsonl
+    volumes:
+      - policy-data:/data/policy
+    networks:
+      - agentnet
+      - egressnet
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  model-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile.relay
+    environment:
+      PORT: "18999"
+      UPSTREAM_URL: ${LLM_UPSTREAM_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "docker-host:host-gateway"
+    networks:
+      - agentnet
+      - egressnet
+    restart: unless-stopped
+
+  herdr:
+    build:
+      context: .
+      dockerfile: Dockerfile.herdr
+      args:
+        PI_VERSION: ${PI_VERSION:-1.10.0}
+        HERDR_VERSION: ${HERDR_VERSION:-0.9.5}
+    depends_on:
+      egress-proxy:
+        condition: service_healthy
+      model-relay:
+        condition: service_started
+    environment:
+      HERDR_SOCKET_PATH: /run/herdr/herdr.sock
+      HERDR_CONFIG_PATH: /data/herdr/config/herdr/config.toml
+      HERDR_DISABLE_SOUND: "1"
+      PI_CODING_AGENT_DIR: /data/pi-agent
+      PI_PROVIDER: ${LLM_PROVIDER:-ollama}
+      PI_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
+      LLM_API: ${LLM_API:-openai-completions}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://model-relay:18999/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-ollama}
+      LLM_CONTEXT_WINDOW: ${LLM_CONTEXT_WINDOW:-262144}
+      LLM_COMPAT_NO_DEVELOPER_ROLE: ${LLM_COMPAT_NO_DEVELOPER_ROLE:-1}
+      LLM_COMPAT_NO_REASONING_EFFORT: ${LLM_COMPAT_NO_REASONING_EFFORT:-1}
+      PI_SKIP_VERSION_CHECK: "1"
+      PI_OFFLINE: "1"
+      NODE_USE_ENV_PROXY: "1"
+      SKILLS_DIR: /data/skills
+      HOME: /root
+    volumes:
+      - ./workspace:/workspace
+      - ./skills:/data/skills:ro
+      - pi-agent:/data/pi-agent
+      - herdr-run:/run/herdr
+      - herdr-data:/data/herdr
+    networks:
+      - agentnet
+    restart: unless-stopped
+    stop_grace_period: 20s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    depends_on:
+      - herdr
+      - egress-proxy
+    environment:
+      BIND_ADDR: 0.0.0.0:3000
+      HERDR_SOCKET: /run/herdr/herdr.sock
+      PI_AGENT_DIR: /data/pi-agent
+      SKILLS_DIR: /data/skills
+      DATA_DIR: /data/app
+      POLICY_FILE: /data/policy/policies.json
+      DEFAULT_CWD: /workspace
+      PI_PROVIDER: ${LLM_PROVIDER:-ollama}
+      PI_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
+      EGRESS_PROXY_HOST: egress-proxy
+      EGRESS_PROXY_PORT: "8888"
+      DEFAULT_NETWORK_POLICY: ${DEFAULT_NETWORK_POLICY:-allowlist}
+      NETWORK_BACKEND: ${NETWORK_BACKEND:-egress-proxy}
+      RUST_LOG: ${RUST_LOG:-herdr_chat=info}
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      - herdr-run:/run/herdr
+      - pi-agent:/data/pi-agent:ro
+      - ./skills:/data/skills:ro
+      - policy-data:/data/policy
+      - app-data:/data/app
+    networks:
+      - frontend
+      - agentnet
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+networks:
+  frontend: {}
+  agentnet:
+    internal: true
+  egressnet: {}
+
+volumes:
+  herdr-run: {}
+  pi-agent: {}
+  herdr-data: {}
+  policy-data: {}
+  app-data: {}

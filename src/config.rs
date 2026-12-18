@@ -1,0 +1,127 @@
+use std::env;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind_addr: String,
+    pub herdr_socket: PathBuf,
+    pub pi_agent_dir: PathBuf,
+    pub skills_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub policy_file: PathBuf,
+    pub default_cwd: String,
+    pub default_provider: String,
+    pub default_model: String,
+    pub egress_proxy_host: String,
+    pub egress_proxy_port: u16,
+    pub default_network_policy: String,
+    pub network_default_allow: Vec<String>,
+    pub network_backend: String,
+    pub max_terminal_lines: u32,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        let data_dir = PathBuf::from(env_or("DATA_DIR", "/data/app"));
+        let policy_file = PathBuf::from(env_or("POLICY_FILE", "/data/policy/policies.json"));
+        let egress_proxy_host = env_or("EGRESS_PROXY_HOST", "egress-proxy");
+        let egress_proxy_port = env_or("EGRESS_PROXY_PORT", "8888")
+            .parse()
+            .unwrap_or(8888);
+        let default_network_policy =
+            normalize_policy_mode(&env_or("DEFAULT_NETWORK_POLICY", "allowlist"));
+        let network_default_allow = parse_allow_list(&env_or("NETWORK_DEFAULT_ALLOW", ""));
+        let max_terminal_lines = env_or("MAX_TERMINAL_LINES", "240")
+            .parse()
+            .unwrap_or(240);
+
+        Self {
+            bind_addr: env_or("BIND_ADDR", "0.0.0.0:3000"),
+            herdr_socket: PathBuf::from(env_or("HERDR_SOCKET", "/run/herdr/herdr.sock")),
+            pi_agent_dir: PathBuf::from(env_or("PI_AGENT_DIR", "/data/pi-agent")),
+            skills_dir: PathBuf::from(env_or("SKILLS_DIR", "/data/skills")),
+            data_dir,
+            policy_file,
+            default_cwd: env_or("DEFAULT_CWD", "/workspace"),
+            default_provider: env_or("PI_PROVIDER", "ollama"),
+            default_model: env_or("PI_MODEL", ""),
+            egress_proxy_host,
+            egress_proxy_port,
+            default_network_policy,
+            network_default_allow,
+            network_backend: env_or("NETWORK_BACKEND", "egress-proxy"),
+            max_terminal_lines,
+        }
+    }
+
+    pub fn proxy_url_for_token(&self, token: &str) -> String {
+        format!(
+            "http://{}:{}@{}:{}",
+            token, token, self.egress_proxy_host, self.egress_proxy_port
+        )
+    }
+
+    pub fn access_log_path(&self) -> PathBuf {
+        self.policy_file
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("/data/policy"))
+            .join("access.log.jsonl")
+    }
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    match env::var(key) {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => default.to_string(),
+    }
+}
+
+pub fn normalize_policy_mode(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "deny" | "offline" | "blocked" => "none".to_string(),
+        "unrestricted" | "full" | "allow" | "open" => "unrestricted".to_string(),
+        _ => "allowlist".to_string(),
+    }
+}
+
+pub fn parse_allow_list(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in input.split(|c| c == ',' || c == '\n' || c == ';') {
+        let entry = normalize_allow_entry(raw);
+        if !entry.is_empty() && !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+pub fn normalize_allow_entry(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return s;
+    }
+    if let Some(pos) = s.find("://") {
+        s = s[pos + 3..].to_string();
+    }
+    if let Some(pos) = s.find('/') {
+        s.truncate(pos);
+    }
+    if let Some(pos) = s.rfind('@') {
+        s = s[pos + 1..].to_string();
+    }
+    // Strip port unless it is a bracketed IPv6 address.
+    if !s.starts_with('[') {
+        if let Some(pos) = s.rfind(':') {
+            if s[pos + 1..].chars().all(|c| c.is_ascii_digit()) {
+                s.truncate(pos);
+            }
+        }
+    }
+    while s.starts_with('.') {
+        s.remove(0);
+    }
+    if let Some(rest) = s.strip_prefix("*.") {
+        s = rest.to_string();
+    }
+    s
+}

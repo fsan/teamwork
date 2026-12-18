@@ -1,0 +1,80 @@
+#!/bin/sh
+set -eu
+
+export HOME=/root
+export PI_CODING_AGENT_DIR=/data/pi-agent
+export PI_SKIP_VERSION_CHECK=1
+export PI_OFFLINE=1
+export NODE_USE_ENV_PROXY=1
+export HERDR_SOCKET_PATH=/run/herdr/herdr.sock
+export XDG_CONFIG_HOME=/data/herdr/config
+export XDG_STATE_HOME=/data/herdr/state
+export HERDR_CONFIG_PATH=/data/herdr/config/herdr/config.toml
+
+mkdir -p /data/pi-agent /data/herdr/config/herdr /data/herdr/state /run/herdr /workspace
+
+# Generate Pi provider configuration from container environment on each start.
+python3 - <<'PY'
+import json, os
+
+provider = os.environ.get("LLM_PROVIDER", "ollama")
+model = os.environ.get("LLM_MODEL", "")
+api = os.environ.get("LLM_API", "openai-completions")
+base_url = os.environ.get("LLM_BASE_URL", "http://model-relay:18999/v1")
+api_key = os.environ.get("LLM_API_KEY", "ollama")
+try:
+    context = int(os.environ.get("LLM_CONTEXT_WINDOW", "262144"))
+except ValueError:
+    context = 262144
+models = []
+if model:
+    models.append({
+        "id": model,
+        "name": f"{provider} ({model})",
+        "contextWindow": context,
+    })
+compat = {}
+if os.environ.get("LLM_COMPAT_NO_DEVELOPER_ROLE", "1") == "1":
+    compat["supportsDeveloperRole"] = False
+if os.environ.get("LLM_COMPAT_NO_REASONING_EFFORT", "1") == "1":
+    compat["supportsReasoningEffort"] = False
+provider_cfg = {
+    "baseUrl": base_url,
+    "api": api,
+    "apiKey": api_key,
+    "models": models,
+}
+if compat:
+    provider_cfg["compat"] = compat
+with open("/data/pi-agent/models.json", "w", encoding="utf-8") as fh:
+    json.dump({"providers": {provider: provider_cfg}}, fh, indent=2)
+skills_dir = os.environ.get("SKILLS_DIR", "/data/skills")
+settings = {
+    "defaultProvider": provider,
+    "defaultModel": model,
+    "defaultProjectTrust": "always",
+    "enableInstallTelemetry": False,
+    "lastChangelogVersion": "1.10.0",
+}
+if os.path.isdir(skills_dir):
+    settings["skills"] = [skills_dir]
+with open("/data/pi-agent/settings.json", "w", encoding="utf-8") as fh:
+    json.dump(settings, fh, indent=2)
+PY
+
+cat > "$HERDR_CONFIG_PATH" <<'EOF'
+[update]
+manifest_check = false
+EOF
+
+# Install Herdr's official Pi integration so agents report state and session
+# paths back through the socket API (used by the web UI for conversations).
+herdr integration install pi >/dev/null 2>&1 || true
+
+# Install the Herdr Chat team extension (registers team_message / team_roster
+# tools and appends team context when HERDR_TEAM_TOKEN is present).
+mkdir -p "$PI_CODING_AGENT_DIR/extensions"
+cp /usr/local/share/herdr-chat-team.ts "$PI_CODING_AGENT_DIR/extensions/herdr-chat-team.ts"
+
+# Pi runs inside Herdr's PTY panes. The server stays in the foreground.
+exec herdr server

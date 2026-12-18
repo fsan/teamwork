@@ -1,0 +1,626 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{normalize_allow_entry, Config};
+use crate::pi_session::{resolve_session_path, SessionCache, SessionSummary};
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkPolicy {
+    #[serde(default = "default_policy_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+fn default_policy_mode() -> String {
+    "allowlist".to_string()
+}
+
+impl Default for NetworkPolicy {
+    fn default() -> Self {
+        Self {
+            mode: default_policy_mode(),
+            allow: Vec::new(),
+        }
+    }
+}
+
+impl NetworkPolicy {
+    pub fn normalized(mut self) -> Self {
+        self.mode = crate::config::normalize_policy_mode(&self.mode);
+        let mut dedup = Vec::new();
+        for raw in self.allow {
+            let entry = normalize_allow_entry(&raw);
+            if !entry.is_empty() && !dedup.contains(&entry) {
+                dedup.push(entry);
+            }
+        }
+        self.allow = dedup;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub network: NetworkPolicy,
+    #[serde(default)]
+    pub created_at: u64,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_role: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamMeta {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    pub workspace_id: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Store {
+    #[serde(default)]
+    pub chats: HashMap<String, ChatMeta>,
+    #[serde(default)]
+    pub teams: HashMap<String, TeamMeta>,
+}
+
+impl Store {
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    pub fn ensure_chat(&mut self, pane_id: &str, cfg: &Config) -> bool {
+        if self.chats.contains_key(pane_id) {
+            return false;
+        }
+        let meta = ChatMeta {
+            title: None,
+            agent_name: None,
+            network: NetworkPolicy {
+                mode: cfg.default_network_policy.clone(),
+                allow: cfg.network_default_allow.clone(),
+            },
+            created_at: unix_ms(),
+            token: uuid::Uuid::new_v4().simple().to_string(),
+            team_id: None,
+            team_role: None,
+            skills: Vec::new(),
+        };
+        self.chats.insert(pane_id.to_string(), meta);
+        true
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct WorkspaceView {
+    pub id: String,
+    pub label: String,
+    pub number: usize,
+    pub focused: bool,
+    pub active_tab_id: String,
+    pub chat_count: usize,
+    pub cwd: Option<String>,
+    pub agent_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ChatView {
+    pub id: String,
+    pub pane_id: String,
+    pub terminal_id: String,
+    pub workspace_id: String,
+    pub workspace_label: String,
+    pub workspace_number: usize,
+    pub tab_id: String,
+    pub tab_label: String,
+    pub title: String,
+    pub agent_name: Option<String>,
+    pub agent_kind: Option<String>,
+    pub status: String,
+    pub status_label: String,
+    pub interactive_ready: bool,
+    pub launch_pending: bool,
+    pub cwd: Option<String>,
+    pub focused: bool,
+    pub session_path: Option<String>,
+    pub session_id: Option<String>,
+    pub model: Option<String>,
+    pub message_revision: String,
+    pub message_count: usize,
+    pub preview: String,
+    pub last_activity: Option<String>,
+    pub last_activity_ms: Option<u64>,
+    pub created_at: u64,
+    pub network: NetworkPolicy,
+    pub has_session: bool,
+    pub team_id: Option<String>,
+    pub team_name: Option<String>,
+    pub team_role: Option<String>,
+    pub skills: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AppView {
+    pub connected: bool,
+    pub error: Option<String>,
+    pub herdr_version: Option<String>,
+    pub generated_at: u64,
+    pub workspaces: Vec<WorkspaceView>,
+    pub chats: Vec<ChatView>,
+    pub network_backend: String,
+}
+
+impl AppView {
+    pub fn disconnected(cfg: &Config, error: String) -> Self {
+        Self {
+            connected: false,
+            error: Some(error),
+            herdr_version: None,
+            generated_at: unix_ms(),
+            workspaces: Vec::new(),
+            chats: Vec::new(),
+            network_backend: cfg.network_backend.clone(),
+        }
+    }
+
+    pub fn find_chat(&self, id: &str) -> Option<&ChatView> {
+        self.chats.iter().find(|c| c.id == id)
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct SnapshotRaw {
+    version: Option<String>,
+    workspaces: Vec<WorkspaceRaw>,
+    tabs: Vec<TabRaw>,
+    panes: Vec<PaneRaw>,
+    agents: Vec<AgentRaw>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(default)]
+struct WorkspaceRaw {
+    workspace_id: String,
+    number: usize,
+    label: String,
+    focused: bool,
+    active_tab_id: String,
+    agent_status: String,
+    pane_count: usize,
+    tab_count: usize,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(default)]
+struct TabRaw {
+    tab_id: String,
+    workspace_id: String,
+    number: usize,
+    label: String,
+    focused: bool,
+    agent_status: String,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(default)]
+struct PaneRaw {
+    pane_id: String,
+    terminal_id: String,
+    workspace_id: String,
+    tab_id: String,
+    focused: bool,
+    cwd: Option<String>,
+    foreground_cwd: Option<String>,
+    agent: Option<String>,
+    agent_status: String,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(default)]
+struct AgentRaw {
+    pane_id: String,
+    terminal_id: String,
+    workspace_id: String,
+    tab_id: String,
+    name: Option<String>,
+    agent: Option<String>,
+    agent_status: String,
+    title: Option<String>,
+    display_agent: Option<String>,
+    interactive_ready: bool,
+    launch_pending: bool,
+    focused: bool,
+    cwd: Option<String>,
+    foreground_cwd: Option<String>,
+    agent_session: Option<AgentSessionRaw>,
+    state_labels: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+#[serde(default)]
+struct AgentSessionRaw {
+    kind: String,
+    value: String,
+    source: String,
+    agent: String,
+}
+
+fn parse_snapshot(value: Value) -> SnapshotRaw {
+    serde_json::from_value(value).unwrap_or_default()
+}
+
+/// Build the UI view from a Herdr session snapshot and update app metadata for
+/// newly discovered agents. Returns (view, store_changed).
+pub fn build_view(
+    snapshot_value: Value,
+    store: &mut Store,
+    cache: &SessionCache,
+    cfg: &Config,
+) -> (AppView, bool) {
+    let snapshot: SnapshotRaw = parse_snapshot(snapshot_value);
+    let mut store_changed = false;
+
+    let workspace_by_id: HashMap<String, WorkspaceRaw> = snapshot
+        .workspaces
+        .iter()
+        .cloned()
+        .map(|w| (w.workspace_id.clone(), w))
+        .collect();
+    let tab_by_id: HashMap<String, TabRaw> = snapshot
+        .tabs
+        .iter()
+        .cloned()
+        .map(|t| (t.tab_id.clone(), t))
+        .collect();
+    let pane_by_id: HashMap<String, PaneRaw> = snapshot
+        .panes
+        .iter()
+        .cloned()
+        .map(|p| (p.pane_id.clone(), p))
+        .collect();
+
+    let mut chats: Vec<(usize, usize, usize, ChatView)> = Vec::new();
+    for agent in &snapshot.agents {
+        if agent.pane_id.is_empty() {
+            continue;
+        }
+        if store.ensure_chat(&agent.pane_id, cfg) {
+            store_changed = true;
+        }
+        let meta = store
+            .chats
+            .get(&agent.pane_id)
+            .cloned()
+            .unwrap_or_else(|| ChatMeta {
+                title: None,
+                agent_name: None,
+                network: NetworkPolicy {
+                    mode: cfg.default_network_policy.clone(),
+                    allow: cfg.network_default_allow.clone(),
+                },
+                created_at: unix_ms(),
+                token: uuid::Uuid::new_v4().simple().to_string(),
+                team_id: None,
+                team_role: None,
+                skills: Vec::new(),
+            });
+        let team = meta
+            .team_id
+            .as_deref()
+            .and_then(|id| store.teams.get(id));
+        let workspace = workspace_by_id.get(&agent.workspace_id);
+        let tab = tab_by_id.get(&agent.tab_id);
+        let pane = pane_by_id.get(&agent.pane_id);
+        let workspace_label = workspace
+            .map(|w| w.label.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Workspace".into());
+        let tab_label = tab
+            .map(|t| t.label.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+        let agent_name = agent.name.clone();
+        let title = choose_title(
+            meta.title.as_deref(),
+            tab,
+            agent_name.as_deref(),
+            agent
+                .display_agent
+                .as_deref()
+                .or(agent.title.as_deref()),
+            agent
+                .agent
+                .as_deref()
+                .unwrap_or("Pi agent"),
+        );
+        let cwd = agent
+            .foreground_cwd
+            .clone()
+            .or_else(|| agent.cwd.clone())
+            .or_else(|| pane.and_then(|p| p.foreground_cwd.clone()))
+            .or_else(|| pane.and_then(|p| p.cwd.clone()));
+
+        let reported_path = agent
+            .agent_session
+            .as_ref()
+            .filter(|s| s.kind == "path")
+            .map(|s| s.value.as_str());
+        let reported_id = agent
+            .agent_session
+            .as_ref()
+            .filter(|s| s.kind == "id")
+            .map(|s| s.value.as_str());
+        let session_path = resolve_session_path(&cfg.pi_agent_dir, reported_path, reported_id);
+        let session_path_string = session_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+        let summary = session_path
+            .as_ref()
+            .map(|path| cache.refresh(path))
+            .unwrap_or_default();
+
+        let status = normalize_status(&agent.agent_status, agent.launch_pending);
+        let status_label = status_label(&status, &agent.state_labels);
+        let model = summary
+            .model
+            .clone()
+            .or_else(|| {
+                agent
+                    .state_labels
+                    .get("model")
+                    .cloned()
+            });
+        let has_session = summary.exists;
+
+        let chat = ChatView {
+            id: agent.pane_id.clone(),
+            pane_id: agent.pane_id.clone(),
+            terminal_id: if agent.terminal_id.is_empty() {
+                pane.map(|p| p.terminal_id.clone()).unwrap_or_default()
+            } else {
+                agent.terminal_id.clone()
+            },
+            workspace_id: agent.workspace_id.clone(),
+            workspace_label,
+            workspace_number: workspace.map(|w| w.number).unwrap_or(usize::MAX),
+            tab_id: agent.tab_id.clone(),
+            tab_label,
+            title,
+            agent_name,
+            agent_kind: agent.agent.clone(),
+            status,
+            status_label,
+            interactive_ready: agent.interactive_ready,
+            launch_pending: agent.launch_pending,
+            cwd,
+            focused: agent.focused,
+            session_path: session_path_string.clone(),
+            session_id: summary
+                .session_id
+                .clone()
+                .or_else(|| reported_id.map(ToOwned::to_owned)),
+            model,
+            message_revision: session_summary_revision(&summary, session_path_string.as_deref()),
+            message_count: summary.message_count,
+            preview: summary.preview.clone(),
+            last_activity: summary.last_activity.clone(),
+            last_activity_ms: summary.last_activity_ms,
+            created_at: meta.created_at,
+            network: meta.network.normalized(),
+            has_session,
+            team_id: meta.team_id.clone(),
+            team_name: team.map(|t| t.name.clone()),
+            team_role: meta.team_role.clone(),
+            skills: meta.skills.clone(),
+        };
+        let tab_number = tab.map(|t| t.number).unwrap_or(usize::MAX);
+        let pane_order = pane_order_key(&agent.pane_id);
+        chats.push((chat.workspace_number, tab_number, pane_order, chat));
+    }
+    chats.sort_by(|a, b| {
+        (a.0, a.1, a.2)
+            .cmp(&(b.0, b.1, b.2))
+            .then_with(|| a.3.title.cmp(&b.3.title))
+    });
+    let chats: Vec<ChatView> = chats.into_iter().map(|(_, _, _, c)| c).collect();
+
+    let mut workspaces: Vec<WorkspaceView> = snapshot
+        .workspaces
+        .iter()
+        .map(|w| {
+            let chat_count = chats
+                .iter()
+                .filter(|c| c.workspace_id == w.workspace_id)
+                .count();
+            let cwd = snapshot
+                .panes
+                .iter()
+                .find(|p| p.workspace_id == w.workspace_id)
+                .and_then(|p| p.foreground_cwd.clone().or_else(|| p.cwd.clone()));
+            WorkspaceView {
+                id: w.workspace_id.clone(),
+                label: w.label.clone(),
+                number: w.number,
+                focused: w.focused,
+                active_tab_id: w.active_tab_id.clone(),
+                chat_count,
+                cwd,
+                agent_status: w.agent_status.clone(),
+            }
+        })
+        .collect();
+    workspaces.sort_by_key(|w| w.number);
+
+    (
+        AppView {
+            connected: true,
+            error: None,
+            herdr_version: snapshot.version,
+            generated_at: unix_ms(),
+            workspaces,
+            chats,
+            network_backend: cfg.network_backend.clone(),
+        },
+        store_changed,
+    )
+}
+
+fn session_summary_revision(summary: &SessionSummary, path: Option<&str>) -> String {
+    if path.is_none() {
+        "none".into()
+    } else if !summary.exists {
+        format!("pending:{}", summary.revision)
+    } else {
+        summary.revision.clone()
+    }
+}
+
+fn pane_order_key(pane_id: &str) -> usize {
+    pane_id
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.strip_prefix('p'))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(usize::MAX)
+}
+
+fn choose_title(
+    meta_title: Option<&str>,
+    tab: Option<&TabRaw>,
+    agent_name: Option<&str>,
+    display: Option<&str>,
+    kind: &str,
+) -> String {
+    if let Some(title) = meta_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return title.to_string();
+    }
+    if let Some(agent_name) = agent_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return agent_name.to_string();
+    }
+    if let Some(tab) = tab {
+        let label = tab.label.trim();
+        if !label.is_empty() && label.parse::<usize>().is_err() {
+            return label.to_string();
+        }
+    }
+    if let Some(display) = display.map(str::trim).filter(|s| !s.is_empty()) {
+        return display.to_string();
+    }
+    format!("{} agent", kind)
+}
+
+fn normalize_status(status: &str, launch_pending: bool) -> String {
+    if launch_pending {
+        return "starting".into();
+    }
+    match status {
+        "idle" | "working" | "blocked" | "done" | "unknown" => status.to_string(),
+        _ => "unknown".into(),
+    }
+}
+
+fn status_label(status: &str, labels: &HashMap<String, String>) -> String {
+    if let Some(label) = labels.get(status) {
+        if !label.trim().is_empty() {
+            return label.clone();
+        }
+    }
+    match status {
+        "idle" => "Ready",
+        "working" => "Working",
+        "blocked" => "Needs input",
+        "done" => "Done",
+        "starting" => "Starting",
+        _ => "Unknown",
+    }
+    .to_string()
+}
+
+#[derive(Debug, Serialize)]
+pub struct PolicyFile {
+    pub version: u32,
+    pub updated_at: u64,
+    pub tokens: HashMap<String, PolicyToken>,
+    pub always_allow: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PolicyToken {
+    pub chat_id: String,
+    pub agent: Option<String>,
+    pub policy: String,
+    pub allow: Vec<String>,
+    pub updated_at: u64,
+}
+
+pub fn write_policy_file(cfg: &Config, store: &Store) {
+    let mut tokens = HashMap::new();
+    for (chat_id, meta) in &store.chats {
+        let network = meta.network.clone().normalized();
+        tokens.insert(
+            meta.token.clone(),
+            PolicyToken {
+                chat_id: chat_id.clone(),
+                agent: meta.agent_name.clone(),
+                policy: network.mode,
+                allow: network.allow,
+                updated_at: unix_ms(),
+            },
+        );
+    }
+    let file = PolicyFile {
+        version: 1,
+        updated_at: unix_ms(),
+        tokens,
+        always_allow: cfg.network_default_allow.clone(),
+    };
+    if let Some(parent) = cfg.policy_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&file) {
+        let tmp = cfg.policy_file.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &cfg.policy_file);
+        }
+    }
+}

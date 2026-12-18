@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1017">
+  <title>Herdr Chat · Pi agents</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand">
+          <div class="brand-mark">π</div>
+          <div class="brand-text">
+            <div class="brand-title">Herdr Chat</div>
+            <div class="brand-sub" id="connStatus"><span class="dot amber"></span> Connecting…</div>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <button id="newTeamBtn" class="btn ghost icon-btn" title="New agent team" aria-label="New agent team">👥</button>
+          <button id="newChatBtn" class="btn primary icon-btn" title="New agent chat" aria-label="New agent chat">＋</button>
+        </div>
+      </div>
+      <div id="errorBanner" class="error-banner hidden"></div>
+      <div class="search-wrap">
+        <span class="search-icon">⌕</span>
+        <input id="searchInput" type="search" placeholder="Search agents and chats" autocomplete="off">
+      </div>
+      <div id="chatList" class="chat-list" role="list"></div>
+      <div class="sidebar-foot">
+        <span id="backendLabel">egress proxy</span>
+        <span id="chatCount">0 chats</span>
+      </div>
+    </aside>
+
+    <main id="main" class="main">
+      <div id="emptyState" class="empty-state">
+        <div class="empty-mark">π</div>
+        <h1>Your herd, in one chat</h1>
+        <p>Create a Pi coding agent inside Herdr, send it work, watch the conversation, pause or cancel a run, and control its internet access — all from a familiar chat interface.</p>
+        <div class="empty-actions">
+          <button id="emptyNewChatBtn" class="btn primary">Start a new agent chat</button>
+          <button id="emptyNewTeamBtn" class="btn ghost">Create an agent team</button>
+        </div>
+        <div class="empty-hint">Herdr keeps every agent running in its own terminal pane.</div>
+      </div>
+
+      <div id="chatView" class="chat-view hidden">
+        <header class="chat-header">
+          <button id="backBtn" class="btn ghost icon-btn mobile-only" aria-label="Back to chats">‹</button>
+          <div id="chatAvatar" class="avatar large">π</div>
+          <div class="chat-head-text">
+            <div class="chat-title-row">
+              <h2 id="chatTitle">Agent</h2>
+              <span id="statusPill" class="status-pill">Ready</span>
+            </div>
+            <div class="chat-meta" id="chatMeta">workspace · cwd</div>
+          </div>
+          <div class="chat-actions">
+            <button id="networkBtn" class="btn ghost" title="Control internet access">🛡 Network</button>
+            <button id="terminalBtn" class="btn ghost" title="Inspect Herdr terminal">⌨ Terminal</button>
+            <button id="renameBtn" class="btn ghost icon-btn" title="Rename chat" aria-label="Rename chat">✎</button>
+            <button id="deleteBtn" class="btn ghost danger icon-btn" title="Close chat and agent" aria-label="Close chat">🗑</button>
+          </div>
+        </header>
+
+        <div id="chatBanner" class="chat-banner hidden"></div>
+
+        <section id="teamView" class="team-view hidden" aria-label="Team agent panes">
+          <div id="teamBar" class="team-bar"></div>
+          <div id="teamPanes" class="team-panes"></div>
+        </section>
+
+        <section id="messages" class="messages" aria-live="polite"></section>
+
+        <section id="livePanel" class="live-panel hidden">
+          <details open>
+            <summary>
+              <span class="spinner small"></span>
+              <span id="liveTitle">Live terminal output</span>
+              <span class="live-note">from Herdr</span>
+            </summary>
+            <pre id="liveText"></pre>
+          </details>
+        </section>
+
+        <div id="keyBar" class="key-bar hidden">
+          <span class="key-bar-label">Agent needs input:</span>
+          <button class="key-btn" data-key="esc">Esc</button>
+          <button class="key-btn" data-key="enter">Enter</button>
+          <button class="key-btn" data-key="up">↑</button>
+          <button class="key-btn" data-key="down">↓</button>
+          <button class="key-btn" data-key="1">1</button>
+          <button class="key-btn" data-key="2">2</button>
+          <button class="key-btn" data-key="y">y</button>
+          <button class="key-btn" data-key="n">n</button>
+          <button class="key-btn danger" data-key="ctrl+c">Ctrl+C</button>
+          <button id="keyBarTerminal" class="key-btn link">Terminal…</button>
+        </div>
+
+        <form id="composer" class="composer">
+          <div class="composer-box">
+            <textarea id="messageInput" rows="1" placeholder="Write a message…" autocomplete="off"></textarea>
+            <div class="composer-side">
+              <button type="button" id="pauseBtn" class="btn subtle hidden" title="Stop the current run (Esc)">⏸ Pause</button>
+              <button type="button" id="cancelBtn" class="btn subtle danger hidden" title="Abort the run and clear the queue (Esc then Ctrl+C)">■ Cancel</button>
+              <button type="submit" id="sendBtn" class="btn primary send-btn" title="Send (Enter)">➤</button>
+            </div>
+          </div>
+          <div class="composer-hint" id="composerHint">Enter to send · Shift+Enter for a new line</div>
+        </form>
+      </div>
+    </main>
+  </div>
+
+  <!-- New team modal -->
+  <div id="newTeamModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="newTeamTitle">
+    <div class="modal wide">
+      <header class="modal-head">
+        <h3 id="newTeamTitle">New agent team</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="newTeamModal">×</button>
+      </header>
+      <form id="newTeamForm" class="modal-body">
+        <label class="field">
+          <span>Team / session name</span>
+          <input id="ntName" name="name" required maxlength="80" placeholder="e.g. Ship the landing page" autocomplete="off">
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Workspace</span>
+            <select id="ntWorkspace" name="workspace"></select>
+          </label>
+          <label class="field" id="ntWorkspaceLabelWrap">
+            <span>Workspace label</span>
+            <input id="ntWorkspaceLabel" name="workspace_label" maxlength="80" placeholder="My project" autocomplete="off">
+          </label>
+        </div>
+        <label class="field">
+          <span>Working directory (inside Herdr container)</span>
+          <input id="ntCwd" name="cwd" placeholder="/workspace" autocomplete="off">
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Provider</span>
+            <input id="ntProvider" name="provider" placeholder="ollama" list="providerList" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <input id="ntModel" name="model" placeholder="model-id" list="modelList" autocomplete="off">
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>Internet access (applies to all agents)</span>
+            <select id="ntNetworkPolicy" name="network_policy">
+              <option value="allowlist">Allowlist (recommended)</option>
+              <option value="none">No internet</option>
+              <option value="unrestricted">Unrestricted</option>
+            </select>
+          </label>
+          <label class="field" id="ntAllowWrap">
+            <span>Allowed hosts</span>
+            <textarea id="ntAllow" rows="2" placeholder="github.com, npmjs.org, pypi.org"></textarea>
+          </label>
+        </div>
+        <label class="field">
+          <span>Skills <span class="muted">(applies to all agents in this team)</span></span>
+          <div id="ntSkills" class="skills-picker" data-skill-picker><span class="skill-empty">Loading skills…</span></div>
+        </label>
+        <div class="section-title-row team-agents-head">
+          <h4>Agents <span class="muted" id="ntMemberCount">(2/16 · mark one as master / main agent)</span></h4>
+          <div class="team-add-controls">
+            <label class="team-add-count" title="How many new members to add at once">
+              Add <input id="ntAddCount" type="number" min="1" max="14" value="1"> member(s)
+            </label>
+            <button type="button" id="ntAddAgent" class="btn ghost small">＋ Add members</button>
+          </div>
+        </div>
+        <div id="teamAgentRows" class="team-agent-rows"></div>
+        <div id="newTeamError" class="form-error hidden"></div>
+        <footer class="modal-foot">
+          <button type="button" class="btn ghost modal-close" data-close="newTeamModal">Cancel</button>
+          <button type="submit" id="ntSubmit" class="btn primary">Create team</button>
+        </footer>
+      </form>
+    </div>
+  </div>
+
+  <!-- New chat modal -->
+  <div id="newChatModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="newChatTitle">
+    <div class="modal">
+      <header class="modal-head">
+        <h3 id="newChatTitle">New agent chat</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="newChatModal">×</button>
+      </header>
+      <form id="newChatForm" class="modal-body">
+        <label class="field">
+          <span>Chat title</span>
+          <input id="ncTitle" name="title" required maxlength="80" placeholder="e.g. Build the landing page" autocomplete="off">
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Workspace</span>
+            <select id="ncWorkspace" name="workspace"></select>
+          </label>
+          <label class="field" id="ncWorkspaceLabelWrap">
+            <span>Workspace label</span>
+            <input id="ncWorkspaceLabel" name="workspace_label" maxlength="80" placeholder="My project" autocomplete="off">
+          </label>
+        </div>
+        <label class="field">
+          <span>Working directory (inside Herdr container)</span>
+          <input id="ncCwd" name="cwd" placeholder="/workspace" autocomplete="off">
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Provider</span>
+            <input id="ncProvider" name="provider" placeholder="ollama" list="providerList" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Model</span>
+            <input id="ncModel" name="model" placeholder="model-id" list="modelList" autocomplete="off">
+          </label>
+        </div>
+        <datalist id="providerList"></datalist>
+        <datalist id="modelList"></datalist>
+        <div class="field-row">
+          <label class="field">
+            <span>Internet access</span>
+            <select id="ncNetworkPolicy" name="network_policy">
+              <option value="allowlist">Allowlist (recommended)</option>
+              <option value="none">No internet</option>
+              <option value="unrestricted">Unrestricted</option>
+            </select>
+          </label>
+          <label class="field" id="ncAllowWrap">
+            <span>Allowed hosts (one per line or comma separated)</span>
+            <textarea id="ncAllow" rows="2" placeholder="github.com, npmjs.org, pypi.org"></textarea>
+          </label>
+        </div>
+        <label class="field">
+          <span>Skills <span class="muted">(loaded into this Pi agent)</span></span>
+          <div id="ncSkills" class="skills-picker" data-skill-picker><span class="skill-empty">Loading skills…</span></div>
+        </label>
+        <details class="advanced">
+          <summary>Advanced options</summary>
+          <div class="field-row">
+            <label class="field">
+              <span>Agent name (optional)</span>
+              <input id="ncAgentName" name="agent_name" maxlength="32" placeholder="auto-generated from title" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>Extra system prompt (optional)</span>
+              <input id="ncSystemPrompt" name="system_prompt" placeholder="Additional instructions" autocomplete="off">
+            </label>
+          </div>
+        </details>
+        <div id="newChatError" class="form-error hidden"></div>
+        <footer class="modal-foot">
+          <button type="button" class="btn ghost modal-close" data-close="newChatModal">Cancel</button>
+          <button type="submit" id="ncSubmit" class="btn primary">Create agent</button>
+        </footer>
+      </form>
+    </div>
+  </div>
+
+  <!-- Network modal -->
+  <div id="networkModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="networkTitle">
+    <div class="modal wide">
+      <header class="modal-head">
+        <h3 id="networkTitle">Internet access policy</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="networkModal">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="muted" id="networkDescription">Traffic from this agent is mediated by the isolated Docker network and the egress proxy. Changes apply live to new connections.</p>
+        <div class="policy-cards">
+          <label class="policy-card">
+            <input type="radio" name="netPolicy" value="none">
+            <div><strong>🚫 No internet</strong><span>Only the local model relay is reachable. All other outbound connections are denied.</span></div>
+          </label>
+          <label class="policy-card">
+            <input type="radio" name="netPolicy" value="allowlist">
+            <div><strong>🛡 Allowlist</strong><span>Only listed hosts and their subdomains are reachable. Everything else is blocked.</span></div>
+          </label>
+          <label class="policy-card">
+            <input type="radio" name="netPolicy" value="unrestricted">
+            <div><strong>🌐 Unrestricted</strong><span>All outbound HTTP(S) traffic is allowed. Use with care.</span></div>
+          </label>
+        </div>
+        <label class="field" id="netAllowWrap">
+          <span>Allowed hosts</span>
+          <textarea id="netAllow" rows="4" placeholder="github.com&#10;registry.npmjs.org&#10;*.pypi.org"></textarea>
+          <small class="help">Examples: github.com, raw.githubusercontent.com, *.npmjs.org. Hosts are matched with their subdomains.</small>
+        </label>
+        <div class="network-info" id="networkInfo"></div>
+        <div class="section-title-row">
+          <h4>Recent proxy activity</h4>
+          <button id="refreshLogBtn" class="btn ghost small">Refresh</button>
+        </div>
+        <div class="log-table-wrap">
+          <table class="log-table">
+            <thead><tr><th>Time</th><th>Host</th><th>Result</th><th>Policy</th></tr></thead>
+            <tbody id="networkLogBody"><tr><td colspan="4" class="muted">No activity yet</td></tr></tbody>
+          </table>
+        </div>
+        <div id="networkError" class="form-error hidden"></div>
+        <footer class="modal-foot">
+          <button type="button" class="btn ghost modal-close" data-close="networkModal">Close</button>
+          <button type="button" id="saveNetworkBtn" class="btn primary">Save policy</button>
+        </footer>
+      </div>
+    </div>
+  </div>
+
+  <!-- Terminal modal -->
+  <div id="terminalModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="terminalTitle">
+    <div class="modal wide">
+      <header class="modal-head">
+        <h3 id="terminalTitle">Herdr terminal snapshot</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="terminalModal">×</button>
+      </header>
+      <div class="modal-body">
+        <div class="terminal-toolbar">
+          <button id="refreshTerminalBtn" class="btn ghost small">↻ Refresh</button>
+          <div class="terminal-keys">
+            <button class="key-btn" data-key="esc">Esc</button>
+            <button class="key-btn" data-key="enter">Enter</button>
+            <button class="key-btn" data-key="up">↑</button>
+            <button class="key-btn" data-key="down">↓</button>
+            <button class="key-btn" data-key="ctrl+c">Ctrl+C</button>
+          </div>
+        </div>
+        <pre id="terminalText" class="terminal-text">Loading terminal…</pre>
+        <div id="terminalError" class="form-error hidden"></div>
+        <footer class="modal-foot">
+          <button type="button" class="btn ghost modal-close" data-close="terminalModal">Close</button>
+        </footer>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename modal -->
+  <div id="renameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="renameTitle">
+    <div class="modal narrow">
+      <header class="modal-head">
+        <h3 id="renameTitle">Rename chat</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="renameModal">×</button>
+      </header>
+      <form id="renameForm" class="modal-body">
+        <label class="field">
+          <span>Chat title</span>
+          <input id="renameInput" required maxlength="80" autocomplete="off">
+        </label>
+        <footer class="modal-foot">
+          <button type="button" class="btn ghost modal-close" data-close="renameModal">Cancel</button>
+          <button type="submit" class="btn primary">Save</button>
+        </footer>
+      </form>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

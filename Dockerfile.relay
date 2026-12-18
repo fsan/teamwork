@@ -1,0 +1,5 @@
+FROM python:3.12-slim
+COPY docker/model_relay.py /usr/local/bin/model_relay.py
+ENV PORT=18999 UPSTREAM_URL=http://host.docker.internal:11434
+EXPOSE 18999
+CMD ["python3", "-u", "/usr/local/bin/model_relay.py"]

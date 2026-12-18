@@ -1,0 +1,297 @@
+# Herdr Chat
+
+A Rust web application that gives you a Telegram/WhatsApp-Web style chat UI over a running
+[Herdr](https://github.com/herdrdev/herdr) server managing multiple
+[Pi coding agent](https://github.com/earendil-works/pi-coding-agent) sessions.
+
+Create agents, chat with them, watch their tool use and streamed responses, interrupt or cancel a
+run, send raw keys when an agent is blocked, inspect its live terminal, rename/close chats, and
+control **each agent's internet access independently** through an allowlist-enforcing egress proxy.
+
+You can also create **multi-agent teams**: one session with several Pi agents in togglable panes,
+per-agent system prompts, a designated **master/main agent**, and built-in `team_message` /
+`team_roster` tools so agents can coordinate with each other.
+
+Pi's **skills** are supported out of the box: skills live in `./skills/` (mounted at `/data/skills`
+in both the app and Herdr containers), Pi is configured to discover them, and the creation UI lets
+you choose one or more skills per agent or team.
+
+Everything runs with Docker Compose:
+
+| Service | Purpose |
+| --- | --- |
+| `app` | Rust (Axum) web server + API + static chat UI. Port **3000** on the host. |
+| `herdr` | Herdr server and the Pi agent PTYs it manages. Talks to `app` over a Unix socket. |
+| `egress-proxy` | Token-authenticated HTTP/HTTPS proxy enforcing per-chat internet policies. |
+| `model-relay` | Forwards Pi's model API calls to your LLM endpoint (Ollama by default). |
+
+```
+ Browser ──HTTP/SSE──▶ app ──Herdr socket API──▶ herdr (Pi agents in PTY panes)
+                        │                                │
+                        │ writes policies.json           ├─ model calls ─▶ model-relay ─▶ Ollama/LLM
+                        ▼                                └─ internet via authenticated proxy
+                  egress-proxy ◀──────────────────────────────┘
+                        │  allow / deny per chat token, logs every decision
+                        ▼
+                   (public internet, or nowhere)
+```
+
+The `herdr` container sits on an **internal** Docker network: agents have no direct route or DNS to
+the internet. Their `HTTP_PROXY`/`HTTPS_PROXY` point at `egress-proxy` with a per-chat token, so the
+proxy is the only way out and every request is evaluated against that chat's policy.
+
+## Quick start
+
+Requirements: Docker with Compose v2 (`docker compose`), `make`, and an OpenAI-compatible LLM
+endpoint reachable from the Docker host (Ollama is the default).
+
+```bash
+cp .env.example .env        # optional — edit LLM settings for your environment
+make build                  # build all four images
+make serve                  # start the stack in the background
+```
+
+Open **http://localhost:3000**.
+
+`make serve` builds if needed and runs `docker compose up -d`. Other targets:
+
+```bash
+make ps       # service status
+make logs     # follow logs
+make restart  # restart the stack
+make down     # stop and remove containers (volumes are kept)
+make clean    # stop and remove containers, volumes and local images
+```
+
+### Connecting a model
+
+By default `model-relay` forwards to `http://host.docker.internal:11434` (a local Ollama). If that
+hostname/port is unreachable it automatically falls back to the Docker host gateway
+(`docker-host`, mapped via `extra_hosts: docker-host:host-gateway`, and `172.17.0.1:11434`), so it
+works both with Docker Desktop and plain Linux Docker. To use a different model or endpoint, edit
+`.env` (see `.env.example`):
+
+```dotenv
+LLM_PROVIDER=ollama
+LLM_MODEL=deepseek-v4.1-flash:1214-cloud
+LLM_API=openai-completions
+LLM_API_KEY=ollama
+LLM_BASE_URL=http://model-relay:18999/v1   # URL Pi agents use (inside the Docker network)
+LLM_UPSTREAM_URL=http://host.docker.internal:11434  # URL model-relay forwards to
+LLM_CONTEXT_WINDOW=262144
+```
+
+Pi's `models.json` and `settings.json` are generated in the `pi-agent` volume on every Herdr
+container start, including provider/model/compatibility flags. For a hosted OpenAI-compatible API,
+set `LLM_UPSTREAM_URL=https://api.openai.com`, `LLM_API_KEY=...`, `LLM_MODEL=...`, and clear the
+compatibility flags as shown in `.env.example`.
+
+## Using the UI
+
+- **Sidebar** — chats grouped by Herdr workspace; search filters by title, agent, workspace, cwd,
+  model, or last message preview. Workspace groups collapse. Status dots/badges show `starting`,
+  `working`, `needs input`, `ready`, and `done`.
+- **New chat (＋)** — choose an existing workspace or create a new one, working directory, provider
+  and model (suggestions from `/api/models`), optional agent name, extra system prompt, the
+  **skills** to load, and the initial internet policy. Creating a chat creates a Herdr
+  workspace/tab/pane, installs the per-chat proxy token in the pane environment, and starts a Pi
+  agent there via Herdr's `agent.start`.
+- **New team (👥)** — create one session with 2–16 agents in the same workspace. Give each agent a
+  title, optional name, its own system prompt, and mark exactly one as **Master / main agent**.
+  Use the **Add member(s)** control (with a count) to append several additional member rows at once;
+  remove any row before creating the team.
+  Pick the skills that apply to all agents in the team (API callers can also override `skills` per
+  agent).
+  Team chats open in a multi-pane grid with visibility toggles per agent; click a pane to make it
+  the composer target. Each agent gets a team context prompt and Pi tools:
+  - `team_message(to, text)` — send to a teammate name, `"master"`, or `"*"` broadcast.
+  - `team_roster()` — list members, roles, titles, and statuses.
+  Messages arrive in the target agent's conversation as `[Team message from <name>] ...` and trigger
+  the target to run; replies are sent back with `team_message`.
+- **Conversation** — messages, thinking blocks, tool calls, tool results, token usage, model, and
+  cancelled-run markers are read structurally from Pi's JSONL session file (not scraped from the
+  terminal). The terminal is only shown for live progress while working/starting or when an agent is
+  blocked.
+- **Composer** — Enter sends, Shift+Enter adds a newline. While an agent is working, messages are
+  queued/steered through Pi. **Pause** sends `Esc` (`app.interrupt`), **Cancel** sends `Esc` then
+  `Ctrl+C` to cancel and clear the prompt queue.
+- **Blocked agents** — when Pi waits for input (e.g. a confirmation), the banner and quick-key bar
+  appear. Send `Enter`, `Esc`, arrow keys, `Tab`, `Ctrl+C`, etc. through Herdr's `agent.send_keys`,
+  or open the terminal modal to see the prompt.
+- **Network** — choose `No internet`, `Allowlist` (host patterns such as `github.com`,
+  `*.example.com`), or `Unrestricted`. Changes apply live to the running agent. The modal also shows
+  the proxy activity log for that chat.
+- **Terminal** — read-only live view of the pane's recent terminal output.
+- **Skills** — each creation modal lists every skill found under `./skills` as a checklist (all
+  selected by default; use **All/None** to change quickly). Selected skill names appear in the chat
+  header and team pane header. To add a skill, create `./skills/<name>/SKILL.md` with `name` and
+  `description` YAML frontmatter (see Pi's Agent Skills format); `GET /api/skills` refreshes
+  automatically on page load and when a modal opens.
+- **Rename / Delete (close)** — renames the Herdr tab/chat or closes the tab/pane and removes metadata.
+
+## Architecture
+
+### Herdr integration
+
+`app` speaks Herdr's **socket API** directly (JSONL requests over `/run/herdr/herdr.sock`; see
+`docs/socket-api` in the Herdr repo) rather than scraping terminal output or shelling out to the CLI:
+
+- `session.snapshot` — discovers workspaces, tabs, panes, agents, statuses and session paths.
+- `workspace.create` / `tab.create` — allocate panes with per-chat environment variables.
+- `agent.start` (`kind: "pi"`) — starts Pi inside the pane with `--name`, `--provider`, `--model`,
+  optional `--append-system-prompt`, and `--no-skills` plus one `--skill <path>` per selected
+  skill.
+- `agent.get` — reconciles Herdr's `launch_pending` state after start.
+- `agent.prompt` — submits a chat message.
+- `agent.send_keys` — pause (`esc`), cancel (`esc` + `ctrl+c`), and blocked-agent key presses.
+- `agent.rename` / `tab.rename` / `tab.close` / `pane.read` — rename, close, terminal view.
+
+The Herdr container installs Herdr's official Pi integration (`herdr integration install pi`) into
+`PI_CODING_AGENT_DIR` (`/data/pi-agent`). The integration reports `agent_session` (a path to Pi's
+JSONL session file) and status transitions back through Herdr, so the app can tail the session file
+incrementally and map tool calls/thinking/usage to chat bubbles. Herdr state/config is persisted in
+the `herdr-data` volume so sessions survive container restarts.
+
+The 400 ms poller rebuilds an `AppView` and broadcasts diffs to browsers over SSE
+(`/api/events`, event `state`).
+
+For teams, every agent gets `HERDR_TEAM_ID`, `HERDR_TEAM_TOKEN`, `HERDR_AGENT_NAME`,
+`HERDR_MASTER_AGENT`, `HERDR_APP_URL` and `HERDR_TEAM_CONTEXT` in its pane environment. The
+`herdr-chat-team.ts` Pi extension reads these, appends the team instructions to the system prompt,
+and registers `team_message`/`team_roster` tools that call the app's coordinator API over
+`agentnet`. The app relays `team_message` calls into the target agent via Herdr's `agent.prompt`,
+so coordination uses the same supported Herdr path as user chat messages.
+
+### Skills support
+
+- The repository ships default skills in `skills/`: `herdr` (official Herdr control skill),
+  `code-review`, `systematic-debugging`, and `plan-first`. Add your own `<name>/SKILL.md`
+  directories there.
+- `./skills` is bind-mounted read-only at `/data/skills` in both `app` and `herdr`. `app` scans it
+  with `src/skills.rs` and exposes `GET /api/skills` (`{skills:[{id,name,description,path}], skills_dir}`).
+- Herdr's entrypoint adds `"skills": ["/data/skills"]` to Pi's `settings.json`, so Pi discovers the
+  library by default even outside the web UI.
+- When launching an agent, the app passes `--no-skills --skill /data/skills/<selected>` for each
+  chosen skill. This guarantees the agent sees exactly the skills selected at creation (not ambient
+  project skills). An omitted `skills` field in the API means all available skills; `[]` disables
+  skills; unknown ids return `400`.
+- Selected skill ids are persisted per chat (`ChatMeta.skills`, exposed as `skills` on each chat in
+  `/api/state`), with per-agent overrides supported for teams.
+
+### Internet access control
+
+Each chat has a random token. When a chat is created, its pane environment receives:
+
+```
+HTTP_PROXY=http://<token>:<token>@egress-proxy:8888
+HTTPS_PROXY=http://<token>:<token>@egress-proxy:8888
+ALL_PROXY=http://<token>:<token>@egress-proxy:8888
+NO_PROXY=localhost,127.0.0.1,::1,model-relay,egress-proxy
+NODE_USE_ENV_PROXY=1
+```
+
+The `app` writes `/data/policy/policies.json` (shared volume with the proxy) whenever a chat or
+policy changes. The proxy:
+
+- identifies the chat by proxy credentials (`Proxy-Authorization` Basic/Bearer or `X-Egress-Token`);
+- looks up the chat's policy: `none` (deny all), `allowlist` (only listed hosts/patterns), or
+  `unrestricted`;
+- supports exact hosts, suffix matches, `.example.com`, and `*.example.com`;
+- handles both HTTPS `CONNECT` tunnels and plain HTTP absolute-URI requests;
+- appends a JSON line to `access.log.jsonl` for every decision (shown in the Network modal);
+- rejects unknown tokens with `407 Proxy Authentication Required`.
+
+The agent network (`agentnet`) is `internal: true`, so even a process that ignores proxy variables
+cannot reach the public internet directly. Only the proxy and relay also join `egressnet`.
+Model traffic goes to `model-relay` by service name and is excluded from the proxy via `NO_PROXY`,
+so changing internet policy never prevents an agent from talking to its model.
+
+### Persistence
+
+Named Docker volumes:
+
+- `herdr-data` — Herdr config/state/session snapshot (`/data/herdr`).
+- `pi-agent` — Pi config, extensions, models, JSONL session transcripts (`/data/pi-agent`).
+- `policy-data` — `policies.json` + `access.log.jsonl` (`/data/policy`).
+- `app-data` — app chat metadata and per-chat network tokens (`/data/app/state.json`).
+- `herdr-run` — Herdr Unix socket (`/run/herdr`).
+- `./workspace` — bind-mounted to `/workspace` in the Herdr container so agents edit your files.
+- `./skills` — bind-mounted read-only to `/data/skills` in the app and Herdr containers; edit
+  `SKILL.md` files on the host to add/update skills.
+
+## API overview
+
+All endpoints return JSON (except static assets and SSE). Errors use
+`{"error": {"code": "...", "message": "..."}}`.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/health` | Liveness, Herdr connection and chat count. |
+| GET | `/api/state` | Full `AppView` snapshot (workspaces + chats). |
+| GET | `/api/events` | SSE stream of `state` events. |
+| GET | `/api/models` | Configured provider/model suggestions. |
+| GET | `/api/skills` | Discovered Pi skills from `./skills` (id, name, description, path). |
+| GET | `/api/workspaces` | Workspace list from current snapshot. |
+| POST | `/api/chats` | Create chat/agent (see `docs/api.md`). |
+| POST | `/api/teams` | Create a multi-agent team session (`agents[]`, `is_master`, prompts). |
+| GET | `/api/team/roster` | Team roster for an agent (requires `X-Team-Token`). |
+| POST | `/api/team/message` | Agent-to-agent message delivery (requires `X-Team-Token`). |
+| PATCH | `/api/chats/{id}` | Rename chat (`{"title": "..."}`). |
+| DELETE | `/api/chats/{id}` | Close tab/pane and delete chat metadata. |
+| GET | `/api/chats/{id}/messages` | Parsed conversation from Pi's JSONL session. |
+| POST | `/api/chats/{id}/messages` | Prompt the agent (`{"text": "..."}`). |
+| POST | `/api/chats/{id}/pause` | Interrupt current run (`Esc`). |
+| POST | `/api/chats/{id}/cancel` | Cancel + clear (`Esc`, `Ctrl+C`). |
+| POST | `/api/chats/{id}/keys` | Send keys (`{"keys": ["enter"]}`). |
+| GET | `/api/chats/{id}/terminal?lines=N` | Read pane terminal output. |
+| GET | `/api/chats/{id}/network` | Network policy, proxy info, and chat access log. |
+| PUT | `/api/chats/{id}/network` | Update policy (`{"mode":"allowlist","allow":["github.com"]}`). |
+| GET | `/api/network/log` | Recent proxy decisions (optional `?chat_id=...&limit=N`). |
+
+Chat IDs are Herdr pane IDs (e.g. `w1:p1`).
+
+## Configuration
+
+Key `app` environment variables (defaults in parentheses):
+
+- `BIND_ADDR` (`0.0.0.0:3000`), `HERDR_SOCKET` (`/run/herdr/herdr.sock`)
+- `PI_AGENT_DIR` (`/data/pi-agent`), `SKILLS_DIR` (`/data/skills`), `DATA_DIR` (`/data/app`),
+  `POLICY_FILE` (`/data/policy/policies.json`)
+- `DEFAULT_CWD` (`/workspace`), `PI_PROVIDER` (`ollama`), `PI_MODEL` (`""`)
+- `EGRESS_PROXY_HOST` (`egress-proxy`), `EGRESS_PROXY_PORT` (`8888`)
+- `DEFAULT_NETWORK_POLICY` (`allowlist`; `none` / `allowlist` / `unrestricted`)
+- `NETWORK_DEFAULT_ALLOW` (comma-separated default allowlist for new chats)
+- `MAX_TERMINAL_LINES` (`240`)
+
+See `.env.example` for Compose-level settings (port, LLM provider/model/upstream, versions).
+
+## Development
+
+The app is plain Rust (Axum + Tokio) and vanilla JS/CSS; no Node build step.
+
+```bash
+# type-check / build inside the same Rust image used by Dockerfile.app
+docker run --rm -v "$PWD":/app -w /app rust:bookworm cargo check
+
+# rebuild only the app image and restart it
+docker compose build app && docker compose up -d app
+
+# tail logs
+docker compose logs -f app herdr egress-proxy model-relay
+```
+
+The backend sources are in `src/` (`main.rs`, `api.rs`, `herdr.rs`, `pi_session.rs`, `state.rs`,
+`skills.rs`, `config.rs`). The UI is in `web/`. Default skills are in `skills/`. Proxy and relay
+containers are tiny Python scripts in `docker/`.
+
+## Security notes
+
+- The web UI/API has no authentication and is meant to run on a trusted local machine/network. Do not
+  expose port 3000 to the public internet without putting an authenticating reverse proxy in front.
+- Agents run with your mounted `./workspace` and the Herdr/Pi containers run as root by default; this
+  is a local developer tool, not a hardened multi-tenant sandbox.
+- Internet policy is enforced at the network-proxy layer (`agentnet` is internal). Agents can still
+  reach the model relay and other services on `agentnet` (`model-relay`, `egress-proxy`).
+- The egress proxy accepts only chat tokens present in `policies.json`; tokens are random 128-bit
+  UUIDs and are injected per pane. Deleting a chat removes its token. The access log records tokens,
+  agent names and chat IDs — keep `policy-data` private.

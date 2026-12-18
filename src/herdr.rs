@@ -1,0 +1,303 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+#[derive(Debug, Clone)]
+pub struct HerdrError {
+    pub code: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for HerdrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for HerdrError {}
+
+#[derive(Debug, Clone)]
+pub struct HerdrClient {
+    socket_path: PathBuf,
+    next_id: std::sync::Arc<AtomicU64>,
+    timeout: Duration,
+}
+
+impl HerdrClient {
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            next_id: std::sync::Arc::new(AtomicU64::new(1)),
+            timeout: Duration::from_secs(35),
+        }
+    }
+
+    fn request_id(&self, method: &str) -> String {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("web:{}:{}", method, n)
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, HerdrError> {
+        match tokio::time::timeout(self.timeout, self.request_inner(method, params)).await {
+            Ok(result) => result,
+            Err(_) => Err(HerdrError {
+                code: "timeout".into(),
+                message: format!("herdr request {method} timed out"),
+            }),
+        }
+    }
+
+    async fn request_inner(&self, method: &str, params: Value) -> Result<Value, HerdrError> {
+        let id = self.request_id(method);
+        let line = serde_json::to_string(&json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|e| HerdrError {
+            code: "encode_error".into(),
+            message: e.to_string(),
+        })?;
+
+        let stream = UnixStream::connect(&self.socket_path)
+            .await
+            .map_err(|e| HerdrError {
+                code: "herdr_unavailable".into(),
+                message: format!("cannot connect to herdr socket {}: {e}", self.socket_path.display()),
+            })?;
+        let (read_half, mut write_half) = stream.into_split();
+        write_half
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| HerdrError {
+                code: "herdr_write_failed".into(),
+                message: e.to_string(),
+            })?;
+        write_half.write_all(b"\n").await.map_err(|e| HerdrError {
+            code: "herdr_write_failed".into(),
+            message: e.to_string(),
+        })?;
+        write_half.flush().await.map_err(|e| HerdrError {
+            code: "herdr_write_failed".into(),
+            message: e.to_string(),
+        })?;
+
+        let mut reader = BufReader::new(read_half);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf).await.map_err(|e| HerdrError {
+                code: "herdr_read_failed".into(),
+                message: e.to_string(),
+            })?;
+            if n == 0 {
+                return Err(HerdrError {
+                    code: "herdr_disconnected".into(),
+                    message: format!("herdr closed the connection during {method}"),
+                });
+            }
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            if buf.is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_slice(&buf).map_err(|e| HerdrError {
+                code: "herdr_bad_json".into(),
+                message: format!("invalid JSON from herdr: {e}"),
+            })?;
+            // Ordinary requests only receive a response for our id. Ignore
+            // unrelated records if a server ever sends any.
+            if value.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+                if let Some(err) = value.get("error") {
+                    // No id or mismatched id: only surface when there is no id.
+                    if value.get("id").is_none() {
+                        return Err(error_from_value(err));
+                    }
+                }
+                continue;
+            }
+            if let Some(err) = value.get("error") {
+                return Err(error_from_value(err));
+            }
+            return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    pub async fn snapshot(&self) -> Result<Value, HerdrError> {
+        let result = self.request("session.snapshot", json!({})).await?;
+        Ok(result
+            .get("snapshot")
+            .cloned()
+            .unwrap_or_else(|| json!({})))
+    }
+
+    pub async fn ping(&self) -> Result<Value, HerdrError> {
+        self.request("ping", json!({})).await
+    }
+
+    pub async fn create_workspace(
+        &self,
+        cwd: &str,
+        label: &str,
+        env: Value,
+    ) -> Result<Value, HerdrError> {
+        self.request(
+            "workspace.create",
+            json!({
+                "cwd": cwd,
+                "label": label,
+                "focus": false,
+                "env": env,
+            }),
+        )
+        .await
+    }
+
+    pub async fn create_tab(
+        &self,
+        workspace_id: &str,
+        cwd: &str,
+        label: &str,
+        env: Value,
+    ) -> Result<Value, HerdrError> {
+        self.request(
+            "tab.create",
+            json!({
+                "workspace_id": workspace_id,
+                "cwd": cwd,
+                "label": label,
+                "focus": false,
+                "env": env,
+            }),
+        )
+        .await
+    }
+
+    pub async fn start_agent(
+        &self,
+        name: &str,
+        kind: &str,
+        pane_id: &str,
+        args: Vec<String>,
+    ) -> Result<Value, HerdrError> {
+        self.request(
+            "agent.start",
+            json!({
+                "name": name,
+                "kind": kind,
+                "pane_id": pane_id,
+                "args": args,
+                "timeout_ms": 30000,
+            }),
+        )
+        .await
+    }
+
+    pub async fn get_agent(&self, target: &str) -> Result<Value, HerdrError> {
+        self.request("agent.get", json!({ "target": target })).await
+    }
+
+    pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<Value, HerdrError> {
+        self.request(
+            "agent.prompt",
+            json!({
+                "target": target,
+                "text": text,
+            }),
+        )
+        .await
+    }
+
+    pub async fn send_keys(&self, target: &str, keys: Vec<String>) -> Result<Value, HerdrError> {
+        self.request(
+            "agent.send_keys",
+            json!({
+                "target": target,
+                "keys": keys,
+            }),
+        )
+        .await
+    }
+
+    pub async fn read_agent(
+        &self,
+        target: &str,
+        lines: u32,
+        source: &str,
+    ) -> Result<Value, HerdrError> {
+        self.request(
+            "agent.read",
+            json!({
+                "target": target,
+                "source": source,
+                "lines": lines,
+                "format": "text",
+                "strip_ansi": true,
+            }),
+        )
+        .await
+    }
+
+    pub async fn read_pane(
+        &self,
+        pane_id: &str,
+        lines: u32,
+        source: &str,
+    ) -> Result<Value, HerdrError> {
+        self.request(
+            "pane.read",
+            json!({
+                "pane_id": pane_id,
+                "source": source,
+                "lines": lines,
+                "format": "text",
+                "strip_ansi": true,
+            }),
+        )
+        .await
+    }
+
+    pub async fn close_tab(&self, tab_id: &str) -> Result<Value, HerdrError> {
+        self.request("tab.close", json!({ "tab_id": tab_id })).await
+    }
+
+    pub async fn close_pane(&self, pane_id: &str) -> Result<Value, HerdrError> {
+        self.request("pane.close", json!({ "pane_id": pane_id })).await
+    }
+
+    pub async fn rename_tab(&self, tab_id: &str, label: &str) -> Result<Value, HerdrError> {
+        self.request(
+            "tab.rename",
+            json!({ "tab_id": tab_id, "label": label }),
+        )
+        .await
+    }
+
+    pub async fn rename_agent(&self, target: &str, name: &str) -> Result<Value, HerdrError> {
+        self.request(
+            "agent.rename",
+            json!({ "target": target, "name": name }),
+        )
+        .await
+    }
+}
+
+fn error_from_value(err: &Value) -> HerdrError {
+    HerdrError {
+        code: err
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("herdr_error")
+            .to_string(),
+        message: err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("herdr request failed")
+            .to_string(),
+    }
+}

@@ -1,0 +1,5 @@
+/target
+.env
+workspace/*
+!workspace/.gitkeep
+*.log

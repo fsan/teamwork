@@ -1,0 +1,23 @@
+[package]
+name = "herdr-chat"
+version = "0.1.0"
+edition = "2021"
+description = "Web chat interface for herds of Pi agents running inside Herdr"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

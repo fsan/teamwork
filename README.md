@@ -580,19 +580,16 @@ containers are tiny Python scripts in `docker/`.
   recorded and used in the launch log, but workspace write isolation between agents is not enforced
   because all agents share the mounted `/workspace` tree; use separate Stormo stacks/containers if
   you need hard write isolation.
-  **macOS Docker Desktop caveat:** host bind mounts are shared into the Linux VM via
-  virtiofs/gRPC-FUSE. Landlock rules on `/workspace` can stop matching after FUSE inode
-  revalidation, producing `EACCES` even though the rule was logged. By default
-  (`LANDLOCK_AUTO_DISABLE=0`) the sandbox strictly enforces Landlock and refuses to start an agent
-  if the workspace preflight fails. Build with `LANDLOCK_AUTO_DISABLE=1` (or set
-  `STORMO_LANDLOCK_AUTO_DISABLE=1` as a Docker build arg) to compile in the macOS/FUSE fallback:
-  it detects FUSE/9p workspace mounts and skips Landlock there (keeping the seccomp filter), and
-  preflights Landlock in a child process and falls back if workspace self-tests fail. Each
-  launch's `stormo-sandbox.log` records `workspace_fs`, `landlock_auto_disable=0|1`,
-  `landlock=applied` / `disabled_shared_workspace_fs` / `disabled_preflight_failed` /
+  **Landlock defaults:** enabled on Linux/native filesystems, and **disabled by default on macOS
+  Docker Desktop** host bind mounts (FUSE/virtiofs/9p) where Landlock rules can stop matching after
+  FUSE inode revalidation; the seccomp filter always remains active. Build with
+  `LANDLOCK_ENABLED=0` to disable Landlock everywhere by default, or
+  `LANDLOCK_AUTO_DISABLE=0` to strictly enforce Landlock even on macOS/shared mounts (failed
+  workspace preflight becomes a hard error). Runtime `STORMO_SANDBOX_LANDLOCK=1` / `=0` forces it
+  on/off per launch. Each launch's `stormo-sandbox.log` records `workspace_fs`,
+  `landlock_enabled_default=0|1`, `landlock_auto_disable=0|1`, `landlock=applied` /
+  `disabled_by_default` / `disabled_shared_workspace_fs` / `disabled_preflight_failed` /
   `strict_preflight_failed`, and `selftest workspace_read/write=ok|error:...` lines.
-  `STORMO_SANDBOX_LANDLOCK=0` disables Landlock at runtime; `=1` forces it past the shared-mount
-  check.
   A team shares its team workspace root, so teammates can still collaborate on the same files, while
   a different workspace/team cannot modify them **as long as they use distinct cwd subtrees** (for
   example `/workspace/project-a` and `/workspace/project-b`). Workspaces that share the same cwd

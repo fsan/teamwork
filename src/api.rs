@@ -32,7 +32,7 @@ use crate::skills::{scan_skills, search_skills, SkillInfo};
 use crate::providers;
 use crate::sandbox::{self, AgentSandbox};
 use crate::state::{
-    unix_ms, write_policy_file, AgentTemplate, AttachmentFile, AttachmentGroup,
+    unix_ms, write_policy_file, AgentTemplate, AppView, AttachmentFile, AttachmentGroup,
     ChatMeta, ChatView, ExecutionLimits, LimitHit, ModelOptions, NetworkPolicy, ProviderModel,
     ProviderTemplate, Store, TeamMeta, WorkspaceView,
 };
@@ -3130,7 +3130,10 @@ async fn list_teams(
         let agents: Vec<Value> = members
             .iter()
             .map(|m| {
-                let chat = view.find_chat(&m.pane_id);
+                let chat = m
+                    .live_pane_id
+                    .as_deref()
+                    .and_then(|pane_id| view.find_chat(pane_id));
                 let spawned_by = spawned_by_by_chat
                     .get(&m.pane_id)
                     .cloned()
@@ -4361,7 +4364,11 @@ async fn add_team_agent_internal(
         metas.first().map(|m| m.network.clone())
     };
     let members = team_members(shared, &team_id);
-    if members.len() >= MAX_TEAM_MEMBERS {
+    let live_member_count = members
+        .iter()
+        .filter(|m| m.live_pane_id.is_some())
+        .count();
+    if live_member_count >= MAX_TEAM_MEMBERS {
         return Err(ApiError::bad_request(format!(
             "a team can have at most {MAX_TEAM_MEMBERS} agents"
         )));
@@ -4383,7 +4390,7 @@ async fn add_team_agent_internal(
         .unwrap_or_default();
     let mut title = sanitize_team_text(&title_raw, 80, false);
     if title.is_empty() {
-        title = format!("Agent {}", members.len() + 1);
+        title = format!("Agent {}", live_member_count + 1);
     }
     let name_raw = req
         .agent_name
@@ -4467,7 +4474,8 @@ async fn add_team_agent_internal(
     let allow_skill_tools = !skill_tools.is_empty();
     let master_name = members
         .iter()
-        .find(|m| m.role == "master")
+        .find(|m| m.role == "master" && m.live_pane_id.is_some())
+        .or_else(|| members.iter().find(|m| m.role == "master"))
         .map(|m| m.agent_name.clone());
     let (role, master_name) = match master_name {
         Some(name) => ("member".to_string(), name),
@@ -4501,6 +4509,7 @@ async fn add_team_agent_internal(
 
     let mut roster_entries: Vec<(String, String, String)> = members
         .iter()
+        .filter(|m| m.live_pane_id.is_some())
         .map(|m| (m.agent_name.clone(), m.role.clone(), m.title.clone()))
         .collect();
     roster_entries.push((planned.agent_name.clone(), planned.role.clone(), planned.title.clone()));
@@ -4864,7 +4873,18 @@ async fn team_agent_action(
         ));
     }
     let action = req.action.trim().to_ascii_lowercase();
-    let pane_id = target_member.pane_id.clone();
+    let store_pane_id = target_member.pane_id.clone();
+    let live_pane_id = target_member.live_pane_id.clone();
+    if live_pane_id.is_none() && action != "remove" && action != "delete" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "agent_not_running",
+            format!("team member {} is not currently running", target_member.agent_name),
+        ));
+    }
+    let pane_id = live_pane_id
+        .clone()
+        .unwrap_or_else(|| store_pane_id.clone());
     match action.as_str() {
         "interrupt" => {
             let result = shared
@@ -4942,7 +4962,7 @@ async fn team_agent_action(
             })))
         }
         "remove" | "delete" => {
-            let mut value = remove_team_agent_impl(&shared, &team.id, &pane_id).await?;
+            let mut value = remove_team_agent_impl(&shared, &team.id, &store_pane_id).await?;
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("action".into(), json!("remove"));
                 obj.insert("removed_agent_name".into(), json!(target_member.agent_name));
@@ -5102,25 +5122,95 @@ fn authenticate_team(shared: &Shared, headers: &HeaderMap) -> Result<TeamMeta, A
 
 #[derive(Debug, Clone)]
 struct TeamMemberInfo {
+    /// Pane id stored in state.json for this member.
     pane_id: String,
+    /// Current live pane id in Herdr when the member is running. This can
+    /// differ from `pane_id` after a Herdr restore/recreate remaps panes.
+    live_pane_id: Option<String>,
     agent_name: String,
     title: String,
     role: String,
 }
 
+fn live_pane_for_member(
+    view: &AppView,
+    team_id: &str,
+    pane_id: &str,
+    agent_name: &str,
+    title: &str,
+) -> Option<String> {
+    if view.find_chat(pane_id).is_some() {
+        return Some(pane_id.to_string());
+    }
+    let team_matches = |chat: &ChatView| {
+        chat.team_id
+            .as_deref()
+            .map_or(true, |chat_team| chat_team == team_id)
+    };
+    if let Some(chat) = view.chats.iter().filter(|c| team_matches(c)).find(|c| {
+        c.agent_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(agent_name))
+    }) {
+        return Some(chat.pane_id.clone());
+    }
+    if !title.trim().is_empty() {
+        let mut matches = view
+            .chats
+            .iter()
+            .filter(|c| team_matches(c) && c.title.eq_ignore_ascii_case(title));
+        if let Some(chat) = matches.next() {
+            if matches.next().is_none() {
+                return Some(chat.pane_id.clone());
+            }
+        }
+    }
+    None
+}
+
 fn team_members(shared: &Shared, team_id: &str) -> Vec<TeamMemberInfo> {
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
     let mut members: Vec<TeamMemberInfo> = store
         .chats
         .iter()
         .filter(|(_, m)| m.team_id.as_deref() == Some(team_id))
-        .map(|(pane_id, m)| TeamMemberInfo {
-            pane_id: pane_id.clone(),
-            agent_name: m.agent_name.clone().unwrap_or_else(|| pane_id.clone()),
-            title: m.title.clone().unwrap_or_else(|| pane_id.clone()),
-            role: m.team_role.clone().unwrap_or_else(|| "member".into()),
+        .map(|(pane_id, m)| {
+            let agent_name = m.agent_name.clone().unwrap_or_else(|| pane_id.clone());
+            let title = m.title.clone().unwrap_or_else(|| pane_id.clone());
+            let live_pane_id = if view.find_chat(pane_id).is_some() {
+                Some(pane_id.clone())
+            } else {
+                live_pane_for_member(&view, team_id, pane_id, &agent_name, &title)
+            };
+            TeamMemberInfo {
+                pane_id: pane_id.clone(),
+                live_pane_id,
+                agent_name,
+                title,
+                role: m.team_role.clone().unwrap_or_else(|| "member".into()),
+            }
         })
         .collect();
+    // Never map two stored members onto the same live pane (for example a
+    // dead member whose name was later reused by a newly spawned agent).
+    let mut claimed: HashSet<String> = members
+        .iter()
+        .filter(|m| m.live_pane_id.as_deref() == Some(m.pane_id.as_str()))
+        .map(|m| m.pane_id.clone())
+        .collect();
+    for m in members.iter_mut().filter(|m| m.live_pane_id.is_some()) {
+        if m.live_pane_id.as_deref() == Some(m.pane_id.as_str()) {
+            continue;
+        }
+        let claim = m
+            .live_pane_id
+            .as_ref()
+            .is_some_and(|pane| claimed.insert(pane.clone()));
+        if !claim {
+            m.live_pane_id = None;
+        }
+    }
     members.sort_by(|a, b| {
         let a_master = a.role == "master";
         let b_master = b.role == "master";
@@ -5197,14 +5287,16 @@ async fn team_roster(
     let management_enabled = team_management_enabled(&team, &master_skills);
     let agents: Vec<Value> = members
         .iter()
+        .filter(|m| m.live_pane_id.is_some())
         .map(|m| {
-            let chat = view.find_chat(&m.pane_id);
+            let live_pane_id = m.live_pane_id.as_deref().unwrap_or(&m.pane_id);
+            let chat = view.find_chat(live_pane_id);
             json!({
                 "agent_name": m.agent_name,
                 "title": m.title,
                 "role": m.role,
                 "is_master": m.role == "master",
-                "pane_id": m.pane_id,
+                "pane_id": live_pane_id,
                 "spawned_by": spawned_metas.get(&m.pane_id).cloned().flatten(),
                 "status": chat.map(|c| c.status.clone()).unwrap_or_else(|| "unknown".into()),
                 "status_label": chat.map(|c| c.status_label.clone()).unwrap_or_else(|| "Unknown".into()),
@@ -5245,6 +5337,7 @@ async fn team_message(
     Json(req): Json<TeamMessageRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let team = authenticate_team(&shared, &headers)?;
+    let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     let members = team_members(&shared, &team.id);
     let from_raw = req.from.as_deref().unwrap_or("").trim();
     if from_raw.is_empty() {
@@ -5252,7 +5345,11 @@ async fn team_message(
     }
     let sender = members
         .iter()
-        .find(|m| m.agent_name.eq_ignore_ascii_case(from_raw) || m.pane_id == from_raw)
+        .find(|m| {
+            m.agent_name.eq_ignore_ascii_case(from_raw)
+                || m.pane_id == from_raw
+                || m.live_pane_id.as_deref() == Some(from_raw)
+        })
         .cloned()
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "team_sender_unknown", format!("{from_raw} is not a member of this team")))?;
     let text = req.text.trim();
@@ -5265,10 +5362,19 @@ async fn team_message(
         .take(8000)
         .collect();
     let target_raw = req.to.trim();
+    let sender_live_pane = sender
+        .live_pane_id
+        .clone()
+        .unwrap_or_else(|| sender.pane_id.clone());
     let targets: Vec<TeamMemberInfo> = if target_raw == "*" {
+        let mut seen: HashSet<String> = HashSet::from([sender_live_pane.clone()]);
         members
             .iter()
-            .filter(|m| m.pane_id != sender.pane_id)
+            .filter(|m| {
+                m.live_pane_id
+                    .as_deref()
+                    .is_some_and(|pane_id| seen.insert(pane_id.to_string()))
+            })
             .cloned()
             .collect()
     } else if target_raw.eq_ignore_ascii_case("master") {
@@ -5284,6 +5390,7 @@ async fn team_message(
                 m.agent_name.eq_ignore_ascii_case(target_raw)
                     || m.title.eq_ignore_ascii_case(target_raw)
                     || m.pane_id == target_raw
+                    || m.live_pane_id.as_deref() == Some(target_raw)
             })
             .cloned()
             .collect()
@@ -5293,10 +5400,20 @@ async fn team_message(
     }
     let mut delivered: Vec<Value> = Vec::new();
     for target in targets {
-        if target.pane_id == sender.pane_id {
+        let Some(live_pane_id) = target.live_pane_id.clone() else {
             delivered.push(json!({
                 "to": target.agent_name,
                 "pane_id": target.pane_id,
+                "ok": false,
+                "code": "agent_not_running",
+                "error": format!("team member {} is not currently running", target.agent_name),
+            }));
+            continue;
+        };
+        if live_pane_id == sender_live_pane {
+            delivered.push(json!({
+                "to": target.agent_name,
+                "pane_id": live_pane_id,
                 "ok": false,
                 "error": "cannot send a team message to yourself",
             }));
@@ -5313,22 +5430,40 @@ async fn team_message(
         if let Some(hit) = target_hit {
             delivered.push(json!({
                 "to": target.agent_name,
-                "pane_id": target.pane_id,
+                "pane_id": live_pane_id,
                 "ok": false,
                 "code": "limit_reached",
                 "error": limit_reached_error(&hit).message,
             }));
             continue;
         }
-        match shared.herdr.prompt_agent(&target.pane_id, &formatted).await {
+        let mut result = shared.herdr.prompt_agent(&live_pane_id, &formatted).await;
+        if let Err(err) = &result {
+            if err.code == "agent_not_found" {
+                let live_chat_name = view
+                    .find_chat(&live_pane_id)
+                    .and_then(|chat| chat.agent_name.clone());
+                let fallback_name = live_chat_name.or_else(|| {
+                    if target.agent_name.is_empty() {
+                        None
+                    } else {
+                        Some(target.agent_name.clone())
+                    }
+                });
+                if let Some(name) = fallback_name.filter(|name| name != &live_pane_id) {
+                    result = shared.herdr.prompt_agent(&name, &formatted).await;
+                }
+            }
+        }
+        match result {
             Ok(_) => delivered.push(json!({
                 "to": target.agent_name,
-                "pane_id": target.pane_id,
+                "pane_id": live_pane_id,
                 "ok": true,
             })),
             Err(err) => delivered.push(json!({
                 "to": target.agent_name,
-                "pane_id": target.pane_id,
+                "pane_id": live_pane_id,
                 "ok": false,
                 "error": err.message,
                 "code": err.code,
@@ -7442,6 +7577,40 @@ mod tests {
         let _ = std::fs::remove_file(a);
         let _ = std::fs::remove_file(b);
         let _ = std::fs::remove_file(c);
+    }
+
+    #[test]
+    fn team_member_resolution_maps_stale_pane_id_to_live_agent() {
+        let mut live = usage_test_chat("w1:p9", Some("t1"), Some("member"), "");
+        live.id = "w1:p9".into();
+        live.pane_id = "w1:p9".into();
+        live.agent_name = Some("member-4-2".into());
+        live.title = "Member 4".into();
+        let view = AppView {
+            connected: true,
+            error: None,
+            herdr_version: None,
+            generated_at: 0,
+            workspaces: Vec::new(),
+            chats: vec![live],
+            network_backend: "none".into(),
+        };
+        assert_eq!(
+            live_pane_for_member(&view, "t1", "w1:pW", "member-4-2", "Member 4"),
+            Some("w1:p9".into())
+        );
+        assert_eq!(
+            live_pane_for_member(&view, "t1", "w1:p9", "member-4-2", "Member 4"),
+            Some("w1:p9".into())
+        );
+        assert_eq!(
+            live_pane_for_member(&view, "t2", "w1:pW", "member-4-2", "Member 4"),
+            None
+        );
+        assert_eq!(
+            live_pane_for_member(&view, "t1", "w1:pW", "missing", "Missing"),
+            None
+        );
     }
 
     #[test]

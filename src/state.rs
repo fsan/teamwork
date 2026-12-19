@@ -910,6 +910,58 @@ pub fn build_view_observed(
             }
         }
     }
+    // Herdr can restore or recreate panes under different public pane ids
+    // while preserving agent names. Re-attach team chat metadata to the live
+    // pane id so team membership and messaging never keep targeting a pane
+    // that no longer exists.
+    {
+        let live_panes: HashSet<&str> = snapshot
+            .agents
+            .iter()
+            .map(|a| a.pane_id.as_str())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut remaps: Vec<(String, String, ChatMeta)> = Vec::new();
+        for (old_pane_id, meta) in &store.chats {
+            if live_panes.contains(old_pane_id.as_str()) || pane_by_id.contains_key(old_pane_id) {
+                continue;
+            }
+            let Some(team_id) = meta.team_id.as_deref() else {
+                continue;
+            };
+            let Some(agent_name) = meta
+                .agent_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+            else {
+                continue;
+            };
+            let Some(team) = store.teams.get(team_id) else {
+                continue;
+            };
+            let Some(agent) = snapshot.agents.iter().find(|agent| {
+                agent.name.as_deref() == Some(agent_name)
+                    && agent.workspace_id == team.workspace_id
+                    && !agent.pane_id.is_empty()
+            }) else {
+                continue;
+            };
+            remaps.push((old_pane_id.clone(), agent.pane_id.clone(), meta.clone()));
+        }
+        for (old_pane_id, new_pane_id, meta) in remaps {
+            let can_replace = match store.chats.get(&new_pane_id) {
+                None => true,
+                Some(existing) => existing.team_id.is_none() && existing.agent_name.is_none(),
+            };
+            if !can_replace {
+                continue;
+            }
+            store.chats.remove(&old_pane_id);
+            store.chats.insert(new_pane_id, meta);
+            store_changed = true;
+        }
+    }
+
     let mut chats: Vec<(usize, usize, usize, ChatView)> = Vec::new();
     for agent in &snapshot.agents {
         if agent.pane_id.is_empty() {

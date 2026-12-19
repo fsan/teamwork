@@ -57,6 +57,10 @@
 #ifndef V9FS_MAGIC
 #define V9FS_MAGIC 0x01021997
 #endif
+// Observed on Docker Desktop for macOS shared bind mounts.
+#ifndef STORMO_MACOS_SHARED_FS_MAGIC
+#define STORMO_MACOS_SHARED_FS_MAGIC 0x6a656a63UL
+#endif
 
 #define BASE_FS_RIGHTS                                                     \
     (LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |          \
@@ -737,7 +741,8 @@ int main(int argc, char **argv) {
         // inode revalidation, causing EACCES on /workspace while `/tmp`
         // (overlayfs) still works. Skip Landlock on these shared filesystems
         // unless explicitly forced.
-        if (fs_type == FUSE_SUPER_MAGIC || fs_type == V9FS_MAGIC) {
+        if (fs_type == FUSE_SUPER_MAGIC || fs_type == V9FS_MAGIC ||
+            fs_type == STORMO_MACOS_SHARED_FS_MAGIC) {
             shared_workspace_fs = 1;
         }
     }

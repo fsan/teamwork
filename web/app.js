@@ -62,6 +62,16 @@
     teamView: $('teamView'),
     teamBar: $('teamBar'),
     teamPanes: $('teamPanes'),
+    birdsView: $('birdsView'),
+    customGridModal: $('customGridModal'),
+    cgCols: $('cgCols'),
+    cgRows: $('cgRows'),
+    cgPalette: $('cgPalette'),
+    cgBoard: $('cgBoard'),
+    cgStatus: $('cgStatus'),
+    cgAuto: $('cgAuto'),
+    cgClear: $('cgClear'),
+    cgSave: $('cgSave'),
     newTeamModal: $('newTeamModal'),
     newTeamTitle: $('newTeamTitle'),
     newTeamForm: $('newTeamForm'),
@@ -280,7 +290,12 @@
   const MAX_PENDING_IMAGES = 8;
   const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
   const MAX_TEAM_MEMBERS = 16;
-  const TEAM_ARRANGEMENTS = ['grid', 'lead-left', 'lead-top', 'stack'];
+  const TEAM_ARRANGEMENTS = ['grid', 'lead-left', 'lead-top', 'stack', 'custom'];
+  const CUSTOM_GRID_GAP = 12;
+  const birdsStateByTeam = new Map();
+  let customGridDraft = null;
+  let customGridPainting = null;
+  let layoutResizeActive = false;
   const TEAM_MANAGEMENT_SKILL_ID = 'team-management';
   const DEFAULT_MEMBER_PROMPT = 'You are a team member. Work on the tasks assigned by the master, report concrete results and blockers using team_message, and ask when unsure.';
   let archivedExpanded = localStorage.getItem('stormo-archived-open') === '1';
@@ -2484,6 +2499,84 @@
       });
   }
 
+  function clampNumber(value, min, max, fallback) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.min(max, Math.max(min, num));
+  }
+
+  function normalizeTeamSizes(raw) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const stackHeights = {};
+    if (source.stackHeights && typeof source.stackHeights === 'object') {
+      for (const [id, value] of Object.entries(source.stackHeights)) {
+        const num = Number(value);
+        if (Number.isFinite(num)) stackHeights[id] = clampNumber(num, 140, 1600, 320);
+      }
+    }
+    const gridSpans = {};
+    if (source.gridSpans && typeof source.gridSpans === 'object') {
+      for (const [id, value] of Object.entries(source.gridSpans)) {
+        if (!value || typeof value !== 'object') continue;
+        gridSpans[id] = {
+          cols: Math.round(clampNumber(value.cols, 1, 8, 1)),
+          rows: Math.round(clampNumber(value.rows, 1, 6, 1)),
+        };
+      }
+    }
+    const gridHeights = {};
+    if (source.gridHeights && typeof source.gridHeights === 'object') {
+      for (const [id, value] of Object.entries(source.gridHeights)) {
+        const num = Number(value);
+        if (Number.isFinite(num)) gridHeights[id] = clampNumber(num, 150, 1600, 300);
+      }
+    }
+    return {
+      leadLeft: clampNumber(source.leadLeft, 0.25, 0.82, 0.64),
+      leadTop: clampNumber(source.leadTop, 0.22, 0.82, 0.56),
+      stackHeights,
+      gridSpans,
+      gridHeights,
+    };
+  }
+
+  function normalizeCustomLayout(raw, members) {
+    const memberIds = new Set(members.map((m) => m.id));
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const cols = Math.round(clampNumber(source.cols, 1, 6, 3));
+    const rows = Math.round(clampNumber(source.rows, 1, 6, Math.max(1, Math.ceil(members.length / cols))));
+    const colSizes = Array.from({ length: cols }, (_, i) => {
+      const value = Number(source.colSizes?.[i]);
+      return Number.isFinite(value) && value > 0 ? clampNumber(value, 0.25, 8, 1) : 1;
+    });
+    const rowSizes = Array.from({ length: rows }, (_, i) => {
+      const value = Number(source.rowSizes?.[i]);
+      return Number.isFinite(value) && value > 0 ? clampNumber(value, 0.25, 8, 1) : 1;
+    });
+    const cells = Array.from({ length: rows }, () => Array(cols).fill(null));
+    const rawCells = Array.isArray(source.cells) ? source.cells : [];
+    for (let r = 0; r < rows; r += 1) {
+      for (let c = 0; c < cols; c += 1) {
+        const id = rawCells[r]?.[c];
+        if (typeof id === 'string' && memberIds.has(id)) cells[r][c] = id;
+      }
+    }
+    const placed = new Set(cells.flat().filter(Boolean));
+    for (const member of members) {
+      if (placed.has(member.id)) continue;
+      let slot = null;
+      for (let r = 0; r < rows && !slot; r += 1) {
+        for (let c = 0; c < cols; c += 1) {
+          if (!cells[r][c]) { slot = [r, c]; break; }
+        }
+      }
+      if (!slot) break;
+      cells[slot[0]][slot[1]] = member.id;
+      placed.add(member.id);
+    }
+    return { rows, cols, cells, colSizes, rowSizes };
+  }
+
   function teamLayout(teamId, members) {
     const memberIds = members.map((m) => m.id);
     const existing = teamLayoutByTeam[teamId] && typeof teamLayoutByTeam[teamId] === 'object'
@@ -2504,7 +2597,10 @@
     const arrangement = TEAM_ARRANGEMENTS.includes(existing.arrangement)
       ? existing.arrangement
       : 'grid';
-    const layout = { order, hidden, maximized, arrangement };
+    const sizes = normalizeTeamSizes(existing.sizes);
+    const custom = normalizeCustomLayout(existing.custom, members);
+    const birds = Boolean(existing.birds);
+    const layout = { order, hidden, maximized, arrangement, sizes, custom, birds };
     teamLayoutByTeam[teamId] = layout;
     return layout;
   }
@@ -2634,6 +2730,9 @@
       els.teamBar.innerHTML = '';
       els.teamPanes.innerHTML = '';
       els.teamPanes.classList.remove('maximized');
+      els.birdsView.classList.add('hidden');
+      els.birdsView.innerHTML = '';
+      delete els.birdsView.dataset.signature;
       clearArrangementClasses();
       return;
     }
@@ -2644,12 +2743,24 @@
     const isMaximized = Boolean(maximized);
     const arrangement = layout.arrangement;
     const effectiveArrangement = isMaximized ? 'grid' : arrangement;
+    const birdsOn = Boolean(layout.birds);
     els.teamPanes.classList.toggle('maximized', isMaximized);
     clearArrangementClasses();
     if (!isMaximized) els.teamPanes.classList.add(`layout-${arrangement}`);
+    els.teamPanes.style.setProperty('--lead-left-size', `${(layout.sizes.leadLeft * 100).toFixed(2)}%`);
+    els.teamPanes.style.setProperty('--lead-top-size', `${(layout.sizes.leadTop * 100).toFixed(2)}%`);
+    const arrangementButtons = [
+      ['grid', '▦ Grid', 'Auto-flow grid (default) · drag a pane corner to resize it'],
+      ['lead-left', '◧ Lead left', 'Lead agent large on the left, other agents in a scrollable column on the right · drag the divider to resize'],
+      ['lead-top', '⬒ Lead top', 'Lead agent across the top, other agents in a scrollable row below · drag the divider to resize'],
+      ['stack', '☰ Stack', 'All panes stacked in one scrollable column · drag a pane bottom edge to resize'],
+      ['custom', '⊞ Custom grid…', 'Build a custom grid and assign one or more spots to each pane'],
+    ];
     els.teamBar.innerHTML = `
       <div class="team-bar-label">👥 <strong>${escapeHtml(chat.team_name || 'Team')}</strong>
-        <span class="muted">· click to select · double-click a pane to focus it · drag panes to reorder · use the Layout presets</span>
+        <span class="muted">${birdsOn
+          ? '· Birds View: miniature graph of all panes · click a bird to open its pane'
+          : '· click to select · double-click to focus · drag to reorder · drag dividers or corners to resize · use Layout presets'}</span>
       </div>
       <div class="team-toggles">
         <button type="button" class="btn ghost small team-layout-btn" data-team-add-agent ${members.length >= MAX_TEAM_MEMBERS ? 'disabled' : ''} title="${members.length >= MAX_TEAM_MEMBERS ? 'Team is at the 16-agent limit' : 'Add another agent to this running team'}">＋ Add agent</button>
@@ -2664,23 +2775,34 @@
         }).join('')}
         ${maximized ? '<button type="button" class="btn ghost small team-layout-btn" data-team-restore>↩ Restore layout</button>' : ''}
         ${hidden.size ? '<button type="button" class="btn ghost small team-layout-btn" data-team-show-all>Show all panes</button>' : ''}
+        <button type="button" class="btn ghost small team-layout-btn team-birds-btn ${birdsOn ? 'active' : ''}" data-team-birds title="Birds View — miniature graph of every pane and live lead/agent message traces" aria-pressed="${birdsOn}">${birdsOn ? '⊞ Back to panes' : '🕊 Birds View'}</button>
         <div class="team-layout-presets" role="group" aria-label="Pane layout">
           <span class="team-preset-label">Layout</span>
-          ${[
-            ['grid', '▦ Grid', 'Auto-flow grid (default)'],
-            ['lead-left', '◧ Lead left', 'Lead agent large on the left, other agents in a scrollable column on the right'],
-            ['lead-top', '⬒ Lead top', 'Lead agent across the top, other agents in a scrollable row below'],
-            ['stack', '☰ Stack', 'All panes stacked in one scrollable column'],
-          ].map(([id, label, title]) => `<button type="button" class="team-preset-btn ${arrangement === id ? 'active' : ''}" data-team-arrangement="${id}" title="${escapeHtml(title)}" aria-pressed="${arrangement === id}">${label}</button>`).join('')}
+          ${arrangementButtons.map(([id, label, title]) => `<button type="button" class="team-preset-btn ${arrangement === id ? 'active' : ''}" data-team-arrangement="${id}" title="${escapeHtml(title)}" aria-pressed="${arrangement === id}">${label}</button>`).join('')}
         </div>
       </div>`;
     const visible = maximized
       ? members.filter((m) => m.id === maximized)
       : members.filter((m) => !hidden.has(m.id));
+    if (birdsOn) {
+      els.teamPanes.classList.add('hidden');
+      els.teamPanes.innerHTML = '';
+      els.birdsView.classList.remove('hidden');
+      renderBirdsView(chat, members, layout, members);
+      return;
+    }
     if (!visible.length) {
+      els.teamPanes.classList.remove('hidden');
+      els.birdsView.classList.add('hidden');
+      els.birdsView.innerHTML = '';
+      delete els.birdsView.dataset.signature;
       els.teamPanes.innerHTML = '<div class="team-empty">All panes are hidden. Toggle a teammate above or click “Show all panes”.</div>';
       return;
     }
+    els.teamPanes.classList.remove('hidden');
+    els.birdsView.classList.add('hidden');
+    els.birdsView.innerHTML = '';
+    delete els.birdsView.dataset.signature;
     captureTeamPaneScroll(chat.team_id);
     const renderPane = (m, opts = {}) => {
       const isActive = m.id === chat.id;
@@ -2690,7 +2812,27 @@
       const body = buildMessagesHtml(m, messages, { compact: true });
       const status = m.status_label || m.status || 'unknown';
       const memberSkillTools = resolvedSkillToolIds(m);
-      return `<section class="team-pane ${isActive ? 'active' : ''} ${isPaneMaximized ? 'maximized' : ''} ${opts.lead ? 'team-lead' : ''}" data-team-pane="${escapeHtml(m.id)}" draggable="${isMaximized ? 'false' : 'true'}">
+      const styleParts = [];
+      if (!isMaximized && effectiveArrangement === 'grid') {
+        const span = layout.sizes.gridSpans[m.id];
+        const height = layout.sizes.gridHeights[m.id];
+        if (span?.cols > 1) styleParts.push(`grid-column: span ${span.cols}`);
+        if (span?.rows > 1) styleParts.push(`grid-row: span ${span.rows}`);
+        if (height) styleParts.push(`height:${height}px`, 'min-height:120px', 'max-height:none', 'align-self:start');
+      }
+      if (!isMaximized && effectiveArrangement === 'stack') {
+        const height = layout.sizes.stackHeights[m.id];
+        if (height) styleParts.push(`height:${height}px`, 'min-height:120px', 'max-height:none');
+      }
+      if (opts.gridArea) styleParts.push(`grid-area:${opts.gridArea}`);
+      const paneStyle = styleParts.length ? ` style="${escapeHtml(styleParts.join(';'))}"` : '';
+      let resizeHtml = '';
+      if (!isMaximized && effectiveArrangement === 'grid') {
+        resizeHtml = `<div class="team-pane-resize corner" data-team-resize-pane="${escapeHtml(m.id)}" title="Drag to resize this pane across grid columns and vertically">⤡</div>`;
+      } else if (!isMaximized && effectiveArrangement === 'stack') {
+        resizeHtml = `<div class="team-pane-resize stack-bar" data-team-resize-pane="${escapeHtml(m.id)}" title="Drag to resize this pane's height">⋮⋮</div>`;
+      }
+      return `<section class="team-pane ${isActive ? 'active' : ''} ${isPaneMaximized ? 'maximized' : ''} ${opts.lead ? 'team-lead' : ''}" data-team-pane="${escapeHtml(m.id)}" draggable="${isMaximized ? 'false' : 'true'}"${paneStyle}>
         <header class="team-pane-head">
           <div class="team-pane-title">
             <span class="team-drag-handle" data-team-drag-handle title="${isMaximized ? 'Restore the layout to drag panes' : 'Drag to reorder panes'}">⋮⋮</span>
@@ -2713,8 +2855,45 @@
         <div class="team-pane-body">${body || `<div class="team-pane-empty">${m.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet.'}</div>`}</div>
         <button type="button" class="go-to-bottom team-pane-bottom hidden" data-team-bottom="${escapeHtml(m.id)}" title="Scroll to latest messages">↓ Bottom</button>
         <footer class="team-pane-foot">${isActive ? 'Selected · composer below targets this agent' : 'Click to select this agent'}${isPaneMaximized ? ' · double-click to restore layout' : ''}</footer>
+        ${resizeHtml}
       </section>`;
     };
+    if (effectiveArrangement === 'custom') {
+      const custom = layout.custom;
+      const visibleIds = new Set(visible.map((m) => m.id));
+      const assigned = new Map();
+      for (let r = 0; r < custom.rows; r += 1) {
+        for (let c = 0; c < custom.cols; c += 1) {
+          const id = custom.cells[r]?.[c];
+          if (!id || !visibleIds.has(id)) continue;
+          let box = assigned.get(id);
+          if (!box) {
+            box = { r1: r, c1: c, r2: r, c2: c };
+            assigned.set(id, box);
+          } else {
+            box.r1 = Math.min(box.r1, r);
+            box.c1 = Math.min(box.c1, c);
+            box.r2 = Math.max(box.r2, r);
+            box.c2 = Math.max(box.c2, c);
+          }
+        }
+      }
+      const panesHtml = visible
+        .filter((m) => assigned.has(m.id))
+        .map((m) => {
+          const box = assigned.get(m.id);
+          return renderPane(m, { gridArea: `${box.r1 + 1} / ${box.c1 + 1} / ${box.r2 + 2} / ${box.c2 + 2}` });
+        }).join('');
+      const colTemplate = custom.colSizes.map((v) => `minmax(0, ${v}fr)`).join(' ');
+      const rowTemplate = custom.rowSizes.map((v) => `minmax(0, ${v}fr)`).join(' ');
+      els.teamPanes.innerHTML = `<div class="custom-grid-wrap"><div class="custom-grid-stage" style="grid-template-columns:${colTemplate};grid-template-rows:${rowTemplate}">${panesHtml || '<div class="team-empty">No panes assigned to this grid.</div>'}</div></div>`;
+      mountCustomGridSplitters(chat, custom);
+      requestAnimationFrame(() => {
+        positionCustomGridSplitters(custom);
+        applyTeamPaneScroll(chat.team_id);
+      });
+      return;
+    }
     let panesHtml;
     if (effectiveArrangement === 'lead-left' || effectiveArrangement === 'lead-top') {
       const leadId = teamLeadId(visible, members);
@@ -2723,6 +2902,7 @@
       if (effectiveArrangement === 'lead-left') {
         if (others.length) {
           panesHtml = renderPane(lead, { lead: true })
+            + '<div class="team-splitter team-splitter-v" data-team-resize="lead-left" title="Drag to resize the lead pane and agent column"></div>'
             + `<div class="team-side-col">${others.map((m) => renderPane(m)).join('')}</div>`;
         } else {
           els.teamPanes.classList.add('lead-solo');
@@ -2730,6 +2910,7 @@
         }
       } else if (others.length) {
         panesHtml = renderPane(lead, { lead: true })
+          + '<div class="team-splitter team-splitter-h" data-team-resize="lead-top" title="Drag to resize the lead pane and agent row"></div>'
           + `<div class="team-top-strip">${others.map((m) => renderPane(m)).join('')}</div>`;
       } else {
         els.teamPanes.classList.add('lead-solo');
@@ -2746,6 +2927,692 @@
     });
   }
 
+  function customGridBoxFor(cells, id) {
+    let box = null;
+    for (let r = 0; r < cells.length; r += 1) {
+      for (let c = 0; c < (cells[r]?.length || 0); c += 1) {
+        if (cells[r][c] !== id) continue;
+        if (!box) box = { r1: r, c1: c, r2: r, c2: c };
+        else {
+          box.r1 = Math.min(box.r1, r);
+          box.c1 = Math.min(box.c1, c);
+          box.r2 = Math.max(box.r2, r);
+          box.c2 = Math.max(box.c2, c);
+        }
+      }
+    }
+    return box;
+  }
+
+  function mountCustomGridSplitters(chat, custom) {
+    const wrap = els.teamPanes.querySelector('.custom-grid-wrap');
+    if (!wrap) return;
+    for (let i = 1; i < custom.cols; i += 1) {
+      const handle = document.createElement('div');
+      handle.className = 'custom-track-splitter vertical';
+      handle.dataset.customSplit = 'col';
+      handle.dataset.index = String(i);
+      handle.title = 'Drag to resize these grid columns';
+      wrap.appendChild(handle);
+    }
+    for (let i = 1; i < custom.rows; i += 1) {
+      const handle = document.createElement('div');
+      handle.className = 'custom-track-splitter horizontal';
+      handle.dataset.customSplit = 'row';
+      handle.dataset.index = String(i);
+      handle.title = 'Drag to resize these grid rows';
+      wrap.appendChild(handle);
+    }
+    positionCustomGridSplitters(custom);
+  }
+
+  function positionCustomGridSplitters(customOverride) {
+    const wrap = els.teamPanes.querySelector('.custom-grid-wrap');
+    const stage = wrap?.querySelector('.custom-grid-stage');
+    if (!wrap || !stage) return;
+    const chat = selectedChat();
+    if (!chat?.team_id) return;
+    const custom = customOverride || teamLayout(chat.team_id, teamMembersFor(chat)).custom;
+    const width = stage.clientWidth;
+    const height = stage.clientHeight;
+    const colGaps = CUSTOM_GRID_GAP * Math.max(0, custom.cols - 1);
+    const rowGaps = CUSTOM_GRID_GAP * Math.max(0, custom.rows - 1);
+    const usableW = Math.max(0, width - colGaps);
+    const usableH = Math.max(0, height - rowGaps);
+    const totalC = custom.colSizes.reduce((a, b) => a + b, 0) || 1;
+    const totalR = custom.rowSizes.reduce((a, b) => a + b, 0) || 1;
+    let acc = 0;
+    for (let i = 1; i < custom.cols; i += 1) {
+      acc += (custom.colSizes[i - 1] / totalC) * usableW;
+      const x = acc + CUSTOM_GRID_GAP * (i - 1) + CUSTOM_GRID_GAP / 2;
+      const el = wrap.querySelector(`.custom-track-splitter[data-custom-split="col"][data-index="${i}"]`);
+      if (el) el.style.left = `${x}px`;
+    }
+    let accR = 0;
+    for (let i = 1; i < custom.rows; i += 1) {
+      accR += (custom.rowSizes[i - 1] / totalR) * usableH;
+      const y = accR + CUSTOM_GRID_GAP * (i - 1) + CUSTOM_GRID_GAP / 2;
+      const el = wrap.querySelector(`.custom-track-splitter[data-custom-split="row"][data-index="${i}"]`);
+      if (el) el.style.top = `${y}px`;
+    }
+  }
+
+  function beginCustomSplitterDrag(event, splitter) {
+    const chat = selectedChat();
+    if (!chat?.team_id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const layout = teamLayout(chat.team_id, teamMembersFor(chat));
+    const custom = layout.custom;
+    const kind = splitter.dataset.customSplit;
+    const index = Number.parseInt(splitter.dataset.index, 10);
+    const stage = els.teamPanes.querySelector('.custom-grid-stage');
+    if (!stage || !Number.isFinite(index) || index < 1) return;
+    const rect = stage.getBoundingClientRect();
+    const isCol = kind === 'col';
+    const sizes = isCol ? custom.colSizes : custom.rowSizes;
+    const count = isCol ? custom.cols : custom.rows;
+    const usable = isCol
+      ? rect.width - CUSTOM_GRID_GAP * Math.max(0, count - 1)
+      : rect.height - CUSTOM_GRID_GAP * Math.max(0, count - 1);
+    const total = sizes.reduce((a, b) => a + b, 0) || 1;
+    if (usable <= 0) return;
+    const startPos = isCol ? event.clientX : event.clientY;
+    const startSizes = sizes.slice();
+    const minSize = 0.25;
+    layoutResizeActive = true;
+    document.body.classList.add('resizing-layout');
+    const move = (ev) => {
+      const delta = (isCol ? ev.clientX : ev.clientY) - startPos;
+      const dfr = delta / (usable / total);
+      let a = startSizes[index - 1] + dfr;
+      let b = startSizes[index] - dfr;
+      if (a < minSize) { b += a - minSize; a = minSize; }
+      if (b < minSize) { a += b - minSize; b = minSize; }
+      sizes[index - 1] = Math.max(minSize, a);
+      sizes[index] = Math.max(minSize, b);
+      const template = sizes.map((v) => `minmax(0, ${v.toFixed(3)}fr)`).join(' ');
+      if (isCol) stage.style.gridTemplateColumns = template;
+      else stage.style.gridTemplateRows = template;
+      positionCustomGridSplitters(custom);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      layoutResizeActive = false;
+      document.body.classList.remove('resizing-layout');
+      saveTeamLayout(chat.team_id, layout);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  }
+
+  function beginLeadSplitterDrag(event, kind) {
+    const chat = selectedChat();
+    if (!chat?.team_id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const layout = teamLayout(chat.team_id, teamMembersFor(chat));
+    const rect = els.teamPanes.getBoundingClientRect();
+    const isCol = kind === 'lead-left';
+    const total = isCol ? rect.width : rect.height;
+    if (total <= 0) return;
+    const key = isCol ? 'leadLeft' : 'leadTop';
+    const startRatio = clampNumber(layout.sizes[key], 0.22, 0.82, isCol ? 0.64 : 0.56);
+    const startPos = isCol ? event.clientX : event.clientY;
+    layoutResizeActive = true;
+    document.body.classList.add('resizing-layout');
+    const move = (ev) => {
+      const delta = ((isCol ? ev.clientX : ev.clientY) - startPos) / total;
+      const ratio = clampNumber(startRatio + delta, 0.22, 0.82, startRatio);
+      layout.sizes[key] = ratio;
+      els.teamPanes.style.setProperty(isCol ? '--lead-left-size' : '--lead-top-size', `${(ratio * 100).toFixed(2)}%`);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      layoutResizeActive = false;
+      document.body.classList.remove('resizing-layout');
+      saveTeamLayout(chat.team_id, layout);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  }
+
+  function beginPaneResizeDrag(event, handle) {
+    const chat = selectedChat();
+    if (!chat?.team_id) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const id = handle.getAttribute('data-team-resize-pane');
+    const pane = handle.closest('[data-team-pane]');
+    if (!id || !pane) return;
+    const layout = teamLayout(chat.team_id, teamMembersFor(chat));
+    const arrangement = layout.arrangement;
+    if (arrangement !== 'grid' && arrangement !== 'stack') return;
+    const rect = pane.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    layoutResizeActive = true;
+    document.body.classList.add('resizing-layout');
+    const computedCols = getComputedStyle(els.teamPanes).gridTemplateColumns
+      .split(' ')
+      .filter((part) => part && part !== 'none').length || 1;
+    const startSpan = layout.sizes.gridSpans[id]?.cols || 1;
+    const startHeight = arrangement === 'stack'
+      ? (layout.sizes.stackHeights[id] || rect.height)
+      : (layout.sizes.gridHeights[id] || rect.height);
+    const containerWidth = els.teamPanes.clientWidth - 32;
+    const colWidth = Math.max(120, (containerWidth - (computedCols - 1) * 12) / computedCols);
+    const move = (ev) => {
+      const dy = ev.clientY - startY;
+      const height = clampNumber(startHeight + dy, 150, 1600, startHeight);
+      if (arrangement === 'stack') {
+        layout.sizes.stackHeights[id] = height;
+        pane.style.height = `${height}px`;
+        pane.style.minHeight = '120px';
+        pane.style.maxHeight = 'none';
+      } else {
+        const dx = ev.clientX - startX;
+        const deltaCols = Math.round(dx / colWidth);
+        const cols = Math.round(clampNumber(startSpan + deltaCols, 1, computedCols, startSpan));
+        layout.sizes.gridSpans[id] = { ...(layout.sizes.gridSpans[id] || {}), cols, rows: layout.sizes.gridSpans[id]?.rows || 1 };
+        layout.sizes.gridHeights[id] = height;
+        pane.style.gridColumn = `span ${cols}`;
+        pane.style.height = `${height}px`;
+        pane.style.minHeight = '120px';
+        pane.style.maxHeight = 'none';
+      }
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      layoutResizeActive = false;
+      document.body.classList.remove('resizing-layout');
+      saveTeamLayout(chat.team_id, layout);
+      const current = selectedChat();
+      if (current?.team_id === chat.team_id) renderTeamView(current);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  }
+
+  // ---------- Custom grid editor modal ----------
+  function resizeCustomGridDraft(rows, cols) {
+    if (!customGridDraft) return;
+    const nextRows = Math.round(clampNumber(rows, 1, 6, customGridDraft.rows));
+    const nextCols = Math.round(clampNumber(cols, 1, 6, customGridDraft.cols));
+    const cells = Array.from({ length: nextRows }, (_, r) => Array.from({ length: nextCols }, (_, c) => (
+      customGridDraft.cells[r]?.[c] || null
+    )));
+    const colSizes = Array.from({ length: nextCols }, (_, i) => Number(customGridDraft.colSizes?.[i]) || 1);
+    const rowSizes = Array.from({ length: nextRows }, (_, i) => Number(customGridDraft.rowSizes?.[i]) || 1);
+    customGridDraft.rows = nextRows;
+    customGridDraft.cols = nextCols;
+    customGridDraft.cells = cells;
+    customGridDraft.colSizes = colSizes;
+    customGridDraft.rowSizes = rowSizes;
+  }
+
+  function openCustomGridModal(chat) {
+    if (!chat?.team_id) return;
+    const members = orderedTeamMembers(chat);
+    const layout = teamLayout(chat.team_id, members);
+    customGridDraft = {
+      teamId: chat.team_id,
+      members,
+      rows: layout.custom.rows,
+      cols: layout.custom.cols,
+      cells: layout.custom.cells.map((row) => row.slice()),
+      colSizes: layout.custom.colSizes.slice(),
+      rowSizes: layout.custom.rowSizes.slice(),
+      selected: members.find((m) => m.id === chat.id)?.id || members[0]?.id || null,
+      eraser: false,
+    };
+    renderCustomGridModal();
+    openModal(els.customGridModal);
+  }
+
+  function renderCustomGridModal() {
+    if (!customGridDraft) return;
+    els.cgCols.value = String(customGridDraft.cols);
+    els.cgRows.value = String(customGridDraft.rows);
+    els.cgPalette.innerHTML = customGridDraft.members.map((m) => (
+      `<button type="button" class="cg-palette-btn ${customGridDraft.selected === m.id && !customGridDraft.eraser ? 'active' : ''}" data-cg-pick="${escapeHtml(m.id)}" title="Paint spots for ${escapeHtml(m.title)}">
+        ${avatarHtmlForChat(m, { tag: 'span', small: true, dot: false })}
+        <span>${escapeHtml(m.title)}</span>
+      </button>`
+    )).join('') + `<button type="button" class="cg-palette-btn cg-erase-btn ${customGridDraft.eraser ? 'active' : ''}" data-cg-pick="__erase__" title="Clear all spots owned by a pane">🧽 Clear pane</button>`;
+    renderCustomGridBoard();
+  }
+
+  function renderCustomGridBoard() {
+    if (!customGridDraft) return;
+    const draft = customGridDraft;
+    const byId = new Map(draft.members.map((m) => [m.id, m]));
+    els.cgBoard.style.gridTemplateColumns = `repeat(${draft.cols}, minmax(0, 1fr))`;
+    const chunks = [];
+    for (let r = 0; r < draft.rows; r += 1) {
+      for (let c = 0; c < draft.cols; c += 1) {
+        const id = draft.cells[r]?.[c] || null;
+        const member = id ? byId.get(id) : null;
+        chunks.push(`<button type="button" class="cg-cell ${member ? 'assigned' : ''}" data-cg-r="${r}" data-cg-c="${c}" title="${member ? escapeHtml(member.title) : 'Empty spot'}">
+          ${member ? `${avatarHtmlForChat(member, { tag: 'span', small: true, dot: false })}<span class="cg-cell-name">${escapeHtml(member.title)}</span>` : '<span class="cg-cell-empty">＋</span>'}
+        </button>`);
+      }
+    }
+    els.cgBoard.innerHTML = chunks.join('');
+    const assignedPanes = new Set(draft.cells.flat().filter(Boolean));
+    const unplaced = draft.members.filter((m) => !assignedPanes.has(m.id));
+    const spots = draft.cells.flat().filter(Boolean).length;
+    const totalSpots = draft.rows * draft.cols;
+    els.cgStatus.textContent = `${assignedPanes.size}/${draft.members.length} panes placed · ${spots}/${totalSpots} spots assigned${unplaced.length ? ` · unplaced: ${unplaced.map((m) => m.title).join(', ')}` : ''}`;
+  }
+
+  function clearCustomPaneCells(cells, id) {
+    for (const row of cells) {
+      for (let c = 0; c < row.length; c += 1) {
+        if (row[c] === id) row[c] = null;
+      }
+    }
+  }
+
+  function claimCustomPaneCell(cells, id, r, c) {
+    let box = customGridBoxFor(cells, id);
+    if (!box) box = { r1: r, c1: c, r2: r, c2: c };
+    else {
+      box.r1 = Math.min(box.r1, r);
+      box.c1 = Math.min(box.c1, c);
+      box.r2 = Math.max(box.r2, r);
+      box.c2 = Math.max(box.c2, c);
+    }
+    const others = new Set();
+    for (let rr = box.r1; rr <= box.r2; rr += 1) {
+      for (let cc = box.c1; cc <= box.c2; cc += 1) {
+        const owner = cells[rr]?.[cc];
+        if (owner && owner !== id) others.add(owner);
+      }
+    }
+    for (const other of others) {
+      const keep = [];
+      for (let rr = 0; rr < cells.length; rr += 1) {
+        for (let cc = 0; cc < (cells[rr]?.length || 0); cc += 1) {
+          if (cells[rr][cc] !== other) continue;
+          const inside = rr >= box.r1 && rr <= box.r2 && cc >= box.c1 && cc <= box.c2;
+          if (inside) cells[rr][cc] = null;
+          else keep.push([rr, cc]);
+        }
+      }
+      const remainingBox = customGridBoxFor(cells, other);
+      const area = remainingBox ? (remainingBox.r2 - remainingBox.r1 + 1) * (remainingBox.c2 - remainingBox.c1 + 1) : 0;
+      if (!remainingBox || keep.length !== area) clearCustomPaneCells(cells, other);
+    }
+    for (let rr = box.r1; rr <= box.r2; rr += 1) {
+      for (let cc = box.c1; cc <= box.c2; cc += 1) {
+        cells[rr][cc] = id;
+      }
+    }
+  }
+
+  function paintCustomGridCell(r, c) {
+    const draft = customGridDraft;
+    if (!draft || !draft.cells[r] || c < 0 || c >= draft.cols) return;
+    const current = draft.cells[r][c];
+    if (draft.eraser) {
+      if (!current) return;
+      clearCustomPaneCells(draft.cells, current);
+    } else {
+      const id = draft.selected;
+      if (!id || current === id) return;
+      claimCustomPaneCell(draft.cells, id, r, c);
+    }
+    renderCustomGridBoard();
+  }
+
+  function autoPlaceCustomDraft() {
+    const draft = customGridDraft;
+    if (!draft) return;
+    draft.cells = Array.from({ length: draft.rows }, () => Array(draft.cols).fill(null));
+    let neededRows = Math.max(draft.rows, Math.ceil(draft.members.length / draft.cols));
+    if (neededRows > draft.rows) {
+      resizeCustomGridDraft(Math.min(6, neededRows), draft.cols);
+    }
+    const d = customGridDraft;
+    let idx = 0;
+    for (let r = 0; r < d.rows && idx < d.members.length; r += 1) {
+      for (let c = 0; c < d.cols && idx < d.members.length; c += 1) {
+        d.cells[r][c] = d.members[idx].id;
+        idx += 1;
+      }
+    }
+    renderCustomGridModal();
+  }
+
+  function applyCustomGridDraft() {
+    const draft = customGridDraft;
+    if (!draft) return;
+    const chat = state.chats.find((c) => c.team_id === draft.teamId);
+    if (!chat) { closeModal(els.customGridModal); return; }
+    const members = orderedTeamMembers(chat);
+    // Make sure every current member can be placed; grow rows if needed.
+    const placedBefore = new Set(draft.cells.flat().filter(Boolean));
+    const missing = members.filter((m) => !placedBefore.has(m.id));
+    let emptyCount = draft.cells.flat().filter((id) => !id).length;
+    if (missing.length > emptyCount) {
+      const neededRows = Math.min(6, Math.max(draft.rows, Math.ceil((draft.rows * draft.cols + missing.length - emptyCount) / draft.cols)));
+      if (neededRows > draft.rows) {
+        resizeCustomGridDraft(neededRows, draft.cols);
+        emptyCount = customGridDraft.cells.flat().filter((id) => !id).length;
+      }
+    }
+    const d = customGridDraft;
+    for (const member of members) {
+      if (d.cells.flat().includes(member.id)) continue;
+      let placed = false;
+      for (let r = 0; r < d.rows && !placed; r += 1) {
+        for (let c = 0; c < d.cols; c += 1) {
+          if (!d.cells[r][c]) { d.cells[r][c] = member.id; placed = true; break; }
+        }
+      }
+      if (!placed) {
+        toast(`The grid is too small for every agent. Increase rows or columns for ${member.title}.`, 'error');
+        return;
+      }
+    }
+    // Normalize every pane into a clean rectangle (resolves stray painted holes).
+    const memberIds = new Set(members.map((m) => m.id));
+    const cells = Array.from({ length: d.rows }, () => Array(d.cols).fill(null));
+    for (const member of members) {
+      const box = customGridBoxFor(d.cells, member.id);
+      if (!box) continue;
+      // Only claim cells if the pane's box does not overlap a previously claimed pane.
+      const claimed = [];
+      let conflict = false;
+      for (let r = box.r1; r <= box.r2 && !conflict; r += 1) {
+        for (let c = box.c1; c <= box.c2; c += 1) {
+          if (cells[r][c] && cells[r][c] !== member.id) { conflict = true; break; }
+          claimed.push([r, c]);
+        }
+      }
+      if (conflict) continue;
+      for (const [r, c] of claimed) cells[r][c] = member.id;
+    }
+    const layout = teamLayout(draft.teamId, members);
+    layout.arrangement = 'custom';
+    layout.maximized = null;
+    layout.birds = false;
+    layout.custom = {
+      rows: d.rows,
+      cols: d.cols,
+      cells: cells.map((row) => row.map((id) => (memberIds.has(id) ? id : null))),
+      colSizes: d.colSizes.slice(0, d.cols),
+      rowSizes: d.rowSizes.slice(0, d.rows),
+    };
+    saveTeamLayout(draft.teamId, layout);
+    closeModal(els.customGridModal);
+    const current = selectedChat();
+    if (current?.team_id === draft.teamId) renderTeamView(current);
+    toast('Custom grid layout applied', 'success');
+    customGridDraft = null;
+  }
+
+  // ---------- Birds View ----------
+  function teamBirdState(teamId) {
+    let st = birdsStateByTeam.get(teamId);
+    if (!st) {
+      st = {
+        seen: new Map(),
+        edgeCounts: new Map(),
+        activePulses: new Map(),
+      };
+      birdsStateByTeam.set(teamId, st);
+    }
+    return st;
+  }
+
+  function parseTeamMessageSender(msg) {
+    if (!msg || msg.role !== 'user') return null;
+    const text = typeof msg.text === 'string' ? msg.text : '';
+    const match = text.match(/^\[Team message from ([^\]\n]+)\]/);
+    return match ? match[1].trim() : null;
+  }
+
+  function stableMessageKey(msg, index) {
+    if (msg?.id != null) return String(msg.id);
+    return `${msg?.role || ''}:${msg?.ts || ''}:${index}:${String(msg?.text || '').slice(0, 32)}`;
+  }
+
+  function trackTeamMessages(teamChat, member, messages) {
+    const st = teamBirdState(teamChat.team_id);
+    const isBaseline = !st.seen.has(member.id);
+    const seen = st.seen.get(member.id) || new Set();
+    const members = teamMembersFor(teamChat);
+    const lead = members.find((m) => m.team_role === 'master') || members[0] || null;
+    const pulses = [];
+    if (lead) {
+      messages.forEach((msg, index) => {
+        const key = stableMessageKey(msg, index);
+        if (seen.has(key)) return;
+        seen.add(key);
+        const senderName = parseTeamMessageSender(msg);
+        if (!senderName) return;
+        const sender = members.find((m) => (m.agent_name || '').toLowerCase() === senderName.toLowerCase())
+          || members.find((m) => (m.title || '').toLowerCase() === senderName.toLowerCase())
+          || members.find((m) => m.id === senderName);
+        if (!sender || sender.id === member.id) return;
+        let otherId = null;
+        let reverse = false;
+        if (sender.id === lead.id && member.id !== lead.id) {
+          otherId = member.id;
+          reverse = false;
+        } else if (member.id === lead.id && sender.id !== lead.id) {
+          otherId = sender.id;
+          reverse = true;
+        } else {
+          return;
+        }
+        const edgeKey = `${lead.id}::${otherId}`;
+        const count = (st.edgeCounts.get(edgeKey) || 0) + 1;
+        st.edgeCounts.set(edgeKey, count);
+        if (!isBaseline) {
+          const intensity = Math.min(1, 0.34 + 0.66 * (1 - Math.exp(-count / 4.5)));
+          const pulse = { edgeKey, count, intensity, reverse, until: performance.now() + 1600 };
+          st.activePulses.set(edgeKey, pulse);
+          pulses.push(pulse);
+        }
+      });
+    }
+    st.seen.set(member.id, seen);
+    return pulses;
+  }
+
+  function hashHue(value) {
+    let hash = 0;
+    const str = String(value || '');
+    for (let i = 0; i < str.length; i += 1) hash = ((hash << 5) - hash + str.charCodeAt(i)) >>> 0;
+    return hash % 360;
+  }
+
+  function renderBirdsView(chat, members, layout, visible) {
+    const leadId = teamLeadId(visible, members);
+    const lead = visible.find((m) => m.id === leadId) || visible[0];
+    const others = visible.filter((m) => m.id !== lead.id);
+    const signature = JSON.stringify({
+      teamId: chat.team_id,
+      leadId: lead.id,
+      visible: visible.map((m) => {
+        const msgs = teamMessages.get(m.id) || [];
+        const last = msgs[msgs.length - 1];
+        return [m.id, m.title, m.status, m.status_label, m.message_revision, msgs.length, last?.id, String(last?.text || '').length];
+      }),
+      selected: chat.id,
+    });
+    if (els.birdsView.dataset.signature === signature) {
+      drawBirdEdges(chat.team_id);
+      applyActiveBirdPulses(chat.team_id);
+      return;
+    }
+    els.birdsView.dataset.signature = signature;
+    const positions = new Map([[lead.id, { x: 50, y: 50 }]]);
+    const placeRing = (list, rx, ry, offset) => {
+      list.forEach((m, i) => {
+        const angle = -Math.PI / 2 + (i / Math.max(1, list.length)) * Math.PI * 2 + offset;
+        positions.set(m.id, {
+          x: clampNumber(50 + Math.cos(angle) * rx, 9, 91, 50),
+          y: clampNumber(50 + Math.sin(angle) * ry, 11, 89, 50),
+        });
+      });
+    };
+    if (others.length <= 8) {
+      placeRing(others, 35, 32, 0);
+    } else {
+      placeRing(others.slice(0, 6), 23, 21, -Math.PI / 2);
+      placeRing(others.slice(6), 38, 35, 0);
+    }
+    const st = teamBirdState(chat.team_id);
+    const edgeCountFor = (agentId) => st.edgeCounts.get(`${lead.id}::${agentId}`) || 0;
+    const strengthFor = (count) => (count ? Math.min(1, 0.22 + 0.78 * (1 - Math.exp(-count / 5))) : 0.06);
+    const edgesHtml = others.map((m) => {
+      const edgeKey = `${lead.id}::${m.id}`;
+      const count = edgeCountFor(m.id);
+      const strength = strengthFor(count);
+      const width = (1.1 + strength * 1.8).toFixed(2);
+      const opacity = (0.12 + strength * 0.30).toFixed(2);
+      return `<g class="bird-edge" data-edge="${escapeHtml(edgeKey)}" style="--edge-width:${width}px;--edge-opacity:${opacity}">
+        <path class="bird-edge-base" d=""></path>
+        <path class="bird-edge-glow" d=""></path>
+        <path class="bird-edge-light" d="" pathLength="1"></path>
+      </g>`;
+    }).join('');
+    const nodesHtml = visible.map((m) => {
+      const pos = positions.get(m.id) || { x: 50, y: 50 };
+      const status = m.status || 'unknown';
+      const messages = teamMessages.get(m.id) || [];
+      const miniSource = messages.slice(-3);
+      const miniHtml = buildMessagesHtml(m, miniSource, { compact: true })
+        || `<div class="team-pane-empty">${m.status === 'starting' ? 'Starting…' : 'No messages yet.'}</div>`;
+      const classes = ['bird-node'];
+      if (m.id === lead.id) classes.push('lead');
+      if (status === 'done') classes.push('finished');
+      if (status === 'blocked' || m.limit_hit) classes.push('attention');
+      if (status === 'working' || status === 'starting') classes.push('working');
+      if (m.id === chat.id) classes.push('selected');
+      const isLead = m.id === lead.id;
+      const count = isLead
+        ? [...st.edgeCounts.values()].reduce((a, b) => a + b, 0)
+        : edgeCountFor(m.id);
+      return `<div class="${classes.join(' ')}" role="button" tabindex="0" data-bird-node="${escapeHtml(m.id)}" style="left:${pos.x.toFixed(2)}%;top:${pos.y.toFixed(2)}%;--bird-hue:${hashHue(m.id)}" title="Open ${escapeHtml(m.title)}">
+        <div class="bird-node-head">
+          ${avatarHtmlForChat(m, { tag: 'span', small: true })}
+          <span class="bird-node-name">${escapeHtml(m.title)}</span>
+          <span class="bird-status ${escapeHtml(status)}">${escapeHtml(statusText(m))}</span>
+        </div>
+        <div class="bird-mini-body"><div class="bird-mini-scale">${miniHtml}</div></div>
+        <div class="bird-node-foot">
+          <span>${isLead ? 'LEAD' : 'agent'}${m.id === chat.id ? ' · selected' : ''}</span>
+          <span>${count ? `${count} msg${count === 1 ? '' : 's'}` : 'no messages'}</span>
+        </div>
+      </div>`;
+    }).join('');
+    const doneCount = visible.filter((m) => m.status === 'done').length;
+    const attentionCount = visible.filter((m) => m.status === 'blocked' || m.limit_hit).length;
+    const workingCount = visible.filter((m) => m.status === 'working' || m.status === 'starting').length;
+    els.birdsView.innerHTML = `
+      <div class="bird-graph">
+        <div class="bird-hud">
+          <span class="bird-hud-title">🕊 Birds View</span>
+          <span class="bird-hud-chip">${visible.length} pane${visible.length === 1 ? '' : 's'}</span>
+          ${workingCount ? `<span class="bird-hud-chip working">${workingCount} working</span>` : ''}
+          ${attentionCount ? `<span class="bird-hud-chip attention">${attentionCount} need attention</span>` : ''}
+          ${doneCount ? `<span class="bird-hud-chip finished">${doneCount} finished</span>` : ''}
+          <span class="bird-hud-hint">click a bird to open its pane</span>
+        </div>
+        <svg class="bird-svg" aria-hidden="true"><g class="bird-edges">${edgesHtml}</g></svg>
+        <div class="bird-nodes">${nodesHtml}</div>
+      </div>`;
+    requestAnimationFrame(() => {
+      if (selectedChat()?.team_id !== chat.team_id) return;
+      drawBirdEdges(chat.team_id);
+      applyActiveBirdPulses(chat.team_id);
+    });
+  }
+
+  function drawBirdEdges(teamId) {
+    const graph = els.birdsView.querySelector('.bird-graph');
+    if (!graph) return;
+    const svg = graph.querySelector('.bird-svg');
+    if (!svg) return;
+    const rect = graph.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
+    const centers = new Map();
+    graph.querySelectorAll('[data-bird-node]').forEach((el) => {
+      const r = el.getBoundingClientRect();
+      centers.set(el.getAttribute('data-bird-node'), {
+        x: r.left + r.width / 2 - rect.left,
+        y: r.top + r.height / 2 - rect.top,
+      });
+    });
+    const leadEl = graph.querySelector('.bird-node.lead');
+    const lead = leadEl ? centers.get(leadEl.getAttribute('data-bird-node')) : null;
+    if (!lead) return;
+    graph.querySelectorAll('.bird-edge').forEach((group) => {
+      const edgeKey = group.getAttribute('data-edge') || '';
+      const parts = edgeKey.split('::');
+      const otherId = parts[1];
+      const target = centers.get(otherId);
+      if (!target) return;
+      const dx = target.x - lead.x;
+      const dy = target.y - lead.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const off = Math.min(110, Math.max(22, len * 0.16));
+      const c1x = lead.x + dx * 0.32 + nx * off;
+      const c1y = lead.y + dy * 0.32 + ny * off;
+      const c2x = lead.x + dx * 0.68 + nx * off;
+      const c2y = lead.y + dy * 0.68 + ny * off;
+      const d = `M ${lead.x.toFixed(1)} ${lead.y.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)} ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${target.x.toFixed(1)} ${target.y.toFixed(1)}`;
+      group.querySelectorAll('path').forEach((path) => path.setAttribute('d', d));
+    });
+  }
+
+  function applyBirdPulseToGroup(group, pulse) {
+    group.classList.remove('pulse', 'pulse-reverse');
+    // Force a reflow so the glow animation restarts on repeated messages.
+    void group.getBoundingClientRect();
+    const intensity = clampNumber(pulse.intensity, 0.3, 1, 0.8);
+    group.style.setProperty('--pulse-opacity', (0.45 + intensity * 0.55).toFixed(2));
+    group.style.setProperty('--pulse-width', `${(5 + intensity * 11).toFixed(1)}px`);
+    group.style.setProperty('--pulse-soft-width', `${(11 + intensity * 20).toFixed(1)}px`);
+    group.classList.toggle('pulse-reverse', Boolean(pulse.reverse));
+    group.classList.add('pulse');
+    clearTimeout(group._birdPulseTimer);
+    group._birdPulseTimer = setTimeout(() => {
+      group.classList.remove('pulse', 'pulse-reverse');
+    }, 1600);
+  }
+
+  function applyActiveBirdPulses(teamId) {
+    const st = teamBirdState(teamId);
+    const now = performance.now();
+    const groups = [...els.birdsView.querySelectorAll('.bird-edge')];
+    for (const [edgeKey, pulse] of [...st.activePulses.entries()]) {
+      if (pulse.until <= now) {
+        st.activePulses.delete(edgeKey);
+        continue;
+      }
+      const group = groups.find((g) => g.getAttribute('data-edge') === edgeKey);
+      if (group) applyBirdPulseToGroup(group, pulse);
+    }
+  }
+
   function refreshTeamMessages(teamChat) {
     if (!teamChat?.team_id) return;
     for (const member of teamMembersFor(teamChat)) {
@@ -2755,8 +3622,10 @@
       const expectedRevision = member.message_revision;
       api(`/api/chats/${encodeURIComponent(member.id)}/messages`)
         .then((data) => {
-          teamMessages.set(member.id, data.messages || []);
+          const messages = data.messages || [];
+          teamMessages.set(member.id, messages);
           teamRevisions.set(member.id, expectedRevision);
+          trackTeamMessages(teamChat, member, messages);
         })
         .catch(() => {})
         .finally(() => {
@@ -3880,9 +4749,10 @@
   }
   function closeModal(el) {
     el.classList.add('hidden');
+    if (el === els.customGridModal) customGridDraft = null;
   }
   function closeAllModals() {
-    [els.usageModal, els.newTeamModal, els.addTeamAgentModal, els.newChatModal, els.networkModal, els.terminalModal, els.filePreviewModal, els.renameModal, els.settingsModal].forEach(closeModal);
+    [els.usageModal, els.newTeamModal, els.addTeamAgentModal, els.newChatModal, els.networkModal, els.terminalModal, els.filePreviewModal, els.renameModal, els.settingsModal, els.customGridModal].forEach(closeModal);
     if (els.usageModal && !els.usageModal.classList.contains('hidden')) {
       usageTarget = null;
       usageData = null;
@@ -6874,12 +7744,24 @@
         renderTeamView(chat);
         return;
       }
+      if (event.target.closest('[data-team-birds]')) {
+        layout.birds = !layout.birds;
+        if (layout.birds) layout.maximized = null;
+        saveTeamLayout(chat.team_id, layout);
+        renderTeamView(chat);
+        return;
+      }
       const arrangementBtn = event.target.closest('[data-team-arrangement]');
       if (arrangementBtn) {
         const arrangement = arrangementBtn.getAttribute('data-team-arrangement');
         if (!TEAM_ARRANGEMENTS.includes(arrangement)) return;
+        if (arrangement === 'custom') {
+          openCustomGridModal(chat);
+          return;
+        }
         layout.arrangement = arrangement;
         layout.maximized = null;
+        layout.birds = false;
         saveTeamLayout(chat.team_id, layout);
         renderTeamView(chat);
         return;
@@ -6898,6 +7780,43 @@
         }
       }
       renderTeamView(chat);
+    });
+    els.teamPanes.addEventListener('pointerdown', (event) => {
+      if (event.button !== undefined && event.button !== 0) return;
+      const splitter = event.target.closest('[data-team-resize]');
+      if (splitter) {
+        beginLeadSplitterDrag(event, splitter.getAttribute('data-team-resize'));
+        return;
+      }
+      const customSplit = event.target.closest('[data-custom-split]');
+      if (customSplit) {
+        beginCustomSplitterDrag(event, customSplit);
+        return;
+      }
+      const paneResize = event.target.closest('[data-team-resize-pane]');
+      if (paneResize) {
+        beginPaneResizeDrag(event, paneResize);
+      }
+    });
+    els.birdsView.addEventListener('click', (event) => {
+      const node = event.target.closest('[data-bird-node]');
+      if (!node) return;
+      const id = node.getAttribute('data-bird-node');
+      const chat = selectedChat();
+      if (!id || !chat?.team_id) return;
+      const layout = teamLayout(chat.team_id, teamMembersFor(chat));
+      layout.birds = false;
+      layout.maximized = null;
+      saveTeamLayout(chat.team_id, layout);
+      if (id !== selectedId && state.chats.some((c) => c.id === id)) selectChat(id);
+      else renderTeamView(selectedChat());
+    });
+    els.birdsView.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const node = event.target.closest('[data-bird-node]');
+      if (!node) return;
+      event.preventDefault();
+      node.click();
     });
     els.teamPanes.addEventListener('click', (event) => {
       if (event.target.closest('[data-copy-msg]')) {
@@ -7004,7 +7923,11 @@
       else renderTeamView(chat);
     });
     els.teamPanes.addEventListener('dragstart', (event) => {
-      if (event.target.closest('button,a,input,textarea,summary,pre,img')) {
+      if (layoutResizeActive) {
+        event.preventDefault();
+        return;
+      }
+      if (event.target.closest('button,a,input,textarea,summary,pre,img,[data-team-resize],[data-team-resize-pane],[data-custom-split]')) {
         event.preventDefault();
         return;
       }
@@ -7087,6 +8010,74 @@
       els.teamPanes.querySelectorAll('.team-pane').forEach((pane) => {
         pane.classList.remove('dragging', 'drop-before', 'drop-after');
         delete pane.dataset.dropPlace;
+      });
+    });
+
+    // Custom grid editor modal
+    if (els.cgCols) {
+      els.cgCols.addEventListener('change', () => {
+        if (!customGridDraft) return;
+        resizeCustomGridDraft(customGridDraft.rows, els.cgCols.value);
+        renderCustomGridModal();
+      });
+    }
+    if (els.cgRows) {
+      els.cgRows.addEventListener('change', () => {
+        if (!customGridDraft) return;
+        resizeCustomGridDraft(els.cgRows.value, customGridDraft.cols);
+        renderCustomGridModal();
+      });
+    }
+    if (els.cgPalette) {
+      els.cgPalette.addEventListener('click', (event) => {
+        const btn = event.target.closest('[data-cg-pick]');
+        if (!btn || !customGridDraft) return;
+        const pick = btn.getAttribute('data-cg-pick');
+        if (pick === '__erase__') {
+          customGridDraft.eraser = true;
+        } else {
+          customGridDraft.eraser = false;
+          customGridDraft.selected = pick;
+        }
+        renderCustomGridModal();
+      });
+    }
+    if (els.cgBoard) {
+      els.cgBoard.addEventListener('pointerdown', (event) => {
+        if (event.button !== undefined && event.button !== 0) return;
+        const cell = event.target.closest('[data-cg-r]');
+        if (!cell) return;
+        event.preventDefault();
+        customGridPainting = true;
+        paintCustomGridCell(Number(cell.dataset.cgR), Number(cell.dataset.cgC));
+      });
+      els.cgBoard.addEventListener('pointerover', (event) => {
+        if (!customGridPainting) return;
+        const cell = event.target.closest('[data-cg-r]');
+        if (!cell) return;
+        paintCustomGridCell(Number(cell.dataset.cgR), Number(cell.dataset.cgC));
+      });
+      window.addEventListener('pointerup', () => { customGridPainting = false; });
+      window.addEventListener('pointercancel', () => { customGridPainting = false; });
+    }
+    if (els.cgAuto) els.cgAuto.addEventListener('click', autoPlaceCustomDraft);
+    if (els.cgClear) {
+      els.cgClear.addEventListener('click', () => {
+        if (!customGridDraft) return;
+        customGridDraft.cells = Array.from({ length: customGridDraft.rows }, () => Array(customGridDraft.cols).fill(null));
+        renderCustomGridBoard();
+      });
+    }
+    if (els.cgSave) els.cgSave.addEventListener('click', applyCustomGridDraft);
+
+    let teamLayoutRedrawRaf = null;
+    window.addEventListener('resize', () => {
+      cancelAnimationFrame(teamLayoutRedrawRaf);
+      teamLayoutRedrawRaf = requestAnimationFrame(() => {
+        const chat = selectedChat();
+        if (!chat?.team_id) return;
+        if (!els.birdsView.classList.contains('hidden')) drawBirdEdges(chat.team_id);
+        positionCustomGridSplitters();
       });
     });
 

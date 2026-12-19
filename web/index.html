@@ -75,6 +75,7 @@
         <section id="teamView" class="team-view hidden" aria-label="Team agent panes">
           <div id="teamBar" class="team-bar"></div>
           <div id="teamPanes" class="team-panes"></div>
+          <div id="birdsView" class="birds-view hidden" aria-label="Birds View team graph"></div>
         </section>
 
         <div id="messagesWrap" class="messages-wrap">
@@ -711,6 +712,36 @@
           <button type="submit" class="btn primary">Save</button>
         </footer>
       </form>
+    </div>
+  </div>
+
+  <!-- Custom team grid modal -->
+  <div id="customGridModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="customGridTitle">
+    <div class="modal wide">
+      <header class="modal-head">
+        <h3 id="customGridTitle">Custom layout grid</h3>
+        <button class="btn ghost icon-btn modal-close" data-close="customGridModal">×</button>
+      </header>
+      <div class="modal-body">
+        <p class="muted custom-grid-help">Set the grid size, pick an agent, then click or drag across spots to assign them. A pane can own one or more spots; the grid keeps each pane's spots rectangular.</p>
+        <div class="custom-grid-controls">
+          <label class="field"><span>Columns</span><input id="cgCols" type="number" min="1" max="6" value="3"></label>
+          <label class="field"><span>Rows</span><input id="cgRows" type="number" min="1" max="6" value="3"></label>
+          <div class="field cg-palette-field">
+            <span>Assign spots to</span>
+            <div id="cgPalette" class="cg-palette"></div>
+          </div>
+        </div>
+        <div class="custom-grid-board-wrap"><div id="cgBoard" class="custom-grid-board"></div></div>
+        <div id="cgStatus" class="muted custom-grid-status"></div>
+        <footer class="modal-foot">
+          <button type="button" id="cgAuto" class="btn ghost small">Auto place agents</button>
+          <button type="button" id="cgClear" class="btn ghost small">Clear spots</button>
+          <span class="cg-spacer"></span>
+          <button type="button" class="btn ghost" data-close="customGridModal">Cancel</button>
+          <button type="button" id="cgSave" class="btn primary">Apply layout</button>
+        </footer>
+      </div>
     </div>
   </div>
 

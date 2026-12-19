@@ -236,6 +236,7 @@
   let terminalModalChatId = null;
   const teamMessages = new Map();
   const teamPaneScrollState = new Map();
+  const teamScrollerScrollState = new Map();
   const teamRevisions = new Map();
   const teamLoading = new Set();
   let teamLayoutByTeam = {};
@@ -2548,7 +2549,16 @@
     return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_THRESHOLD;
   }
 
-  function captureTeamPaneScroll() {
+  function captureTeamPaneScroll(teamId) {
+    if (teamId) {
+      const sideCol = els.teamPanes.querySelector('.team-side-col');
+      const topStrip = els.teamPanes.querySelector('.team-top-strip');
+      teamScrollerScrollState.set(teamId, {
+        panes: els.teamPanes.scrollTop,
+        sideCol: sideCol ? sideCol.scrollTop : 0,
+        topStrip: topStrip ? topStrip.scrollLeft : 0,
+      });
+    }
     els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
       const id = paneEl.getAttribute('data-team-pane');
       const body = paneEl.querySelector('.team-pane-body');
@@ -2561,6 +2571,20 @@
     });
   }
 
+  function rememberTeamScrollerScroll(target) {
+    const chat = selectedChat();
+    if (!chat?.team_id) return;
+    const isPanes = target === els.teamPanes;
+    const isSideCol = target.classList.contains('team-side-col');
+    const isTopStrip = target.classList.contains('team-top-strip');
+    if (!isPanes && !isSideCol && !isTopStrip) return;
+    const state = teamScrollerScrollState.get(chat.team_id) || { panes: 0, sideCol: 0, topStrip: 0 };
+    if (isPanes) state.panes = els.teamPanes.scrollTop;
+    else if (isSideCol) state.sideCol = target.scrollTop;
+    else state.topStrip = target.scrollLeft;
+    teamScrollerScrollState.set(chat.team_id, state);
+  }
+
   function updateTeamPaneBottomButton(paneEl, id) {
     const body = paneEl.querySelector('.team-pane-body');
     const btn = paneEl.querySelector('[data-team-bottom]');
@@ -2569,7 +2593,17 @@
     btn.classList.toggle('hidden', !canScroll || isPaneScrolledToBottom(body));
   }
 
-  function applyTeamPaneScroll() {
+  function applyTeamPaneScroll(teamId) {
+    if (teamId) {
+      const scroller = teamScrollerScrollState.get(teamId);
+      if (scroller) {
+        els.teamPanes.scrollTop = scroller.panes;
+        const sideCol = els.teamPanes.querySelector('.team-side-col');
+        if (sideCol) sideCol.scrollTop = scroller.sideCol;
+        const topStrip = els.teamPanes.querySelector('.team-top-strip');
+        if (topStrip) topStrip.scrollLeft = scroller.topStrip;
+      }
+    }
     els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
       const id = paneEl.getAttribute('data-team-pane');
       const body = paneEl.querySelector('.team-pane-body');
@@ -2647,7 +2681,7 @@
       els.teamPanes.innerHTML = '<div class="team-empty">All panes are hidden. Toggle a teammate above or click “Show all panes”.</div>';
       return;
     }
-    captureTeamPaneScroll();
+    captureTeamPaneScroll(chat.team_id);
     const renderPane = (m, opts = {}) => {
       const isActive = m.id === chat.id;
       const isMaster = m.team_role === 'master';
@@ -2705,10 +2739,10 @@
       panesHtml = visible.map((m) => renderPane(m)).join('');
     }
     els.teamPanes.innerHTML = panesHtml;
-    applyTeamPaneScroll();
+    applyTeamPaneScroll(chat.team_id);
     requestAnimationFrame(() => {
       if (!els.teamPanes.querySelector('[data-team-pane]')) return;
-      applyTeamPaneScroll();
+      applyTeamPaneScroll(chat.team_id);
     });
   }
 
@@ -6938,6 +6972,7 @@
     els.teamPanes.addEventListener('scroll', (event) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
+      rememberTeamScrollerScroll(target);
       const body = target.closest('.team-pane-body');
       const paneEl = body?.closest('[data-team-pane]');
       if (!body || !paneEl) return;

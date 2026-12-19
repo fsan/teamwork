@@ -248,7 +248,7 @@
     const legacyHidden = JSON.parse(localStorage.getItem('stormo-team-hidden') || '{}') || {};
     for (const [teamId, ids] of Object.entries(legacyHidden)) {
       if (!teamLayoutByTeam[teamId] && Array.isArray(ids)) {
-        teamLayoutByTeam[teamId] = { order: [], hidden: ids, maximized: null };
+        teamLayoutByTeam[teamId] = { order: [], hidden: ids, maximized: null, arrangement: 'grid' };
       }
     }
   } catch {
@@ -279,6 +279,7 @@
   const MAX_PENDING_IMAGES = 8;
   const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
   const MAX_TEAM_MEMBERS = 16;
+  const TEAM_ARRANGEMENTS = ['grid', 'lead-left', 'lead-top', 'stack'];
   const TEAM_MANAGEMENT_SKILL_ID = 'team-management';
   const DEFAULT_MEMBER_PROMPT = 'You are a team member. Work on the tasks assigned by the master, report concrete results and blockers using team_message, and ask when unsure.';
   let archivedExpanded = localStorage.getItem('stormo-archived-open') === '1';
@@ -2499,7 +2500,10 @@
     const maximized = existing.maximized && memberIds.includes(existing.maximized)
       ? existing.maximized
       : null;
-    const layout = { order, hidden, maximized };
+    const arrangement = TEAM_ARRANGEMENTS.includes(existing.arrangement)
+      ? existing.arrangement
+      : 'grid';
+    const layout = { order, hidden, maximized, arrangement };
     teamLayoutByTeam[teamId] = layout;
     return layout;
   }
@@ -2582,11 +2586,21 @@
     });
   }
 
+  function teamLeadId(visible, members) {
+    const pool = visible.length ? visible : members;
+    const lead = pool.find((m) => m.team_role === 'master') || pool[0];
+    return lead ? lead.id : null;
+  }
+
   function renderTeamView(chat) {
+    const clearArrangementClasses = () => {
+      els.teamPanes.classList.remove(...TEAM_ARRANGEMENTS.map((a) => `layout-${a}`), 'lead-solo');
+    };
     if (!isTeamView(chat)) {
       els.teamBar.innerHTML = '';
       els.teamPanes.innerHTML = '';
       els.teamPanes.classList.remove('maximized');
+      clearArrangementClasses();
       return;
     }
     const members = orderedTeamMembers(chat);
@@ -2594,10 +2608,14 @@
     const hidden = new Set(layout.hidden);
     const maximized = layout.maximized;
     const isMaximized = Boolean(maximized);
+    const arrangement = layout.arrangement;
+    const effectiveArrangement = isMaximized ? 'grid' : arrangement;
     els.teamPanes.classList.toggle('maximized', isMaximized);
+    clearArrangementClasses();
+    if (!isMaximized) els.teamPanes.classList.add(`layout-${arrangement}`);
     els.teamBar.innerHTML = `
       <div class="team-bar-label">👥 <strong>${escapeHtml(chat.team_name || 'Team')}</strong>
-        <span class="muted">· click to select · double-click a pane to focus it · drag panes to reorder</span>
+        <span class="muted">· click to select · double-click a pane to focus it · drag panes to reorder · use the Layout presets</span>
       </div>
       <div class="team-toggles">
         <button type="button" class="btn ghost small team-layout-btn" data-team-add-agent ${members.length >= MAX_TEAM_MEMBERS ? 'disabled' : ''} title="${members.length >= MAX_TEAM_MEMBERS ? 'Team is at the 16-agent limit' : 'Add another agent to this running team'}">＋ Add agent</button>
@@ -2612,6 +2630,15 @@
         }).join('')}
         ${maximized ? '<button type="button" class="btn ghost small team-layout-btn" data-team-restore>↩ Restore layout</button>' : ''}
         ${hidden.size ? '<button type="button" class="btn ghost small team-layout-btn" data-team-show-all>Show all panes</button>' : ''}
+        <div class="team-layout-presets" role="group" aria-label="Pane layout">
+          <span class="team-preset-label">Layout</span>
+          ${[
+            ['grid', '▦ Grid', 'Auto-flow grid (default)'],
+            ['lead-left', '◧ Lead left', 'Lead agent large on the left, other agents in a scrollable column on the right'],
+            ['lead-top', '⬒ Lead top', 'Lead agent across the top, other agents in a scrollable row below'],
+            ['stack', '☰ Stack', 'All panes stacked in one scrollable column'],
+          ].map(([id, label, title]) => `<button type="button" class="team-preset-btn ${arrangement === id ? 'active' : ''}" data-team-arrangement="${id}" title="${escapeHtml(title)}" aria-pressed="${arrangement === id}">${label}</button>`).join('')}
+        </div>
       </div>`;
     const visible = maximized
       ? members.filter((m) => m.id === maximized)
@@ -2621,7 +2648,7 @@
       return;
     }
     captureTeamPaneScroll();
-    els.teamPanes.innerHTML = visible.map((m) => {
+    const renderPane = (m, opts = {}) => {
       const isActive = m.id === chat.id;
       const isMaster = m.team_role === 'master';
       const isPaneMaximized = maximized === m.id;
@@ -2629,7 +2656,7 @@
       const body = buildMessagesHtml(m, messages, { compact: true });
       const status = m.status_label || m.status || 'unknown';
       const memberSkillTools = resolvedSkillToolIds(m);
-      return `<section class="team-pane ${isActive ? 'active' : ''} ${isPaneMaximized ? 'maximized' : ''}" data-team-pane="${escapeHtml(m.id)}" draggable="${isMaximized ? 'false' : 'true'}">
+      return `<section class="team-pane ${isActive ? 'active' : ''} ${isPaneMaximized ? 'maximized' : ''} ${opts.lead ? 'team-lead' : ''}" data-team-pane="${escapeHtml(m.id)}" draggable="${isMaximized ? 'false' : 'true'}">
         <header class="team-pane-head">
           <div class="team-pane-title">
             <span class="team-drag-handle" data-team-drag-handle title="${isMaximized ? 'Restore the layout to drag panes' : 'Drag to reorder panes'}">⋮⋮</span>
@@ -2653,7 +2680,31 @@
         <button type="button" class="go-to-bottom team-pane-bottom hidden" data-team-bottom="${escapeHtml(m.id)}" title="Scroll to latest messages">↓ Bottom</button>
         <footer class="team-pane-foot">${isActive ? 'Selected · composer below targets this agent' : 'Click to select this agent'}${isPaneMaximized ? ' · double-click to restore layout' : ''}</footer>
       </section>`;
-    }).join('');
+    };
+    let panesHtml;
+    if (effectiveArrangement === 'lead-left' || effectiveArrangement === 'lead-top') {
+      const leadId = teamLeadId(visible, members);
+      const lead = visible.find((m) => m.id === leadId) || visible[0];
+      const others = visible.filter((m) => m.id !== lead.id);
+      if (effectiveArrangement === 'lead-left') {
+        if (others.length) {
+          panesHtml = renderPane(lead, { lead: true })
+            + `<div class="team-side-col">${others.map((m) => renderPane(m)).join('')}</div>`;
+        } else {
+          els.teamPanes.classList.add('lead-solo');
+          panesHtml = renderPane(lead, { lead: true });
+        }
+      } else if (others.length) {
+        panesHtml = renderPane(lead, { lead: true })
+          + `<div class="team-top-strip">${others.map((m) => renderPane(m)).join('')}</div>`;
+      } else {
+        els.teamPanes.classList.add('lead-solo');
+        panesHtml = renderPane(lead, { lead: true });
+      }
+    } else {
+      panesHtml = visible.map((m) => renderPane(m)).join('');
+    }
+    els.teamPanes.innerHTML = panesHtml;
     applyTeamPaneScroll();
     requestAnimationFrame(() => {
       if (!els.teamPanes.querySelector('[data-team-pane]')) return;
@@ -6789,6 +6840,16 @@
         renderTeamView(chat);
         return;
       }
+      const arrangementBtn = event.target.closest('[data-team-arrangement]');
+      if (arrangementBtn) {
+        const arrangement = arrangementBtn.getAttribute('data-team-arrangement');
+        if (!TEAM_ARRANGEMENTS.includes(arrangement)) return;
+        layout.arrangement = arrangement;
+        layout.maximized = null;
+        saveTeamLayout(chat.team_id, layout);
+        renderTeamView(chat);
+        return;
+      }
       const btn = event.target.closest('[data-team-toggle]');
       if (!btn) return;
       const id = btn.getAttribute('data-team-toggle');
@@ -6945,8 +7006,11 @@
         delete pane.dataset.dropPlace;
       });
       const rect = target.getBoundingClientRect();
-      const singleColumn = rect.width >= 520 || window.matchMedia('(max-width: 720px)').matches;
-      const place = singleColumn
+      let vertical;
+      if (target.closest('.team-side-col')) vertical = true;
+      else if (target.closest('.team-top-strip')) vertical = false;
+      else vertical = rect.width >= 520 || window.matchMedia('(max-width: 720px)').matches;
+      const place = vertical
         ? (event.clientY < rect.top + rect.height / 2 ? 'before' : 'after')
         : (event.clientX < rect.left + rect.width / 2 ? 'before' : 'after');
       target.classList.add(place === 'before' ? 'drop-before' : 'drop-after');

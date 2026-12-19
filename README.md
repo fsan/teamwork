@@ -15,8 +15,9 @@ per-agent system prompts, a designated **master/main agent**, and built-in `team
 `team_roster` tools so agents can coordinate with each other. In the sidebar, each team is a parent
 item with its agents nested underneath; clicking the team item shows all panes and expands the team,
 while clicking a nested agent targets that member. Team panes can be shown/hidden, double-clicked to
-focus one pane, restored to the original layout, and reordered by drag-and-drop; the layout is
-remembered per team in the browser. Agents get deterministic, cached SVG bird avatars with
+focus one pane, restored to the original layout, reordered by drag-and-drop, and arranged with
+selectable layout presets (auto grid, lead left, lead top, stacked); the layout is remembered per
+team in the browser. Agents get deterministic, cached SVG bird avatars with
 different breeds (owl, cardinal, blue jay, parrot, penguin, robin, starling, eagle, and more),
 per-agent colors and clothing accessories (glasses, hats, scarves, bowties, bandanas, headphones,
 and a tie for the team lead). The application logo is an SVG flock of starlings.
@@ -173,9 +174,13 @@ planner; Settings overrides are stored in app state and take precedence.
   Team templates also retain the wizard task description when present.
   Team chats open in a multi-pane grid with visibility toggles per agent; click a pane to make it
   the composer target, **double-click** a pane (or use its ⤢ button) to focus it as the main pane,
-  and use **Restore layout** (or double-click again) to return to the multi-pane layout. **Drag**
-  pane headers (⋮⋮) onto another pane to reorder panes; hidden panes, order and focus state are
-  persisted per team in browser localStorage. Teams can be changed **on the fly**: click
+  and use **Restore layout** (or double-click again) to return to the multi-pane layout. Use the
+  **Layout** presets in the team bar to switch between **Grid** (auto-flow), **Lead left** (lead
+  agent large on the left, other agents in a scrollable column of smaller panes on the right),
+  **Lead top** (lead agent across the top, other agents in a scrollable row below), and **Stack**
+  (all panes in one scrollable column). Each pane body scrolls independently when messages overflow.
+  **Drag** pane headers (⋮⋮) onto another pane to reorder panes; hidden panes, order, arrangement and
+  focus state are persisted per team in browser localStorage. Teams can be changed **on the fly**: click
   **＋ Add agent** in the team bar to start a new member in the team workspace, or use a pane's 🗑
   button / the chat close button to remove an agent while its teammates keep running (the oldest
   remaining member is promoted automatically if the master is removed). Each agent gets a team
@@ -406,12 +411,14 @@ so coordination uses the same supported Herdr path as user chat messages.
   `GET /api/chats/{id}/workspace-image?path=...`, which canonicalizes the path, requires it to stay
   inside the workspace root, sniffs allowed image MIME, and caps size at 25 MB. Pi declares image
   input via `models.json` unless `LLM_SUPPORTS_IMAGES=0`.
-- **Team layout:** the UI stores `{order, hidden, maximized}` per `team_id` in browser localStorage
-  (`stormo-team-layout`, migrating the older `stormo-team-hidden`). Double-click/⤢ toggles
-  the focused pane, drag-and-drop reorders `order` using HTML5 drag events, visibility chips update
-  `hidden`, and **Restore layout** clears `maximized` while preserving hidden panes and order.
-  Collapsed team groups in the sidebar are stored under `stormo-collapsed-teams`. Clicking a team
-  row clears hidden/maximized state for that team and selects a member so all panes are visible.
+- **Team layout:** the UI stores `{order, hidden, maximized, arrangement}` per `team_id` in browser
+  localStorage (`stormo-team-layout`, migrating the older `stormo-team-hidden`). `arrangement` is
+  one of `grid`, `lead-left`, `lead-top` or `stack`. Double-click/⤢ toggles the focused pane, the
+  Layout preset buttons switch `arrangement` (and clear `maximized`), drag-and-drop reorders
+  `order` using HTML5 drag events, visibility chips update `hidden`, and **Restore layout** clears
+  `maximized` while preserving hidden panes, order and arrangement. Collapsed team groups in the
+  sidebar are stored under `stormo-collapsed-teams`. Clicking a team row clears hidden/maximized
+  state for that team and selects a member so all panes are visible.
 - **Agent avatars:** inline SVGs are generated deterministically from the agent name, choosing a
   bird breed (starling, owl, robin, cardinal, blue jay, parrot, penguin, seagull, sparrow, canary,
   crow, hummingbird, eagle, cockatoo) plus breed-specific features (crests, ear tufts, beaks, face

@@ -580,6 +580,15 @@ containers are tiny Python scripts in `docker/`.
   recorded and used in the launch log, but workspace write isolation between agents is not enforced
   because all agents share the mounted `/workspace` tree; use separate Stormo stacks/containers if
   you need hard write isolation.
+  **macOS Docker Desktop caveat:** host bind mounts are shared into the Linux VM via
+  virtiofs/gRPC-FUSE. Landlock rules on `/workspace` can stop matching after FUSE inode
+  revalidation, producing `EACCES` even though the rule was logged. `stormo-sandbox` detects
+  FUSE/9p workspace mounts and automatically skips Landlock on them (keeping the seccomp filter),
+  and also preflights the Landlock policy in a child process and falls back if workspace
+  self-tests fail. Each launch's `stormo-sandbox.log` records `workspace_fs`,
+  `landlock=disabled_shared_workspace_fs` (or `applied`/`disabled_preflight_failed`), and
+  `selftest workspace_read/write=ok|error:...` lines. Set `STORMO_SANDBOX_LANDLOCK=1` to force
+  Landlock on a shared mount (not recommended on macOS Docker Desktop).
   A team shares its team workspace root, so teammates can still collaborate on the same files, while
   a different workspace/team cannot modify them **as long as they use distinct cwd subtrees** (for
   example `/workspace/project-a` and `/workspace/project-b`). Workspaces that share the same cwd

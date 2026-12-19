@@ -28,6 +28,8 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef __NR_landlock_create_ruleset
@@ -48,6 +50,12 @@
 #endif
 #ifndef LANDLOCK_CREATE_RULESET_VERSION
 #define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#endif
+#ifndef FUSE_SUPER_MAGIC
+#define FUSE_SUPER_MAGIC 0x65735546
+#endif
+#ifndef V9FS_MAGIC
+#define V9FS_MAGIC 0x01021997
 #endif
 
 #define BASE_FS_RIGHTS                                                     \
@@ -75,7 +83,7 @@
 #define DEV_RIGHTS                                                          \
     (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
 
-#define STORMO_SANDBOX_VERSION "6"
+#define STORMO_SANDBOX_VERSION "7"
 
 static int verbose = 0;
 static FILE *diag_file = NULL;
@@ -328,24 +336,32 @@ static int apply_landlock(const char *root, const char *agent_dir,
     return 0;
 }
 
-static void log_selftest(const char *cwd) {
-    if (!diag_file) {
-        return;
-    }
+static int probe_workspace_access(const char *cwd, int log_results) {
+    int ok = 1;
     int fd = open("/workspace", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
         close(fd);
-        fprintf(diag_file, "selftest workspace_read=ok\n");
+        if (log_results && diag_file) {
+            fprintf(diag_file, "selftest workspace_read=ok\n");
+        }
     } else {
-        fprintf(diag_file, "selftest workspace_read=error:%s\n",
-                strerror(errno));
+        ok = 0;
+        if (log_results && diag_file) {
+            fprintf(diag_file, "selftest workspace_read=error:%s\n",
+                    strerror(errno));
+        }
     }
     fd = open("/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
         close(fd);
-        fprintf(diag_file, "selftest tmp_read=ok\n");
+        if (log_results && diag_file) {
+            fprintf(diag_file, "selftest tmp_read=ok\n");
+        }
     } else {
-        fprintf(diag_file, "selftest tmp_read=error:%s\n", strerror(errno));
+        ok = 0;
+        if (log_results && diag_file) {
+            fprintf(diag_file, "selftest tmp_read=error:%s\n", strerror(errno));
+        }
     }
     if (cwd && *cwd) {
         char probe[4224];
@@ -353,14 +369,19 @@ static void log_selftest(const char *cwd) {
                  (int)getpid());
         int pfd = open(probe, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
         if (pfd >= 0) {
-            const char ok[] = "ok\n";
-            (void)write(pfd, ok, sizeof(ok) - 1);
+            const char okmsg[] = "ok\n";
+            (void)write(pfd, okmsg, sizeof(okmsg) - 1);
             close(pfd);
             unlink(probe);
-            fprintf(diag_file, "selftest workspace_write=ok\n");
+            if (log_results && diag_file) {
+                fprintf(diag_file, "selftest workspace_write=ok\n");
+            }
         } else {
-            fprintf(diag_file, "selftest workspace_write=error:%s\n",
-                    strerror(errno));
+            ok = 0;
+            if (log_results && diag_file) {
+                fprintf(diag_file, "selftest workspace_write=error:%s\n",
+                        strerror(errno));
+            }
         }
         char tprobe[128];
         snprintf(tprobe, sizeof(tprobe), "/tmp/.stormo-sandbox-probe-%d",
@@ -369,16 +390,64 @@ static void log_selftest(const char *cwd) {
         if (pfd >= 0) {
             close(pfd);
             unlink(tprobe);
-            fprintf(diag_file, "selftest tmp_write=ok\n");
+            if (log_results && diag_file) {
+                fprintf(diag_file, "selftest tmp_write=ok\n");
+            }
         } else {
-            fprintf(diag_file, "selftest tmp_write=error:%s\n",
-                    strerror(errno));
+            ok = 0;
+            if (log_results && diag_file) {
+                fprintf(diag_file, "selftest tmp_write=error:%s\n",
+                        strerror(errno));
+            }
         }
     }
+    return ok;
+}
+
+/// Test the Landlock policy in a throwaway child before restricting the real
+/// Pi process. Some container filesystems/bind-mount setups reject rules on
+/// /workspace even though landlock_add_rule succeeds; if that happens we fall
+/// back to running without Landlock rather than wedging every agent.
+static int landlock_preflight(const char *root, const char *agent_dir,
+                              const char *skill_dir, int skill_exec,
+                              const char *upload_dir, const char *cwd) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        diag_file = NULL;
+        verbose = 0;
+        if (apply_landlock(root, agent_dir, skill_dir, skill_exec, upload_dir) !=
+            0) {
+            _exit(3);
+        }
+        _exit(probe_workspace_access(cwd, 0) ? 0 : 2);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return 1;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void log_selftest(const char *cwd) {
+    if (!diag_file) {
+        return;
+    }
+    (void)probe_workspace_access(cwd, 1);
     fflush(diag_file);
 }
 
 static int apply_seccomp(void) {
+    // PR_SET_NO_NEW_PRIVS is also set by apply_landlock, but when Landlock is
+    // skipped (e.g. FUSE workspace mounts) it must still be set before
+    // installing the seccomp filter.
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        fprintf(stderr, "[stormo-sandbox] PR_SET_NO_NEW_PRIVS: %s\n",
+                strerror(errno));
+        return -1;
+    }
     static const int blocked[] = {
 #ifdef SYS_ptrace
         SYS_ptrace,
@@ -633,15 +702,77 @@ int main(int argc, char **argv) {
             fprintf(diag_file, "version=%s\nroot=%s\ncwd=%s\n",
                     STORMO_SANDBOX_VERSION, root,
                     current_cwd ? current_cwd : "(unknown)");
+            fprintf(diag_file, "uid=%d gid=%d\n", (int)geteuid(),
+                    (int)getegid());
+            struct stat wst;
+            if (stat("/workspace", &wst) == 0) {
+                fprintf(diag_file,
+                        "workspace_stat mode=%04o uid=%d gid=%d\n",
+                        (unsigned)(wst.st_mode & 0777), (int)wst.st_uid,
+                        (int)wst.st_gid);
+            } else {
+                fprintf(diag_file, "workspace_stat error:%s\n",
+                        strerror(errno));
+            }
+            struct statfs wfs;
+            if (statfs("/workspace", &wfs) == 0) {
+                fprintf(diag_file, "workspace_fs=0x%lx\n",
+                        (unsigned long)wfs.f_type);
+            } else {
+                fprintf(diag_file, "workspace_fs error:%s\n",
+                        strerror(errno));
+            }
         }
     }
 
-    if (apply_landlock(root, agent_dir, skill_dir, skill_exec, upload_dir) != 0) {
-        if (diag_file) {
-            fclose(diag_file);
-            diag_file = NULL;
+    int use_landlock = 1;
+    const char *landlock_env = getenv("STORMO_SANDBOX_LANDLOCK");
+    int force_landlock = landlock_env && strcmp(landlock_env, "1") == 0;
+    struct statfs wfs;
+    int shared_workspace_fs = 0;
+    if (statfs("/workspace", &wfs) == 0) {
+        unsigned long fs_type = (unsigned long)wfs.f_type;
+        // Docker Desktop on macOS exposes host bind mounts through
+        // virtiofs/gRPC-FUSE; Landlock rules can stop matching after FUSE
+        // inode revalidation, causing EACCES on /workspace while `/tmp`
+        // (overlayfs) still works. Skip Landlock on these shared filesystems
+        // unless explicitly forced.
+        if (fs_type == FUSE_SUPER_MAGIC || fs_type == V9FS_MAGIC) {
+            shared_workspace_fs = 1;
         }
-        return 126;
+    }
+    if (landlock_env && strcmp(landlock_env, "0") == 0) {
+        use_landlock = 0;
+        if (diag_file) {
+            fprintf(diag_file, "landlock=disabled_by_env\n");
+        }
+    } else if (shared_workspace_fs && !force_landlock) {
+        use_landlock = 0;
+        if (diag_file) {
+            fprintf(diag_file, "landlock=disabled_shared_workspace_fs\n");
+        }
+    } else if (!landlock_preflight(root, agent_dir, skill_dir, skill_exec,
+                                   upload_dir, current_cwd)) {
+        // Some bind-mount/container setups reject rules on /workspace even
+        // though add_rule succeeded. Prefer a working workspace over a
+        // filesystem sandbox that blocks every command.
+        use_landlock = 0;
+        if (diag_file) {
+            fprintf(diag_file, "landlock=disabled_preflight_failed\n");
+        }
+    }
+    if (use_landlock) {
+        if (apply_landlock(root, agent_dir, skill_dir, skill_exec,
+                           upload_dir) != 0) {
+            if (diag_file) {
+                fclose(diag_file);
+                diag_file = NULL;
+            }
+            return 126;
+        }
+        if (diag_file) {
+            fprintf(diag_file, "landlock=applied\n");
+        }
     }
     log_selftest(current_cwd);
     if (diag_file) {

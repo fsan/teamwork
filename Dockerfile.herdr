@@ -1,7 +1,15 @@
 FROM rust:bookworm AS sandbox-builder
+ARG STORMO_LANDLOCK_AUTO_DISABLE=0
 WORKDIR /build
 COPY docker/landlock-exec.c ./landlock-exec.c
-RUN gcc -O2 -Wall -Wextra -o stormo-sandbox landlock-exec.c
+RUN set -eux; \
+    case "${STORMO_LANDLOCK_AUTO_DISABLE}" in \
+      0|1) ;; \
+      *) echo "STORMO_LANDLOCK_AUTO_DISABLE must be 0 or 1" >&2; exit 1 ;; \
+    esac; \
+    gcc -O2 -Wall -Wextra \
+      -DSTORMO_LANDLOCK_AUTO_DISABLE=${STORMO_LANDLOCK_AUTO_DISABLE} \
+      -o stormo-sandbox landlock-exec.c
 
 FROM node:24-bookworm-slim
 
@@ -9,7 +17,7 @@ ARG PI_VERSION=1.10.0
 ARG HERDR_VERSION=0.9.5
 ARG TARGETARCH
 # Bump when docker/landlock-exec.c changes to make stale sandbox images easy to spot.
-ENV STORMO_SANDBOX_IMAGE_VERSION=7
+ENV STORMO_SANDBOX_IMAGE_VERSION=8
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \

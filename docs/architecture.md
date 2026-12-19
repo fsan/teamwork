@@ -118,9 +118,10 @@
   private state/sessions is denied by the kernel; no extra container is required. Workspace roots
   are still recorded in `Store.workspace_roots` and logged at launch for diagnostics, but all
   agents share the mounted `/workspace` tree for writes. On macOS Docker Desktop (virtiofs/gRPC-FUSE
-  bind mounts) Landlock workspace rules may stop matching after FUSE inode revalidation; the
-  launcher detects FUSE/9p workspace mounts and automatically skips Landlock (keeping seccomp), and
-  also runs a child-process preflight of the Landlock policy, logging the decision and workspace
+  bind mounts) Landlock workspace rules may stop matching after FUSE inode revalidation. The
+  launcher is built strict by default (`LANDLOCK_AUTO_DISABLE=0`, rejects agents if preflight
+  fails); building with `LANDLOCK_AUTO_DISABLE=1` compiles in FUSE/9p detection and preflight
+  fallback that skip Landlock while keeping seccomp, logging the decision and workspace
   read/write self-tests in `stormo-sandbox.log`. Workspace sandbox roots are persisted in `Store.workspace_roots`
   (the workspace cwd at creation) so later `cd` changes cannot widen them. The app's UI/API file
   endpoints remain unrestricted under `/workspace` so users can still manage files. This still only isolates

@@ -582,13 +582,17 @@ containers are tiny Python scripts in `docker/`.
   you need hard write isolation.
   **macOS Docker Desktop caveat:** host bind mounts are shared into the Linux VM via
   virtiofs/gRPC-FUSE. Landlock rules on `/workspace` can stop matching after FUSE inode
-  revalidation, producing `EACCES` even though the rule was logged. `stormo-sandbox` detects
-  FUSE/9p workspace mounts and automatically skips Landlock on them (keeping the seccomp filter),
-  and also preflights the Landlock policy in a child process and falls back if workspace
-  self-tests fail. Each launch's `stormo-sandbox.log` records `workspace_fs`,
-  `landlock=disabled_shared_workspace_fs` (or `applied`/`disabled_preflight_failed`), and
-  `selftest workspace_read/write=ok|error:...` lines. Set `STORMO_SANDBOX_LANDLOCK=1` to force
-  Landlock on a shared mount (not recommended on macOS Docker Desktop).
+  revalidation, producing `EACCES` even though the rule was logged. By default
+  (`LANDLOCK_AUTO_DISABLE=0`) the sandbox strictly enforces Landlock and refuses to start an agent
+  if the workspace preflight fails. Build with `LANDLOCK_AUTO_DISABLE=1` (or set
+  `STORMO_LANDLOCK_AUTO_DISABLE=1` as a Docker build arg) to compile in the macOS/FUSE fallback:
+  it detects FUSE/9p workspace mounts and skips Landlock there (keeping the seccomp filter), and
+  preflights Landlock in a child process and falls back if workspace self-tests fail. Each
+  launch's `stormo-sandbox.log` records `workspace_fs`, `landlock_auto_disable=0|1`,
+  `landlock=applied` / `disabled_shared_workspace_fs` / `disabled_preflight_failed` /
+  `strict_preflight_failed`, and `selftest workspace_read/write=ok|error:...` lines.
+  `STORMO_SANDBOX_LANDLOCK=0` disables Landlock at runtime; `=1` forces it past the shared-mount
+  check.
   A team shares its team workspace root, so teammates can still collaborate on the same files, while
   a different workspace/team cannot modify them **as long as they use distinct cwd subtrees** (for
   example `/workspace/project-a` and `/workspace/project-b`). Workspaces that share the same cwd

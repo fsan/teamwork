@@ -87,7 +87,15 @@
 #define DEV_RIGHTS                                                          \
     (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
 
-#define STORMO_SANDBOX_VERSION "7"
+#define STORMO_SANDBOX_VERSION "8"
+
+// Build-time flag: when 1, automatically disable Landlock on macOS Docker
+// Desktop shared filesystems (FUSE/virtiofs/9p) or when the workspace preflight
+// fails, keeping the seccomp filter. Default is 0: Landlock is always enforced
+// and a failed preflight is a hard error.
+#ifndef STORMO_LANDLOCK_AUTO_DISABLE
+#define STORMO_LANDLOCK_AUTO_DISABLE 0
+#endif
 
 static int verbose = 0;
 static FILE *diag_file = NULL;
@@ -708,6 +716,8 @@ int main(int argc, char **argv) {
                     current_cwd ? current_cwd : "(unknown)");
             fprintf(diag_file, "uid=%d gid=%d\n", (int)geteuid(),
                     (int)getegid());
+            fprintf(diag_file, "landlock_auto_disable=%d\n",
+                    STORMO_LANDLOCK_AUTO_DISABLE);
             struct stat wst;
             if (stat("/workspace", &wst) == 0) {
                 fprintf(diag_file,
@@ -732,8 +742,9 @@ int main(int argc, char **argv) {
     int use_landlock = 1;
     const char *landlock_env = getenv("STORMO_SANDBOX_LANDLOCK");
     int force_landlock = landlock_env && strcmp(landlock_env, "1") == 0;
-    struct statfs wfs;
     int shared_workspace_fs = 0;
+#if STORMO_LANDLOCK_AUTO_DISABLE
+    struct statfs wfs;
     if (statfs("/workspace", &wfs) == 0) {
         unsigned long fs_type = (unsigned long)wfs.f_type;
         // Docker Desktop on macOS exposes host bind mounts through
@@ -746,17 +757,20 @@ int main(int argc, char **argv) {
             shared_workspace_fs = 1;
         }
     }
+#endif
     if (landlock_env && strcmp(landlock_env, "0") == 0) {
         use_landlock = 0;
         if (diag_file) {
             fprintf(diag_file, "landlock=disabled_by_env\n");
         }
-    } else if (shared_workspace_fs && !force_landlock) {
+    } else if (STORMO_LANDLOCK_AUTO_DISABLE && shared_workspace_fs &&
+               !force_landlock) {
         use_landlock = 0;
         if (diag_file) {
             fprintf(diag_file, "landlock=disabled_shared_workspace_fs\n");
         }
-    } else if (!landlock_preflight(root, agent_dir, skill_dir, skill_exec,
+    } else if (STORMO_LANDLOCK_AUTO_DISABLE && !force_landlock &&
+               !landlock_preflight(root, agent_dir, skill_dir, skill_exec,
                                    upload_dir, current_cwd)) {
         // Some bind-mount/container setups reject rules on /workspace even
         // though add_rule succeeded. Prefer a working workspace over a
@@ -767,6 +781,20 @@ int main(int argc, char **argv) {
         }
     }
     if (use_landlock) {
+        if (!STORMO_LANDLOCK_AUTO_DISABLE &&
+            !landlock_preflight(root, agent_dir, skill_dir, skill_exec,
+                                upload_dir, current_cwd)) {
+            if (diag_file) {
+                fprintf(diag_file, "landlock=strict_preflight_failed\n");
+                fclose(diag_file);
+                diag_file = NULL;
+            }
+            fprintf(stderr,
+                    "[stormo-sandbox] Landlock workspace preflight failed; "
+                    "built with STORMO_LANDLOCK_AUTO_DISABLE=0, refusing to "
+                    "start without the sandbox.\n");
+            return 126;
+        }
         if (apply_landlock(root, agent_dir, skill_dir, skill_exec,
                            upload_dir) != 0) {
             if (diag_file) {

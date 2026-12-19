@@ -46,6 +46,7 @@ services:
       args:
         PI_VERSION: ${PI_VERSION:-1.10.0}
         HERDR_VERSION: ${HERDR_VERSION:-0.9.5}
+        STORMO_LANDLOCK_AUTO_DISABLE: ${STORMO_LANDLOCK_AUTO_DISABLE:-0}
     depends_on:
       egress-proxy:
         condition: service_healthy

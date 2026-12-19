@@ -9,8 +9,13 @@ SHELL := /bin/bash
 #   make RECREATE=1 serve           # build, then force-recreate containers on start
 CACHE ?= 1
 RECREATE ?= 0
+# 0 = strictly enforce Landlock (hard error if workspace preflight fails)
+# 1 = auto-disable Landlock on macOS FUSE bind mounts / failed preflight
+LANDLOCK_AUTO_DISABLE ?= 0
 BUILD_FLAGS := $(if $(filter 0,$(CACHE)),--no-cache,)
 RECREATE_FLAGS := $(if $(filter 1,$(RECREATE)),--force-recreate,)
+STORMO_LANDLOCK_AUTO_DISABLE := $(LANDLOCK_AUTO_DISABLE)
+export STORMO_LANDLOCK_AUTO_DISABLE
 
 define maybe_recreate
 	@if [ "$(RECREATE)" = "1" ]; then \
@@ -35,6 +40,7 @@ help:
 	@echo "  make CACHE=0 build      Rebuild images without Docker build cache"
 	@echo "  make RECREATE=1 build   Rebuild and force-recreate running containers"
 	@echo "  make RECREATE=1 serve   Force-recreate containers when starting"
+	@echo "  make LANDLOCK_AUTO_DISABLE=1 build  Allow Landlock auto-disable on macOS FUSE mounts/preflight failure"
 	@echo ""
 	@echo "Open http://localhost:$${PORT:-3000} after make serve."
 

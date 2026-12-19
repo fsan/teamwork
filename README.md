@@ -79,6 +79,12 @@ make down     # stop and remove containers (volumes are kept)
 make clean    # stop and remove containers, volumes and local images
 ```
 
+`make clear`/`make clean` deletes Docker volumes (chats, teams, settings, sessions, skills, agent
+state), but **not** host bind-mounted files: `./workspace`, `./skills`, `./user-skills`, and
+`./config` survive. Old workspace folders in `./workspace` therefore remain on disk after a clear;
+agents no longer see sibling folders once each workspace has its own cwd folder (see the sandbox
+notes below), but remove old `./workspace/...` folders manually if you want an empty host workspace.
+
 ### Connecting a model
 
 By default `model-relay` forwards to `http://host.docker.internal:11434` (a local Ollama). If that
@@ -565,41 +571,46 @@ containers are tiny Python scripts in `docker/`.
   is a local developer tool, not a hardened multi-tenant sandbox.
 - **Per-workspace filesystem sandbox:** every Pi launch goes through a small
   `stormo-sandbox` launcher (`docker/landlock-exec.c`, invoked by the `pi` wrapper in the `herdr`
-  image) that applies a Landlock filesystem allow-list and a companion seccomp filter. Inside the
-  existing `herdr` container (no extra containers), an agent can:
-  - read/write/execute the shared `/workspace` tree (so agents can always work in their workspace,
-    shared upload dirs, and parent paths even if a workspace id was reused or a directory was
-    recreated),
-  - read/write/execute `/tmp` (many CLI tools hard-code it instead of honoring `TMPDIR`),
-  - read/write its own private Pi state under `/data/agent-state/<agent>` (sessions, `HOME`,
-    `TMPDIR`, `models.json`, settings, extensions),
-  - read its own runtime skill copy under `/data/agent-skills/<agent>` (execute only when that
-    skill's tools are enabled) and read the shared `/data/agent-skills` tree read-only (for
-    diagnostics/metadata; other agents' skill scripts are not executable).
-  Other agents' private state and sessions remain denied (`EACCES`). Workspace roots are still
-  recorded and used in the launch log, but workspace write isolation between agents is not enforced
-  because all agents share the mounted `/workspace` tree; use separate Stormo stacks/containers if
-  you need hard write isolation.
+  image). It provides two layers:
+  - **Private mount namespace (workspace visibility isolation):** when an agent's workspace root is
+    a subdirectory of `/workspace` (for example `/workspace/project-a`), the launcher gives it a
+    private mount namespace where `/workspace` is an empty tmpfs containing only that workspace
+    folder, its own upload directory, and the shared `/workspace/.coord` coordination directory.
+    Sibling workspace folders are not merely denied — they are absent from the agent's namespace.
+    If a chat still uses the legacy workspace root `/workspace` but has its own cwd subdirectory,
+    the launcher isolates to that cwd. This works on macOS Docker Desktop FUSE/virtiofs bind mounts
+    and requires `cap_add: [SYS_ADMIN]` on the `herdr` container (set in `docker-compose.yml`);
+    the launcher blocks `mount`/`unshare` with seccomp before exec'ing Pi. If `SYS_ADMIN` is
+    unavailable, the launcher logs `workspace_isolation=mountns_unavailable:...` and falls back to
+    Landlock alone.
+  - **Landlock allow-list + seccomp:** inside the namespace an agent can read/write/execute its
+    workspace root, read/write/execute `/tmp` (many CLI tools hard-code it instead of honoring
+    `TMPDIR`), read/write its own private Pi state under `/data/agent-state/<agent>` (sessions,
+    `HOME`, `TMPDIR`, `models.json`, settings, extensions), read its own runtime skill copy under
+    `/data/agent-skills/<agent>` (execute only when that skill's tools are enabled), read the shared
+    `/data/agent-skills` tree read-only, and read/list the `/workspace` parent but not write it.
+    Other agents' private state, sessions, and workspace folders remain denied (`EACCES`) or hidden.
+  A team shares its workspace folder, so teammates can collaborate on the same files, while a
+  different workspace/team with a distinct folder such as `/workspace/project-b` cannot see or modify
+  them. Workspaces that share the same root (such as `/workspace` with cwd `/workspace`) intentionally
+  share that subtree; set a distinct folder such as `/workspace/<workspace-name>` to isolate one.
+  The app container and the UI/API file browser are not sandboxed, so users can still view, upload,
+  download, and manage all files under `./workspace` as before. Set `AGENT_SANDBOX=0` to disable.
   **Landlock defaults:** enabled on Linux/native filesystems, and **disabled by default on macOS
   Docker Desktop** host bind mounts (FUSE/virtiofs/9p) where Landlock rules can stop matching after
-  FUSE inode revalidation; the seccomp filter always remains active. Build with
-  `LANDLOCK_ENABLED=0` to disable Landlock everywhere by default, or
+  FUSE inode revalidation; the seccomp filter and mount-namespace workspace isolation always remain
+  active. Build with `LANDLOCK_ENABLED=0` to disable Landlock everywhere by default, or
   `LANDLOCK_AUTO_DISABLE=0` to strictly enforce Landlock even on macOS/shared mounts (failed
   workspace preflight becomes a hard error). Runtime `STORMO_SANDBOX_LANDLOCK=1` / `=0` forces it
-  on/off per launch. Each launch's `stormo-sandbox.log` records `workspace_fs`,
+  on/off per launch. Each launch's `stormo-sandbox.log` records `version`, `root`,
+  `boundary_root`, `workspace_fs`, `workspace_isolation=mountns|mountns_unavailable:...`,
   `landlock_enabled_default=0|1`, `landlock_auto_disable=0|1`, `landlock=applied` /
   `disabled_by_default` / `disabled_shared_workspace_fs` / `disabled_preflight_failed` /
   `strict_preflight_failed`, and `selftest workspace_read/write=ok|error:...` lines.
-  A team shares its team workspace root, so teammates can still collaborate on the same files, while
-  a different workspace/team cannot modify them **as long as they use distinct cwd subtrees** (for
-  example `/workspace/project-a` and `/workspace/project-b`). Workspaces that share the same cwd
-  (such as the default `/workspace`) or nest one inside another intentionally share that subtree.
-  The app container and the UI/API file browser are not sandboxed, so users can still view, upload,
-  download, and manage all files under `./workspace` as before. Set `AGENT_SANDBOX=0` to disable;
-  requires Linux Landlock (kernel 5.13+). Remaining caveats: agents can still reach the Herdr control
-  socket and read `/proc` process metadata, and same-uid agents should still be treated as trusted
-  against kernel-level escapes. Existing chats created before the upgrade keep their old env until
-  recreated/restarted (legacy scripts fall back to sandboxing their current cwd).
+  Remaining caveats: agents can still reach the Herdr control socket and read `/proc` process
+  metadata, and same-uid agents should still be treated as trusted against kernel-level escapes.
+  Existing chats created before the upgrade keep their old env until recreated/restarted (legacy
+  scripts fall back to sandboxing their current cwd).
 - Internet policy is enforced at the network-proxy layer (`agentnet` is internal). Agents can still
   reach the model relay and other services on `agentnet` (`model-relay`, `egress-proxy`).
 - The egress proxy accepts only chat tokens present in `policies.json`; tokens are random 128-bit

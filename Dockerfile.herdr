@@ -23,7 +23,7 @@ ARG PI_VERSION=1.10.0
 ARG HERDR_VERSION=0.9.5
 ARG TARGETARCH
 # Bump when docker/landlock-exec.c changes to make stale sandbox images easy to spot.
-ENV STORMO_SANDBOX_IMAGE_VERSION=9
+ENV STORMO_SANDBOX_IMAGE_VERSION=10
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \

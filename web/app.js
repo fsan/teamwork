@@ -4534,6 +4534,44 @@
     if (!root || pathInsideRoot(root, templateCwd)) cwdInput.value = templateCwd;
   }
 
+  function defaultWorkspaceForCwd(defaultCwd) {
+    const target = String(defaultCwd || '/workspace').replace(/\/+$/, '') || '/';
+    const workspaces = state.workspaces || [];
+    if (target !== '/workspace') {
+      const exact = workspaces.find((w) => (String(w.cwd || '').replace(/\/+$/, '') || '/') === target);
+      if (exact) return exact;
+      const containing = workspaces.find((w) => {
+        const root = String(w.cwd || '').replace(/\/+$/, '') || '/';
+        return root !== '/workspace' && pathInsideRoot(root, target);
+      });
+      if (containing) return containing;
+      return null;
+    }
+    return workspaces.find((w) => w.chat_count > 0) || workspaces[0] || null;
+  }
+
+  function maybePromoteCwdToNewWorkspace(prefix) {
+    const isChat = prefix === 'nc';
+    if (isChat ? Boolean(chatModalEditingId) : teamModalMode === 'edit') return;
+    const select = isChat ? els.ncWorkspace : els.ntWorkspace;
+    const cwdInput = isChat ? els.ncCwd : els.ntCwd;
+    const labelWrap = isChat ? els.ncWorkspaceLabelWrap : els.ntWorkspaceLabelWrap;
+    const labelInput = isChat ? els.ncWorkspaceLabel : els.ntWorkspaceLabel;
+    const nameInput = isChat ? els.ncTitle : els.ntName;
+    if (!select || !cwdInput || select.value === '__new__') return;
+    const ws = workspaceById(select.value);
+    const typed = cwdInput.value.trim();
+    if (!ws || !ws.cwd || !typed) return;
+    const root = String(ws.cwd).replace(/\/+$/, '') || '/';
+    const cleanTyped = typed.replace(/\/+$/, '') || '/';
+    const isSharedRoot = root === '/workspace';
+    if (isSharedRoot ? cleanTyped !== '/workspace' : !pathInsideRoot(root, typed)) {
+      select.value = '__new__';
+      if (labelWrap) labelWrap.classList.remove('hidden');
+      if (labelInput && !labelInput.value.trim()) labelInput.value = String(nameInput?.value || '').trim();
+    }
+  }
+
   function prepareChatModalBase() {
     els.newChatError.classList.add('hidden');
     els.newChatForm.reset();
@@ -4569,10 +4607,13 @@
   function openNewChatModal() {
     chatModalEditingId = null;
     prepareChatModalBase();
-    const firstExisting = (state.workspaces || []).find((w) => w.chat_count > 0) || (state.workspaces || [])[0];
     const defaults = settingsDefaults();
+    const defaultCwd = String(defaults.cwd || '/workspace').replace(/\/+$/, '') || '/';
+    const firstExisting = defaultWorkspaceForCwd(defaults.cwd);
     els.ncWorkspace.value = firstExisting ? firstExisting.id : '__new__';
-    els.ncCwd.value = firstExisting?.cwd || defaults.cwd || '/workspace';
+    els.ncCwd.value = defaultCwd === '/workspace' && firstExisting?.cwd
+      ? firstExisting.cwd
+      : (defaults.cwd || '/workspace');
     fillProviderSelect(els.ncProvider, defaults.provider || '');
     els.ncModel.value = defaults.model || '';
     const defaultTpl = findProviderTemplate(els.ncProvider.value);
@@ -5008,10 +5049,13 @@
     teamModalMode = 'create';
     teamModalEditingId = null;
     prepareTeamModalBase();
-    const firstExisting = (state.workspaces || []).find((w) => w.chat_count > 0) || (state.workspaces || [])[0];
     const defaults = settingsDefaults();
+    const defaultCwd = String(defaults.cwd || '/workspace').replace(/\/+$/, '') || '/';
+    const firstExisting = defaultWorkspaceForCwd(defaults.cwd);
     els.ntWorkspace.value = firstExisting ? firstExisting.id : '__new__';
-    els.ntCwd.value = firstExisting?.cwd || defaults.cwd || '/workspace';
+    els.ntCwd.value = defaultCwd === '/workspace' && firstExisting?.cwd
+      ? firstExisting.cwd
+      : (defaults.cwd || '/workspace');
     fillProviderSelect(els.ntProvider, defaults.provider || '');
     els.ntModel.value = defaults.model || '';
     const ntDefaultTpl = findProviderTemplate(els.ntProvider.value);
@@ -6672,6 +6716,7 @@
       els.ncCwdGenerate.addEventListener('click', () => generateWorkspacePathForForm('nc'));
     }
     els.ncWorkspace.addEventListener('change', updateNewChatWorkspaceFields);
+    els.ncCwd.addEventListener('input', () => maybePromoteCwdToNewWorkspace('nc'));
     els.ncNetworkPolicy.addEventListener('change', updateNewChatNetworkFields);
 
     bindSkillPicker(els.ncSkills);
@@ -6716,6 +6761,7 @@
       els.ntCwdGenerate.addEventListener('click', () => generateWorkspacePathForForm('nt'));
     }
     els.ntWorkspace.addEventListener('change', updateNewTeamWorkspaceFields);
+    els.ntCwd.addEventListener('input', () => maybePromoteCwdToNewWorkspace('nt'));
     els.ntNetworkPolicy.addEventListener('change', updateNewTeamNetworkFields);
     els.ntAddAgent.addEventListener('click', () => {
       const count = Number.parseInt(els.ntAddCount?.value, 10) || 1;

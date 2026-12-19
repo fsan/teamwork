@@ -90,6 +90,11 @@ services:
       - pi-agent:/data/pi-agent
       - herdr-run:/run/herdr
       - herdr-data:/data/herdr
+    # stormo-sandbox creates a private mount namespace per agent so sibling
+    # workspace folders under /workspace cannot be seen. The launcher drops
+    # mount/unshare via seccomp before exec'ing Pi.
+    cap_add:
+      - SYS_ADMIN
     networks:
       - agentnet
     restart: unless-stopped

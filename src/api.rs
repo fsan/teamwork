@@ -23,8 +23,9 @@ use crate::pi_session::{
     SessionSummary,
 };
 use crate::skill_tools::{
-    agent_resume_script_path, agent_runtime_dir, remove_agent_skills, set_restore_state,
-    write_agent_skill_policy, write_resume_script, PreparedAgentSkills,
+    agent_resume_script_path, agent_runtime_dir, patch_resume_script_cwd,
+    remove_agent_skills, set_restore_state, write_agent_skill_policy, write_resume_script,
+    PreparedAgentSkills,
 };
 use crate::skill_upload::{build_template_zip, create_library_skill, store_uploaded_skills};
 use crate::skills::{scan_skills, search_skills, SkillInfo};
@@ -4100,6 +4101,7 @@ async fn update_team(
 
     let mut runtime_updates: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
     let mut prompt_file_updates: Vec<(String, String)> = Vec::new();
+    let mut cwd_resume_updates: Vec<String> = Vec::new();
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         let member_ids: HashSet<String> = store
@@ -4164,6 +4166,9 @@ async fn update_team(
             }
             if let Some(cwd) = cwd_update.clone() {
                 meta.cwd = cwd;
+                if let Some(agent_name) = meta.agent_name.clone() {
+                    cwd_resume_updates.push(agent_name);
+                }
             }
             if let Some(net) = &new_network {
                 meta.network = net.clone();
@@ -4281,6 +4286,15 @@ async fn update_team(
     }
     for (agent_name, prompt) in prompt_file_updates {
         let _ = write_agent_system_prompt(&cfg.agent_skills_dir, &agent_name, &prompt);
+    }
+    if let Some(cwd_update) = &cwd_update {
+        for agent_name in &cwd_resume_updates {
+            let _ = patch_resume_script_cwd(
+                &cfg.agent_skills_dir,
+                agent_name,
+                cwd_update.as_deref().unwrap_or(""),
+            );
+        }
     }
     for (agent_name, skills, skill_tools) in runtime_updates {
         let _ = refresh_agent_skills_runtime(&cfg, &agent_name, &skills, &skill_tools);
@@ -5517,7 +5531,7 @@ async fn update_chat(
         if let Some(options) = &req.model_options {
             meta.model_options = options.clone().normalized();
         }
-        if let Some(cwd) = new_cwd {
+        if let Some(cwd) = new_cwd.clone() {
             meta.cwd = cwd;
         }
         if let Some(prompt) = &req.system_prompt {
@@ -5556,6 +5570,18 @@ async fn update_chat(
     if let Some((agent_name, prompt)) = prompt_file_update {
         write_agent_system_prompt(&cfg.agent_skills_dir, &agent_name, &prompt)
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "system_prompt_error", e))?;
+    }
+    if let Some(cwd_update) = &new_cwd {
+        let agent_name = current_meta
+            .agent_name
+            .clone()
+            .or_else(|| chat.agent_name.clone())
+            .unwrap_or_else(|| id.clone());
+        let _ = patch_resume_script_cwd(
+            &cfg.agent_skills_dir,
+            &agent_name,
+            cwd_update.as_deref().unwrap_or(""),
+        );
     }
     Ok(Json(json!({
         "ok": true,

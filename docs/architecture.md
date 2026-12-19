@@ -106,27 +106,35 @@
   teams: top-level value, optionally overridden per agent). Selected ids and policy are persisted in
   `ChatMeta.skills` / `ChatMeta.skill_tools` (plus legacy `allow_skill_tools`) and shown on chat/team headers (skills displayed
   by basename for session uploads).
-- **Per-workspace Landlock/seccomp sandbox:** the `pi` wrapper in the `herdr` image launches
-  `stormo-sandbox` (`docker/landlock-exec.c`), which applies a per-process Landlock filesystem
-  allow-list plus a seccomp filter before exec'ing the real Pi binary. Agents can read/write/execute
-  the shared `/workspace` tree and `/tmp`, which keeps workspace access working even if a Herdr
-  workspace id is reused, a workspace directory is recreated, or a tool hard-codes `/tmp`. They also
-  get read/write access to their private `/data/agent-state/<agent>` directory
-  (sessions/home/tmp, copied models/settings/extensions), read access to their own runtime skill
-  copy (execute only when enabled), and read-only access to the shared `/data/agent-skills` tree
-  (diagnostics/metadata; other agents' scripts are not executable). Access to other agents'
-  private state/sessions is denied by the kernel; no extra container is required. Workspace roots
-  are still recorded in `Store.workspace_roots` and logged at launch for diagnostics, but all
-  agents share the mounted `/workspace` tree for writes. Landlock is enabled by default and
-  automatically disabled on macOS Docker Desktop (virtiofs/gRPC-FUSE bind mounts), where rules may
-  stop matching after FUSE inode revalidation; seccomp always remains active. Build with
-  `LANDLOCK_ENABLED=0` to disable Landlock everywhere, or `LANDLOCK_AUTO_DISABLE=0` to strictly
-  enforce it everywhere; runtime `STORMO_SANDBOX_LANDLOCK=1` / `=0` overrides per launch. The
-  launcher logs the decision and workspace read/write self-tests in `stormo-sandbox.log`. Workspace sandbox roots are persisted in `Store.workspace_roots`
-  (the workspace cwd at creation) so later `cd` changes cannot widen them. The app's UI/API file
-  endpoints remain unrestricted under `/workspace` so users can still manage files. This still only isolates
-  cooperating agents: the Herdr control socket and `/proc` metadata remain reachable, and hostile
-  kernel-level code would need separate containers or stronger sandboxing; see
+- **Per-workspace mount-namespace + Landlock/seccomp sandbox:** the `pi` wrapper in the `herdr` image
+  launches `stormo-sandbox` (`docker/landlock-exec.c`). When the agent's workspace root (or, for
+  legacy chats under the shared `/workspace` root, its cwd) is a subdirectory such as
+  `/workspace/project-a`, the launcher unshares a private mount namespace where `/workspace` is an
+  empty tmpfs containing only that folder, the agent's upload directory, and `/workspace/.coord`.
+  Sibling workspace folders are absent from the agent's namespace; this also works on macOS Docker
+  Desktop FUSE/virtiofs bind mounts where Landlock path rules are unreliable. The `herdr` service has
+  `cap_add: [SYS_ADMIN]` in `docker-compose.yml` for this; the launcher applies seccomp (blocking
+  `mount`/`unshare`) before exec'ing Pi. If the capability is unavailable the failure is logged as
+  `workspace_isolation=mountns_unavailable:...` and Landlock remains the fallback.
+  Inside the namespace the launcher also applies a Landlock allow-list: read/write/execute the
+  workspace root and `/tmp`; read/write the agent's private `/data/agent-state/<agent>` directory
+  (sessions/home/tmp, copied models/settings/extensions); read its own runtime skill copy (execute
+  only when enabled) and read-only access to shared `/data/agent-skills`; read-only access to the
+  `/workspace` parent; and no write access to sibling workspace trees. Access to other agents'
+  private state/sessions is denied by the kernel; no extra container is required. Workspace roots are
+  recorded in `Store.workspace_roots` and logged at launch for diagnostics; a team shares its
+  workspace root so teammates can collaborate, while workspaces with distinct folders are isolated.
+  Landlock is enabled by default and automatically disabled on macOS Docker Desktop
+  (virtiofs/gRPC-FUSE bind mounts), where rules may stop matching after FUSE inode revalidation;
+  seccomp and mount-namespace isolation always remain active. Build with `LANDLOCK_ENABLED=0` to
+  disable Landlock everywhere, or `LANDLOCK_AUTO_DISABLE=0` to strictly enforce it everywhere;
+  runtime `STORMO_SANDBOX_LANDLOCK=1` / `=0` overrides per launch. The launcher logs the decision,
+  isolation mode, and workspace read/write self-tests in `stormo-sandbox.log`. Workspace sandbox
+  roots are persisted in `Store.workspace_roots` (the workspace cwd at creation) so later `cd`
+  changes cannot widen them. The app's UI/API file endpoints remain unrestricted under `/workspace`
+  so users can still manage files. This still only isolates cooperating agents: the Herdr control
+  socket and `/proc` metadata remain reachable, and hostile kernel-level code would need separate
+  containers or stronger sandboxing; see
   `docs/network-policy.md#sandboxing-skill-code-open-shell-seccomp-noexec-landlock`.
 - **Why not SELinux / limits:** SELinux/AppArmor are host-level MAC mechanisms and do not fit
   per-chat policy inside one root container (SELinux is also absent on Docker Desktop). Skill-copy

@@ -20,11 +20,13 @@
 #include <linux/filter.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -87,7 +89,7 @@
 #define DEV_RIGHTS                                                          \
     (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
 
-#define STORMO_SANDBOX_VERSION "9"
+#define STORMO_SANDBOX_VERSION "10"
 
 // Build-time flag: Landlock is enabled by default; build with
 // STORMO_LANDLOCK_ENABLED=0 to disable Landlock everywhere (seccomp still
@@ -116,7 +118,7 @@ static void log_rule(const char *mode, const char *path) {
     }
 }
 
-static void die(const char *what) {
+__attribute__((unused)) static void die(const char *what) {
     fprintf(stderr, "[stormo-sandbox] %s: %s\n", what, strerror(errno));
     exit(126);
 }
@@ -215,15 +217,16 @@ static int apply_landlock(const char *root, const char *agent_dir,
         return -1;
     }
 
-    // The entire shared `/workspace` bind mount is writable/executable for
-    // agents. Workspace roots can become stale after Herdr reuses workspace
-    // ids or after a directory is recreated; making the whole mounted tree
-    // usable guarantees agents can always work in their team workspace while
-    // private state and skill copies stay isolated below.
+    // When the workspace root is a subdirectory, the launcher has already
+    // hidden sibling workspaces in a private mount namespace. Grant only
+    // read-only access to the workspace parent so directory traversal and
+    // `ls /workspace` work without giving write access to siblings (and as a
+    // fallback if the mount namespace could not be created).
     if (strcmp(root, "/workspace") != 0) {
         if (add_path_rule(ruleset_fd, "/workspace",
-                          write_dir | LANDLOCK_ACCESS_FS_EXECUTE,
-                          1, "rwx (workspace tree)") != 0) {
+                          LANDLOCK_ACCESS_FS_READ_FILE |
+                              LANDLOCK_ACCESS_FS_READ_DIR,
+                          1, "r-- (workspace parent)") != 0) {
             close(ruleset_fd);
             return -1;
         }
@@ -351,6 +354,177 @@ static int apply_landlock(const char *root, const char *agent_dir,
     if (verbose) {
         fprintf(stderr, "[stormo-sandbox] Landlock ABI %ld applied (root=%s)\n",
                 abi, root);
+    }
+    return 0;
+}
+
+static int path_is_strict_workspace_child(const char *path) {
+    return path && strncmp(path, "/workspace/", 11) == 0 && path[11] != '\0';
+}
+
+static int path_within_root(const char *root, const char *path) {
+    size_t n = strlen(root);
+    if (strcmp(root, path) == 0) {
+        return 1;
+    }
+    if (strncmp(root, path, n) != 0) {
+        return 0;
+    }
+    return root[n - 1] == '/' || path[n] == '/';
+}
+
+// Create the missing mount-point directories for an absolute path whose
+// prefix `/workspace` now lives on a private tmpfs. Reject traversal.
+static int mkdir_workspace_path(const char *path) {
+    if (!path_is_strict_workspace_child(path)) {
+        return -1;
+    }
+    char buf[4096];
+    if (snprintf(buf, sizeof(buf), "%s", path) >= (int)sizeof(buf)) {
+        return -1;
+    }
+    size_t start = strlen("/workspace");
+    char *p = buf + start;
+    while (*p) {
+        while (*p == '/') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        char *slash = strchr(p, '/');
+        if (slash) {
+            *slash = '\0';
+        }
+        if (strcmp(p, ".") == 0 || strcmp(p, "..") == 0) {
+            return -1;
+        }
+        if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
+            return -1;
+        }
+        struct stat st;
+        if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            return -1;
+        }
+        if (!slash) {
+            break;
+        }
+        *slash = '/';
+        p = slash + 1;
+    }
+    return 0;
+}
+
+// Hide sibling workspace directories from an agent by giving it a private
+// mount namespace in which `/workspace` is an empty tmpfs containing only its
+// own workspace root (plus its upload dir and the shared coordination dir).
+// This works on macOS Docker Desktop FUSE/virtiofs bind mounts, where Landlock
+// path-beneath rules are unreliable. Requires CAP_SYS_ADMIN in the herdr
+// container; failures are logged and non-fatal so older deployments can still
+// start agents (Landlock remains the fallback on native filesystems).
+static int isolate_workspace_mount(const char *root, const char *upload_dir,
+                                   const char *cwd, int *isolated) {
+    *isolated = 0;
+    if (!path_is_strict_workspace_child(root)) {
+        return 0;
+    }
+    if (unshare(CLONE_NEWNS) != 0) {
+        if (diag_file) {
+            fprintf(diag_file, "workspace_isolation=mountns_unavailable:%s\n",
+                    strerror(errno));
+        }
+        if (verbose) {
+            fprintf(stderr, "[stormo-sandbox] mountns unavailable: %s\n",
+                    strerror(errno));
+        }
+        return 0;
+    }
+    int tmpfs_mounted = 0;
+    char staging[] = "/tmp/.stormo-mount-XXXXXX";
+    char src_root[4096];
+    char *staging_dir = mkdtemp(staging);
+    if (!staging_dir) {
+        goto fail_no_staging;
+    }
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        goto fail;
+    }
+    if (mount("/workspace", staging_dir, NULL, MS_BIND | MS_REC, NULL) != 0) {
+        goto fail;
+    }
+    if (snprintf(src_root, sizeof(src_root), "%s%s", staging_dir, root + 10) >=
+        (int)sizeof(src_root)) {
+        goto fail;
+    }
+    struct stat st;
+    if (stat(src_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        goto fail;
+    }
+    if (mount("tmpfs", "/workspace", "tmpfs", 0, "mode=0755") != 0) {
+        goto fail;
+    }
+    tmpfs_mounted = 1;
+    if (mkdir_workspace_path(root) != 0) {
+        goto fail;
+    }
+    if (mount(src_root, root, NULL, MS_BIND | MS_REC, NULL) != 0) {
+        goto fail;
+    }
+    // Keep the agent's per-chat upload directory available even when it lives
+    // outside the workspace root (the default is under /workspace/.stormo-uploads).
+    if (upload_dir && path_is_strict_workspace_child(upload_dir) &&
+        !path_within_root(root, upload_dir)) {
+        char src_upload[4096];
+        if (snprintf(src_upload, sizeof(src_upload), "%s%s", staging_dir,
+                     upload_dir + 10) < (int)sizeof(src_upload) &&
+            stat(src_upload, &st) == 0 && S_ISDIR(st.st_mode) &&
+            mkdir_workspace_path(upload_dir) == 0) {
+            (void)mount(src_upload, upload_dir, NULL, MS_BIND | MS_REC, NULL);
+        }
+    }
+    // Keep the shared team-coordination directory available without exposing
+    // any other workspace folders.
+    const char *coord = "/workspace/.coord";
+    char src_coord[4096];
+    if (snprintf(src_coord, sizeof(src_coord), "%s%s", staging_dir, coord + 10) <
+            (int)sizeof(src_coord) &&
+        stat(src_coord, &st) == 0 && S_ISDIR(st.st_mode) &&
+        mkdir_workspace_path(coord) == 0) {
+        (void)mount(src_coord, coord, NULL, MS_BIND | MS_REC, NULL);
+    }
+    if (umount2(staging_dir, MNT_DETACH) != 0) {
+        goto fail;
+    }
+    rmdir(staging_dir);
+    if (cwd && path_within_root(root, cwd)) {
+        if (chdir(cwd) != 0) {
+            (void)chdir(root);
+        }
+    } else {
+        (void)chdir(root);
+    }
+    *isolated = 1;
+    if (diag_file) {
+        fprintf(diag_file, "workspace_isolation=mountns\nmount_root=%s\n", root);
+    }
+    return 0;
+
+fail:
+    if (tmpfs_mounted) {
+        (void)umount2("/workspace", MNT_DETACH);
+    }
+    if (staging_dir) {
+        (void)umount2(staging_dir, MNT_DETACH);
+        rmdir(staging_dir);
+    }
+fail_no_staging:
+    if (diag_file) {
+        fprintf(diag_file, "workspace_isolation=mountns_failed:%s\n",
+                strerror(errno));
+    }
+    if (verbose) {
+        fprintf(stderr, "[stormo-sandbox] mountns setup failed: %s\n",
+                strerror(errno));
     }
     return 0;
 }
@@ -710,6 +884,19 @@ int main(int argc, char **argv) {
         root = fallback_root;
     }
 
+    // If the workspace root is the shared `/workspace` mount but this agent's
+    // cwd is a subdirectory (for example a chat in an older default
+    // workspace), isolate to that cwd. If the workspace root is already a
+    // child directory, that directory is the isolation boundary.
+    char boundary_buf[4096];
+    const char *boundary_root = root;
+    if (strcmp(root, "/workspace") == 0 && current_cwd &&
+        path_is_strict_workspace_child(current_cwd)) {
+        snprintf(boundary_buf, sizeof(boundary_buf), "%s", current_cwd);
+        boundary_root = boundary_buf;
+    }
+
+    int shared_workspace_fs = 0;
     // Leave a small diagnostics trail inside the agent's private state dir so
     // permission issues can be inspected from inside the agent (e.g.
     // `cat "$STORMO_SANDBOX_AGENT_DIR/stormo-sandbox.log"`).
@@ -718,8 +905,8 @@ int main(int argc, char **argv) {
         snprintf(log_path, sizeof(log_path), "%s/stormo-sandbox.log", agent_dir);
         diag_file = fopen(log_path, "w");
         if (diag_file) {
-            fprintf(diag_file, "version=%s\nroot=%s\ncwd=%s\n",
-                    STORMO_SANDBOX_VERSION, root,
+            fprintf(diag_file, "version=%s\nroot=%s\nboundary_root=%s\ncwd=%s\n",
+                    STORMO_SANDBOX_VERSION, root, boundary_root,
                     current_cwd ? current_cwd : "(unknown)");
             fprintf(diag_file, "uid=%d gid=%d\n", (int)geteuid(),
                     (int)getegid());
@@ -739,8 +926,17 @@ int main(int argc, char **argv) {
             }
             struct statfs wfs;
             if (statfs("/workspace", &wfs) == 0) {
-                fprintf(diag_file, "workspace_fs=0x%lx\n",
-                        (unsigned long)wfs.f_type);
+                unsigned long fs_type = (unsigned long)wfs.f_type;
+                fprintf(diag_file, "workspace_fs=0x%lx\n", fs_type);
+                // Docker Desktop on macOS exposes host bind mounts through
+                // virtiofs/gRPC-FUSE; Landlock rules can stop matching after
+                // FUSE inode revalidation, causing EACCES on /workspace while
+                // `/tmp` (overlayfs) still works. Record this before the
+                // private mount namespace overlays `/workspace` with tmpfs.
+                if (fs_type == FUSE_SUPER_MAGIC || fs_type == V9FS_MAGIC ||
+                    fs_type == STORMO_MACOS_SHARED_FS_MAGIC) {
+                    shared_workspace_fs = 1;
+                }
             } else {
                 fprintf(diag_file, "workspace_fs error:%s\n",
                         strerror(errno));
@@ -748,10 +944,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    int workspace_isolated = 0;
+    isolate_workspace_mount(boundary_root, upload_dir, current_cwd,
+                            &workspace_isolated);
+    if (boundary_root != root) {
+        setenv("STORMO_SANDBOX_ROOT", boundary_root, 1);
+    }
+
     int use_landlock = STORMO_LANDLOCK_ENABLED ? 1 : 0;
     int force_landlock = 0;
     const char *landlock_env = getenv("STORMO_SANDBOX_LANDLOCK");
-    int shared_workspace_fs = 0;
+    (void)shared_workspace_fs;
     if (landlock_env && strcmp(landlock_env, "0") == 0) {
         use_landlock = 0;
         if (diag_file) {
@@ -767,20 +970,6 @@ int main(int argc, char **argv) {
         }
     } else {
 #if STORMO_LANDLOCK_AUTO_DISABLE
-        struct statfs wfs;
-        if (statfs("/workspace", &wfs) == 0) {
-            unsigned long fs_type = (unsigned long)wfs.f_type;
-            // Docker Desktop on macOS exposes host bind mounts through
-            // virtiofs/gRPC-FUSE; Landlock rules can stop matching after FUSE
-            // inode revalidation, causing EACCES on /workspace while `/tmp`
-            // (overlayfs) still works. Skip Landlock on these shared filesystems
-            // unless explicitly forced.
-            if (fs_type == FUSE_SUPER_MAGIC || fs_type == V9FS_MAGIC ||
-                fs_type == STORMO_MACOS_SHARED_FS_MAGIC) {
-                shared_workspace_fs = 1;
-            }
-        }
-#endif
         if (STORMO_LANDLOCK_AUTO_DISABLE && shared_workspace_fs &&
             !force_landlock) {
             use_landlock = 0;
@@ -788,8 +977,8 @@ int main(int argc, char **argv) {
                 fprintf(diag_file, "landlock=disabled_shared_workspace_fs\n");
             }
         } else if (STORMO_LANDLOCK_AUTO_DISABLE && !force_landlock &&
-                   !landlock_preflight(root, agent_dir, skill_dir, skill_exec,
-                                       upload_dir, current_cwd)) {
+                   !landlock_preflight(boundary_root, agent_dir, skill_dir,
+                                       skill_exec, upload_dir, current_cwd)) {
             // Some bind-mount/container setups reject rules on /workspace even
             // though add_rule succeeded. Prefer a working workspace over a
             // filesystem sandbox that blocks every command.
@@ -798,12 +987,13 @@ int main(int argc, char **argv) {
                 fprintf(diag_file, "landlock=disabled_preflight_failed\n");
             }
         }
+#endif
     }
     if (use_landlock) {
         if (STORMO_LANDLOCK_ENABLED && !STORMO_LANDLOCK_AUTO_DISABLE &&
             !force_landlock &&
-            !landlock_preflight(root, agent_dir, skill_dir, skill_exec,
-                                upload_dir, current_cwd)) {
+            !landlock_preflight(boundary_root, agent_dir, skill_dir,
+                                skill_exec, upload_dir, current_cwd)) {
             if (diag_file) {
                 fprintf(diag_file, "landlock=strict_preflight_failed\n");
                 fclose(diag_file);
@@ -815,7 +1005,7 @@ int main(int argc, char **argv) {
                     "start without the sandbox.\n");
             return 126;
         }
-        if (apply_landlock(root, agent_dir, skill_dir, skill_exec,
+        if (apply_landlock(boundary_root, agent_dir, skill_dir, skill_exec,
                            upload_dir) != 0) {
             if (diag_file) {
                 fclose(diag_file);

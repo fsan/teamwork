@@ -325,6 +325,55 @@ pub fn patch_resume_script_env(
     Ok(())
 }
 
+/// Update the working directory baked into an existing resume script. Used
+/// when a chat/team cwd is edited so a later Herdr restore launches Pi in the
+/// new folder instead of the old one.
+pub fn patch_resume_script_cwd(
+    agent_skills_dir: &Path,
+    agent_name: &str,
+    cwd: &str,
+) -> Result<(), String> {
+    let path = agent_runtime_dir(agent_skills_dir, agent_name).join("resume.sh");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let trimmed = cwd.trim();
+    let cd_line = if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!("cd {} || exit 1", shell_quote(trimmed)))
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    for line in text.lines() {
+        if line.starts_with("cd ") {
+            found = true;
+            if let Some(replacement) = &cd_line {
+                lines.push(replacement.clone());
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        if let Some(replacement) = cd_line {
+            let idx = lines
+                .iter()
+                .position(|l| l.starts_with("export ") || l.starts_with("exec pi"))
+                .unwrap_or(lines.len());
+            lines.insert(idx, replacement);
+        }
+    }
+    let mut updated = lines.join("\n");
+    updated.push('\n');
+    if updated != text {
+        fs::write(&path, updated)
+            .map_err(|e| format!("cannot write resume script '{}': {e}", path.display()))?;
+        set_mode(&path, 0o644)?;
+    }
+    Ok(())
+}
+
 /// Persist whether this agent should be restored by Herdr: `active`,
 /// `interrupted` (restore) or `canceled` (do not restore).
 pub fn set_restore_state(
@@ -557,6 +606,19 @@ mod tests {
             content_again
                 .lines()
                 .filter(|l| *l == "export STORMO_SANDBOX_ROOT='/workspace/new-root'")
+                .count(),
+            1
+        );
+        patch_resume_script_cwd(&root, "my-agent", "/workspace/new-folder").unwrap();
+        let content = fs::read_to_string(&script).unwrap();
+        assert!(content.contains("cd '/workspace/new-folder' || exit 1\n"));
+        assert!(!content.contains("cd '/workspace' || exit 1"));
+        patch_resume_script_cwd(&root, "my-agent", "/workspace/new-folder").unwrap();
+        let content_again = fs::read_to_string(&script).unwrap();
+        assert_eq!(
+            content_again
+                .lines()
+                .filter(|l| l.starts_with("cd "))
                 .count(),
             1
         );

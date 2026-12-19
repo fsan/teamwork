@@ -41,12 +41,12 @@
       <div id="emptyState" class="empty-state">
         <div class="empty-mark"><img src="/logo.svg" alt="Stormo logo" width="78" height="78"></div>
         <h1>Your flock, in one chat</h1>
-        <p>Create a Pi coding agent inside Herdr, send it work, watch the conversation, pause or cancel a run, and control its internet access — all from a familiar Stormo chat interface.</p>
+        <p>Create a Pi coding agent inside Roost, send it work, watch the conversation, pause or cancel a run, and control its internet access — all from a familiar Stormo chat interface.</p>
         <div class="empty-actions">
           <button id="emptyNewChatBtn" class="btn primary">Start a new agent chat</button>
           <button id="emptyNewTeamBtn" class="btn ghost">Create an agent team</button>
         </div>
-        <div class="empty-hint">Herdr keeps every agent running in its own terminal pane.</div>
+        <div class="empty-hint">Roost keeps every agent running in its own terminal pane.</div>
       </div>
 
       <div id="chatView" class="chat-view hidden">
@@ -64,7 +64,7 @@
             <button id="renderModeBtn" class="btn ghost render-mode-btn" title="Toggle plain text / rendered markdown">Aa Markdown</button>
             <button id="filesBtn" class="btn ghost" title="Browse and download workspace files">📁 Files</button>
             <button id="networkBtn" class="btn ghost" title="Control internet access">🛡 Network</button>
-            <button id="terminalBtn" class="btn ghost" title="Inspect Herdr terminal">⌨ Terminal</button>
+            <button id="terminalBtn" class="btn ghost" title="Inspect Roost terminal">⌨ Terminal</button>
             <button id="renameBtn" class="btn ghost icon-btn" title="Rename chat" aria-label="Rename chat">✎</button>
             <button id="deleteBtn" class="btn ghost danger icon-btn" title="Close chat and agent" aria-label="Close chat">🗑</button>
           </div>
@@ -88,7 +88,7 @@
             <summary>
               <span class="spinner small"></span>
               <span id="liveTitle">Live terminal output</span>
-              <span class="live-note">from Herdr</span>
+              <span class="live-note">from Roost</span>
             </summary>
             <pre id="liveText"></pre>
           </details>
@@ -185,7 +185,7 @@
           </label>
         </div>
         <div class="field">
-          <label for="ntCwd">Working directory (inside Herdr container)</label>
+          <label for="ntCwd">Working directory (inside Roost container)</label>
           <div class="cwd-input-row">
             <input id="ntCwd" name="cwd" placeholder="/workspace" autocomplete="off">
             <button type="button" id="ntCwdGenerate" class="btn ghost icon-btn" title="Generate a unique workspace path" aria-label="Generate a unique workspace path">✨</button>
@@ -475,7 +475,7 @@
           </label>
         </div>
         <div class="field">
-          <label for="ncCwd">Working directory (inside Herdr container)</label>
+          <label for="ncCwd">Working directory (inside Roost container)</label>
           <div class="cwd-input-row">
             <input id="ncCwd" name="cwd" placeholder="/workspace" autocomplete="off">
             <button type="button" id="ncCwdGenerate" class="btn ghost icon-btn" title="Generate a unique workspace path" aria-label="Generate a unique workspace path">✨</button>
@@ -672,7 +672,7 @@
   <div id="terminalModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="terminalTitle">
     <div class="modal wide">
       <header class="modal-head">
-        <h3 id="terminalTitle">Herdr terminal snapshot</h3>
+        <h3 id="terminalTitle">Roost terminal snapshot</h3>
         <button class="btn ghost icon-btn modal-close" data-close="terminalModal">×</button>
       </header>
       <div class="modal-body">

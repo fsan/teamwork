@@ -4,7 +4,7 @@
 
 1. **app** (`Rust`, Axum/Tokio)
    - Serves `web/` static UI and the `/api/*` routes.
-   - Maintains a single `HerdrClient` connection pool to the Unix socket (`/run/herdr/herdr.sock`),
+   - Maintains a single `RoostClient` connection pool to the Unix socket (`/run/roost/roost.sock`),
      sending JSONL requests and matching responses by `id`.
    - Polls `session.snapshot` every 400 ms, reconciles pending agent launches via `agent.get`,
      tails Pi JSONL transcripts incrementally (`SessionCache`), and broadcasts changed `AppView`
@@ -20,11 +20,13 @@
   - Parses Pi JSONL `usage` records (`src/usage.rs`) on demand for workspace token analytics and
     builds Markdown/JSON conversation exports from the cached session messages.
 
-2. **herdr** (`herdr server` + Pi)
-   - Herdr manages workspaces → tabs → panes (PTYs).
+2. **roost** (`roost server` + Pi, crate in `roost/`)
+   - In-house Rust replacement for herdr: manages workspaces → tabs → panes (PTYs via
+     `portable-pty`, terminal capture via `vt100`) and serves the JSONL socket API + `roost` CLI.
    - The entrypoint writes Pi's `models.json`/`settings.json`, configures `XDG_*` directories under
-     `/data/herdr` for persistence, installs Herdr's Pi integration plus the team and skill-tool
-     policy extensions, and starts the server.
+     `/data/roost` for persistence, installs `roost-agent-state.ts` plus the team and skill-tool
+     policy extensions, and starts the server. The server persists its session snapshot under
+     `/data/roost/state/session.json` and restores panes/resume commands on restart.
    - Each chat corresponds to one pane with a Pi process (`agent.start` kind `pi`).
    - Per-chat environment (including proxy credentials) is passed to `workspace.create` /
      `tab.create` so the shell and subsequent Pi process inherit it.
@@ -42,9 +44,9 @@
 ## Data flow: sending a message
 
 1. Browser `POST /api/chats/{pane_id}/messages {"text": "..."}`.
-2. `app` calls Herdr `agent.prompt` with the pane target.
-3. Herdr writes the prompt into the pane PTY and submits it.
-4. Pi runs, appends events to its JSONL session file, and its Herdr integration reports status
+2. `app` calls Roost `agent.prompt` with the pane target.
+3. Roost writes the prompt into the pane PTY and submits it.
+4. Pi runs, appends events to its JSONL session file, and its Roost integration reports status
    changes (`working` → `idle`/`done`/`blocked`).
 5. The poller refreshes the session summary/file revision, updates the `AppView`, and emits an SSE
    `state` event. The browser sees `message_revision` change and fetches
@@ -61,7 +63,7 @@
 4. `agent.start` launches `pi --name ... --provider ... --model ... --no-skills --skill <path>...`
    in the pane, with `--skill` pointing at per-agent runtime copies under
    `/data/agent-skills/<agent-name>/`.
-5. The poller calls `agent.get` while `launch_pending` is true so Herdr reconciles readiness and the
+5. The poller calls `agent.get` while `launch_pending` is true so Roost reconciles readiness and the
    UI transitions from `Starting` to `Ready`.
 6. Rollback closes the tab and removes metadata if `agent.start` fails.
 
@@ -69,9 +71,9 @@
 
 - `./skills` is bind-mounted read-write at `/data/skills` in `app` only. Each skill is a directory
   with a `SKILL.md` file containing YAML frontmatter (`name`, `description`) and supporting
-  files/scripts/binaries. The repo ships `herdr`, `code-review`, `systematic-debugging`,
+  files/scripts/binaries. The repo ships `roost`, `code-review`, `systematic-debugging`,
   `plan-first`, `web-access`, `sqlite-coordination`, and `team-management` (leader-only dynamic
-  agent spawn/management tools). `herdr` does not mount `/data/skills` or
+  agent spawn/management tools). `roost` does not mount `/data/skills` or
   `/data/session-skills`; it only sees the `agent-skills` volume at `/data/agent-skills` read-only.
 - `scan_skills` recursively parses `SKILL.md` frontmatter and returns `{id, name, description, path}`.
 - Pi is always launched with `--no-skills` plus one `--skill /data/agent-skills/<agent-name>/<skill>`
@@ -92,7 +94,7 @@
   are normalized to `0644`, directories to `0755`; symlinks/special files are skipped. If
   `allow_skill_tools` is true, files with archive execute bits or ELF/`#!` signatures become `0755`;
   if false, all regular files stay `0644` (no execute/setuid/setgid/sticky bits). The runtime volume
-  is mounted read-only into `herdr`, so agents cannot chmod these files. The app injects
+  is mounted read-only into `roost`, so agents cannot chmod these files. The app injects
   `STORMO_SKILL_TOOLS_ALLOWED` and `STORMO_BLOCKED_SKILL_DIRS` and writes a live
   `.stormo-skill-policy.json` file in the agent runtime directory; the
   `docker/stormo-skill-tools.ts` Pi extension reads that policy on each turn/tool call, appends a
@@ -106,13 +108,13 @@
   teams: top-level value, optionally overridden per agent). Selected ids and policy are persisted in
   `ChatMeta.skills` / `ChatMeta.skill_tools` (plus legacy `allow_skill_tools`) and shown on chat/team headers (skills displayed
   by basename for session uploads).
-- **Per-workspace mount-namespace + Landlock/seccomp sandbox:** the `pi` wrapper in the `herdr` image
+- **Per-workspace mount-namespace + Landlock/seccomp sandbox:** the `pi` wrapper in the `roost` image
   launches `stormo-sandbox` (`docker/landlock-exec.c`). When the agent's workspace root (or, for
   legacy chats under the shared `/workspace` root, its cwd) is a subdirectory such as
   `/workspace/project-a`, the launcher unshares a private mount namespace where `/workspace` is an
   empty tmpfs containing only that folder, the agent's upload directory, and `/workspace/.coord`.
   Sibling workspace folders are absent from the agent's namespace; this also works on macOS Docker
-  Desktop FUSE/virtiofs bind mounts where Landlock path rules are unreliable. The `herdr` service has
+  Desktop FUSE/virtiofs bind mounts where Landlock path rules are unreliable. The `roost` service has
   `cap_add: [SYS_ADMIN]` in `docker-compose.yml` for this; the launcher applies seccomp (blocking
   `mount`/`unshare`) before exec'ing Pi. If the capability is unavailable the failure is logged as
   `workspace_isolation=mountns_unavailable:...` and Landlock remains the fallback.
@@ -132,7 +134,7 @@
   isolation mode, and workspace read/write self-tests in `stormo-sandbox.log`. Workspace sandbox
   roots are persisted in `Store.workspace_roots` (the workspace cwd at creation) so later `cd`
   changes cannot widen them. The app's UI/API file endpoints remain unrestricted under `/workspace`
-  so users can still manage files. This still only isolates cooperating agents: the Herdr control
+  so users can still manage files. This still only isolates cooperating agents: the Roost control
   socket and `/proc` metadata remain reachable, and hostile kernel-level code would need separate
   containers or stronger sandboxing; see
   `docs/network-policy.md#sandboxing-skill-code-open-shell-seccomp-noexec-landlock`.
@@ -166,7 +168,7 @@
   and network allowlist. `effective_defaults` merges these over `Config`/`.env` for `create_chat`,
   `create_team`, `GET /api/settings`, and `GET /api/models`. The Settings modal also manages library
   skills (upload via `POST /api/skills/upload?save=true`, delete via `DELETE /api/skills?id=`).
-- **Images:** `app` mounts the same `./workspace:/workspace` bind as `herdr`. User attachments
+- **Images:** `app` mounts the same `./workspace:/workspace` bind as `roost`. User attachments
   (`POST /api/chats/{id}/messages` with `attachments`) are base64-decoded, MIME-sniffed, size-capped
   (8 images × 10 MB), written to `/workspace/.stormo-uploads/<chat>/<group>-<i>.<ext>`, and
   referenced in the prompt with local paths and an HTML marker. `get_messages` strips the marker and
@@ -176,7 +178,7 @@
   forms inline. Markdown images in assistant text pointing under `/workspace` (or relative paths)
   are routed through `GET /api/chats/{id}/workspace-image?path=...`, which canonicalizes the path,
   requires containment under the workspace root, sniffs image MIME, and caps size at 25 MB. The
-  Herdr entrypoint writes `"input": ["text","image"]` into `models.json` unless
+  Roost entrypoint writes `"input": ["text","image"]` into `models.json` unless
   `LLM_SUPPORTS_IMAGES=0`, so Pi sends image blocks to vision-capable models; text-only models still
   receive the tool result text and the UI still displays the image.
 - **Team layout:** `web/app.js` persists `{order, hidden, maximized}` per team in localStorage
@@ -217,7 +219,7 @@ The sidebar workspace header supports right-click and an explicit `⋯` context 
   readable transcript per agent, JSON includes metadata + structured messages.
 - **Archive** stores the workspace id in `Store.archived_workspaces`; `WorkspaceView.archived`
   drives the collapsible "Archived workspaces" sidebar section. Running agents continue.
-- **Delete** calls Herdr `workspace.close` (with `close_group` fallback) and cleans up chat/team
+- **Delete** calls Roost `workspace.close` (with `close_group` fallback) and cleans up chat/team
   metadata, egress tokens, and archive entries.
 
 ## Execution limits
@@ -245,7 +247,7 @@ Pi's keybindings define `escape` as interrupt (`app.interrupt`) and `ctrl+c` as 
   restored panes are ready.
 - **Cancel**: `agent.send_keys [esc]`, wait 250 ms, then `[ctrl+c]` — interrupt and clear the input
   queue.
-- **Raw keys**: arbitrary Herdr key names (`enter`, `tab`, `up`, `down`, `left`, `right`, `esc`,
+- **Raw keys**: arbitrary Roost key names (`enter`, `tab`, `up`, `down`, `left`, `right`, `esc`,
   `ctrl+c`, `space`, single characters, etc.) from the blocked-agent key bar or terminal modal.
 
 ## Team sessions
@@ -263,12 +265,12 @@ environment and picked up by the installed `stormo-team.ts` Pi extension:
 The extension registers two Pi tools:
 
 - `team_message` → `POST /api/team/message` with `X-Team-Token`. The app authenticates the team,
-  resolves the sender/target(s), and delivers `[Team message from <name>] ...` through Herdr
+  resolves the sender/target(s), and delivers `[Team message from <name>] ...` through Roost
   `agent.prompt` to the target pane, which triggers the target Pi agent to run and reply via the
   same tool.
 - `team_roster` → `GET /api/team/roster`.
 
-The app container joins `agentnet` in addition to `frontend` so the Herdr container can reach the
+The app container joins `agentnet` in addition to `frontend` so the Roost container can reach the
 coordinator API. The UI opens team chats in a pane grid with per-agent show/hide toggles, a shared
 composer targeting the selected pane, double-click focus with layout **Restore**, and drag-and-drop
 reordering; `{order, hidden, maximized}` is persisted per team in browser localStorage
@@ -285,10 +287,10 @@ pane (hidden/disabled for the last member).
 
 ## Failure handling
 
-- Herdr down/unreachable: `/api/health` and `/api/state` report `connected: false` with `error`;
+- Roost down/unreachable: `/api/health` and `/api/state` report `connected: false` with `error`;
   the UI shows an offline banner and disables sending. The poller reconnects automatically.
 - Pi has not created its session file yet: chat shows `starting`/`ready` with `has_session: false`
-  and empty messages; the file is picked up as soon as Herdr reports its path.
+  and empty messages; the file is picked up as soon as Roost reports its path.
 - Agent blocked on input: `status: blocked` surfaces a banner, key bar and terminal; `agent.prompt`
   may return `agent_blocked` (HTTP 409), which the UI explains.
 - Invalid proxy token / denied host: proxy returns `407` or `403` and logs the decision; the chat

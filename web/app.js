@@ -224,7 +224,7 @@
   let state = {
     connected: false,
     error: null,
-    herdr_version: null,
+    roost_version: null,
     workspaces: [],
     chats: [],
     network_backend: 'egress-proxy',
@@ -1486,7 +1486,7 @@
   }
 
   function setConnectionBadge(connected, overrideText) {
-    const text = overrideText || (connected ? `Connected · Herdr ${state.herdr_version || ''}`.trim() : 'Offline');
+    const text = overrideText || (connected ? `Connected · Roost ${state.roost_version || ''}`.trim() : 'Offline');
     const dotClass = connected ? 'green' : 'red';
     els.connStatus.innerHTML = `<span class="dot ${dotClass}"></span> ${escapeHtml(text)}`;
     if (state.error && !connected) {
@@ -1515,7 +1515,7 @@
       els.messages.innerHTML = '';
       updateGoToBottomButton();
     }
-    setConnectionBadge(Boolean(state.connected), state.connected ? null : (state.error ? 'Herdr offline' : 'Reconnecting…'));
+    setConnectionBadge(Boolean(state.connected), state.connected ? null : (state.error ? 'Roost offline' : 'Reconnecting…'));
     els.backendLabel.textContent = state.network_backend || 'egress-proxy';
     els.chatCount.textContent = `${state.chats.length} chat${state.chats.length === 1 ? '' : 's'}`;
     renderSidebar();
@@ -2332,7 +2332,7 @@
       els.chatBanner.classList.remove('hidden');
       els.keyBar.classList.remove('hidden');
     } else if (!state.connected) {
-      els.chatBanner.textContent = state.error || 'Herdr is not connected.';
+      els.chatBanner.textContent = state.error || 'Roost is not connected.';
       els.chatBanner.classList.remove('limit');
       els.chatBanner.classList.remove('hidden');
       els.keyBar.classList.add('hidden');
@@ -2374,7 +2374,7 @@
       ];
       return `<div class="empty-chat">
         <h3>${escapeHtml(chat.title)}</h3>
-        <p>${chat.status === 'starting' ? 'The Pi agent is starting inside its Herdr pane…' : 'No messages yet. Send a prompt to start the conversation.'}</p>
+        <p>${chat.status === 'starting' ? 'The Pi agent is starting inside its Roost pane…' : 'No messages yet. Send a prompt to start the conversation.'}</p>
         <div class="quick-prompts">
           ${quick.map((p) => `<button class="quick-prompt" data-quick="${escapeHtml(p)}">${escapeHtml(p)}</button>`).join('')}
         </div>
@@ -3804,7 +3804,7 @@
     const attachments = pendingAttachments.slice();
     if (!body && !attachments.length) return;
     if (!state.connected) {
-      toast('Herdr is not connected', 'error');
+      toast('Roost is not connected', 'error');
       return;
     }
     els.sendBtn.disabled = true;
@@ -4398,7 +4398,7 @@
     if (action === 'delete') {
       const chats = state.chats.filter((c) => c.workspace_id === wsId);
       const label = ws?.label || wsId;
-      const ok = confirm(`Delete workspace "${label}" and close its ${chats.length} agent pane${chats.length === 1 ? '' : 's'}?\n\nConversations and agent sessions will be removed from Herdr. Download conversations first if you need a copy.`);
+      const ok = confirm(`Delete workspace "${label}" and close its ${chats.length} agent pane${chats.length === 1 ? '' : 's'}?\n\nConversations and agent sessions will be removed from Roost. Download conversations first if you need a copy.`);
       if (!ok) return;
       const selected = selectedChat();
       const selectedInWorkspace = Boolean(selected && selected.workspace_id === wsId);
@@ -6571,7 +6571,7 @@
       const result = await api(`/api/teams/${encodeURIComponent(teamId)}/agents/${encodeURIComponent(chatId)}`, {
         method: 'DELETE',
       });
-      // Optimistically apply the removal so the UI reacts immediately while Herdr updates.
+      // Optimistically apply the removal so the UI reacts immediately while Roost updates.
       state.chats = state.chats.filter((c) => c.id !== chatId);
       if (result.promoted_chat_id) {
         const promoted = state.chats.find((c) => c.id === result.promoted_chat_id);

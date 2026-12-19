@@ -2,7 +2,7 @@
 
 ## Model
 
-Each chat gets a random token (`uuid` v4 hex) at creation. Its Herdr pane environment contains
+Each chat gets a random token (`uuid` v4 hex) at creation. Its Roost pane environment contains
 proxy URLs with the token as both username and password:
 
 ```
@@ -39,7 +39,7 @@ matches the domain and its subdomains.
 
 ## Enforcement
 
-The Herdr container is attached only to `agentnet`, an `internal: true` Docker network. Containers
+The Roost container is attached only to `agentnet`, an `internal: true` Docker network. Containers
 on an internal network have no default route to the outside world and cannot resolve external names,
 so direct outbound connections fail. Agents reach the internet only via `egress-proxy`, which is
 attached to both `agentnet` and `egressnet`, and via `model-relay` for model API calls.
@@ -97,10 +97,10 @@ Set defaults for new chats with `DEFAULT_NETWORK_POLICY` and `NETWORK_DEFAULT_AL
 ## Sandboxing skill code: Open Shell, seccomp, noexec, Landlock
 
 The skill-tool flag (`allow_skill_tools`) is an app-level guard: it strips execute bits, mounts the
-per-agent runtime skill copy read-only in `herdr`, hides the library/session skill directories from
+per-agent runtime skill copy read-only in `roost`, hides the library/session skill directories from
 the agent container, and blocks Pi `bash` commands that reference skill directories. That is enough
 to prevent accidental execution of bundled scripts by a cooperative coding agent, but it is **not**
-a security boundary against hostile code: all agents share one root `herdr` container, and a
+a security boundary against hostile code: all agents share one root `roost` container, and a
 determined agent can copy bytes to `/workspace` and mark them executable (or read another agent's
 runtime directory). SELinux is not a good fit here because:
 
@@ -121,7 +121,7 @@ roughly from least to most invasive:
 `mount -o noexec` prevents execution of binaries from a filesystem even if the execute bit is set.
 It is a kernel/VFS flag, available on Linux without proprietary components and easy to reason about.
 
-- **Where it helps:** mount the shared workspace and uploads `noexec` in the `herdr` container
+- **Where it helps:** mount the shared workspace and uploads `noexec` in the `roost` container
   (e.g. `./workspace:/workspace:ro,noexec` or a separate `uploads` volume), plus `/tmp` if possible.
   Combined with stripped modes this blocks direct execution of copied skill binaries.
 - **Caveats:** agents legitimately need to run project scripts/builds from `/workspace` in many
@@ -129,7 +129,7 @@ It is a kernel/VFS flag, available on Linux without proprietary components and e
   interpreter (`bash file.sh`, `node file.js`, `python file.py`), which `noexec` does not stop. On
   Docker Desktop, bind-mount flags are mediated by the VM file-sharing layer and may not behave
   identically to native Linux. Applying different mount flags per agent requires a separate
-  container/mount namespace per agent; in one shared `herdr` container the flag applies to all.
+  container/mount namespace per agent; in one shared `roost` container the flag applies to all.
 - **Verdict:** good low-cost defense-in-depth for a dedicated uploads/temp mount or a hardened
   deployment, not sufficient alone, and awkward for `/workspace` where agents must build/run code.
 
@@ -174,7 +174,7 @@ Landlock ruleset before `exec`ing Pi or a skill command, allowing read-only acce
 Policy-sandbox runtimes (for example Nvidia OpenShell, Docker Sandboxes, or plain Docker
 containers with `--read-only`, non-root users, dropped capabilities, custom seccomp, `noexec`
 mounts, and an isolated network) give each agent its own execution boundary instead of sharing
-`herdr`'s root filesystem.
+`roost`'s root filesystem.
 
 - **Open Shell** (if available in your environment) provides prebuilt policy-based sandboxing for
   agent execution, including filesystem/network policies. It is an extra runtime/dependency and may
@@ -185,8 +185,8 @@ mounts, and an isolated network) give each agent its own execution boundary inst
   with a non-root user, read-only root filesystem + explicit writable workspace, `noexec` on
   uploads/temp, custom seccomp profile, dropped capabilities, and no access to other agents'
   runtime skill directories. This is the cleanest open-source way to get true per-agent isolation,
-  but it increases container count/resource use and requires running Herdr/Pi inside each agent
-  container (or a dedicated Herdr per sandbox).
+  but it increases container count/resource use and requires running Roost/Pi inside each agent
+  container (or a dedicated Roost per sandbox).
 - **Verdict:** necessary when executing untrusted skill code or when agents must not read each
   other's data. For the default "trusted/curated skills" case, the app's existing permission
   stripping + read-only runtime mount + hidden originals + Pi bash guard are a pragmatic baseline.
@@ -194,7 +194,7 @@ mounts, and an isolated network) give each agent its own execution boundary inst
 ### Recommendation for this project
 
 1. **Keep SELinux out** of the default Docker Compose deployment: it does not fit the single
-   shared root `herdr` container model and is unavailable on common Docker Desktop hosts.
+   shared root `roost` container model and is unavailable on common Docker Desktop hosts.
 2. **Keep the current app-level controls** for trusted skills and keep `allow_skill_tools=false` by
    default.
 3. **Avoid proprietary dependencies by default.** If stronger isolation is needed, prefer open

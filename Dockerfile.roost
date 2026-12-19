@@ -17,13 +17,16 @@ RUN set -eux; \
       -DSTORMO_LANDLOCK_AUTO_DISABLE=${STORMO_LANDLOCK_AUTO_DISABLE} \
       -o stormo-sandbox landlock-exec.c
 
+FROM rust:bookworm AS roost-builder
+WORKDIR /build
+COPY roost ./roost
+RUN cargo build --release --locked --manifest-path roost/Cargo.toml
+
 FROM node:24-bookworm-slim
 
 ARG PI_VERSION=1.10.0
-ARG HERDR_VERSION=0.9.5
-ARG TARGETARCH
 # Bump when docker/landlock-exec.c changes to make stale sandbox images easy to spot.
-ENV STORMO_SANDBOX_IMAGE_VERSION=10
+ENV STORMO_SANDBOX_IMAGE_VERSION=11
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -33,29 +36,20 @@ RUN apt-get update \
 
 RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@${PI_VERSION}
 
-RUN set -eux; \
-    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
-      amd64) HERDR_ARCH=x86_64 ;; \
-      arm64) HERDR_ARCH=aarch64 ;; \
-      *) echo "unsupported architecture: ${TARGETARCH}" && exit 1 ;; \
-    esac; \
-    curl -fsSL -o /usr/local/bin/herdr \
-      "https://github.com/herdrdev/herdr/releases/download/v${HERDR_VERSION}/herdr-linux-${HERDR_ARCH}"; \
-    chmod +x /usr/local/bin/herdr; \
-    herdr --version
-
+COPY --from=roost-builder /build/roost/target/release/roost /usr/local/bin/roost
 COPY --from=sandbox-builder /build/stormo-sandbox /usr/local/bin/stormo-sandbox
 COPY docker/pi-wrapper.sh /usr/local/bin/pi-wrapper.sh
 RUN set -eux; \
     mv /usr/local/bin/pi /usr/local/bin/pi-real; \
     cp /usr/local/bin/pi-wrapper.sh /usr/local/bin/pi; \
     rm /usr/local/bin/pi-wrapper.sh; \
-    chmod +x /usr/local/bin/pi /usr/local/bin/stormo-sandbox
+    chmod +x /usr/local/bin/pi /usr/local/bin/roost /usr/local/bin/stormo-sandbox
 
-COPY docker/entrypoint-herdr.sh /usr/local/bin/entrypoint-herdr.sh
+COPY docker/entrypoint-roost.sh /usr/local/bin/entrypoint-roost.sh
+COPY docker/roost-agent-state.ts /usr/local/share/roost-agent-state.ts
 COPY docker/stormo-team.ts /usr/local/share/stormo-team.ts
 COPY docker/stormo-skill-tools.ts /usr/local/share/stormo-skill-tools.ts
-RUN chmod +x /usr/local/bin/entrypoint-herdr.sh
+RUN chmod +x /usr/local/bin/entrypoint-roost.sh
 
 WORKDIR /workspace
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint-herdr.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint-roost.sh"]

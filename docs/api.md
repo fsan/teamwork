@@ -14,21 +14,21 @@ Base URL: `http://localhost:3000`. All request/response bodies are JSON unless n
 - `GET /api/openapi.json` (aliases: `/openapi.json`, `/swagger.json`) → OpenAPI 3.0.3 specification
   for all REST/SSE endpoints.
 
-Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, `*_not_found` → 404,
-`herdr_unavailable`/timeout → 503, name conflicts/invalid arguments → 409, others → 500.
+Common Roost-derived error codes map to HTTP statuses: `agent_blocked` → 409, `*_not_found` → 404,
+`roost_unavailable`/timeout → 503, name conflicts/invalid arguments → 409, others → 500.
 
 ## Health and state
 
-- `GET /api/health` → `{ok, connected, herdr_version, chats, herdr_error, network_backend, timestamp}`
+- `GET /api/health` → `{ok, connected, roost_version, chats, roost_error, network_backend, timestamp}`
 - `GET /api/state` → `AppView`:
   ```json
   {
-    "connected": true, "error": null, "herdr_version": "0.9.5",
+    "connected": true, "error": null, "roost_version": "0.1.0",
     "generated_at": 1760000000000, "network_backend": "egress-proxy",
     "workspaces": [{"id":"w1","label":"Demo","number":1,"focused":true,
       "active_tab_id":"w1:t1","chat_count":1,"cwd":"/workspace","agent_status":"idle"}],
     "chats": [{
-      "id":"w1:p1","pane_id":"w1:p1","terminal_id":"term_...",
+      "id":"w1:p1","pane_id":"w1:p1","terminal_id":"term1",
       "workspace_id":"w1","workspace_label":"Demo","workspace_number":1,
       "tab_id":"w1:t1","tab_label":"Build helper","title":"Build helper",
       "agent_name":"build-helper","agent_kind":"pi",
@@ -156,7 +156,7 @@ Common Herdr-derived error codes map to HTTP statuses: `agent_blocked` → 409, 
   - `save=false` extracts each skill into `SESSION_SKILLS_DIR/<upload_id>/<folder>` for the current
     creation only. It is **not** returned by `GET /api/skills`; its id is `<upload_id>/<folder>` and
     is passed in `skills` to `POST /api/chats` or `POST /api/teams` (top-level or per-agent). The
-    agent reads it through its per-agent runtime copy under `/data/agent-skills/` (Herdr does not
+    agent reads it through its per-agent runtime copy under `/data/agent-skills/` (Roost does not
     mount the session or library directories).
   - Response: `{ok:true, saved:bool, filename, skills:[{id, name, description, path, saved}]}`.
 
@@ -178,9 +178,9 @@ state snapshot marks the workspace `archived: true`, and the sidebar moves it in
 
 ### `DELETE /api/workspaces/{id}`
 
-Closes the Herdr workspace via `workspace.close` (retrying with `close_group: true` if Herdr reports
+Closes the Roost workspace via `workspace.close` (retrying with `close_group: true` if Roost reports
 `workspace_group_close_required`), then removes all chat metadata for its panes, orphaned team
-metadata, policy tokens and archive state. Running panes in that workspace are terminated by Herdr.
+metadata, policy tokens and archive state. Running panes in that workspace are terminated by Roost.
 
 ## Chats and teams
 
@@ -241,14 +241,14 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
   observed, triggered_at}`), sets `restore_state: "canceled"`, and rejects further messages,
   resumes, and team messages with `409 limit_reached`.
 - Returns `{ok, chat_id, workspace_id, tab_id, agent_name, title, created_workspace, network,
-  skills, skill_tools, allow_skill_tools, limits}`. `chat_id` is the Herdr pane id. Chat objects from
+  skills, skill_tools, allow_skill_tools, limits}`. `chat_id` is the Roost pane id. Chat objects from
   `/api/state` also include `skills`, `skill_tools`, `allow_skill_tools`, `limits`, `execution_ms`,
   `input_tokens`, `output_tokens`, and `limit_hit`.
 
 ### `POST /api/teams/plan`
 
 Draft a team configuration using the configured LLM (via the internal `model-relay`). This does not
-create any Herdr workspace, tab, or agent; it returns an editable proposal for the UI wizard, which
+create any Roost workspace, tab, or agent; it returns an editable proposal for the UI wizard, which
 fills the New team modal so the user can review/adapt and then submit `POST /api/teams`.
 
 Body:
@@ -396,7 +396,7 @@ Body (same shape as an agent in `POST /api/teams`; `title` is required):
 
 ### `DELETE /api/teams/{id}/agents/{chat_id}`
 
-Remove an agent from a running team. Closes its Herdr tab/pane, removes its runtime skill copy and
+Remove an agent from a running team. Closes its Roost tab/pane, removes its runtime skill copy and
 upload scratch data, and deletes its `ChatMeta`, while the other team members keep running.
 
 - If the removed agent was the master, the oldest remaining member is promoted to `master` and the
@@ -434,14 +434,14 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   a spawn slot) using the same cleanup/response as `DELETE /api/teams/{id}/agents/{chat_id}`.
 - `POST /api/team/message` body `{"from":"lead","to":"helper","text":"..."}`:
   - `to`: teammate `agent_name` (or title/pane id), `"master"`, or `"*"` for all other members.
-  - Delivers `[Team message from <from>]\n<text>` via Herdr `agent.prompt` to each target.
+  - Delivers `[Team message from <from>]\n<text>` via Roost `agent.prompt` to each target.
   - Returns `{ok, team_id, team_name, from, to, delivered:[{to, pane_id, ok, error?, code?}]}`.
     401 for missing/unknown token, 403 for unknown sender, 404 for unknown target.
 
 ### Skill tool execution policy
 
 - Runtime skill copies are stored under `AGENT_SKILLS_DIR/<agent-name>/<skill>/`
-  (`/data/agent-skills/...`), mounted read-only in the `herdr` container. The library (`./skills` ->
+  (`/data/agent-skills/...`), mounted read-only in the `roost` container. The library (`./skills` ->
   `/data/skills`) and session volume (`session-skills` -> `/data/session-skills`) are only mounted in
   `app`, so agents cannot reach original files with execute bits.
 - Per selected skill: if its id is in `skill_tools`, executable files are `0755`, non-executable
@@ -459,7 +459,7 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
 - Deleting a chat/workspace removes its `/data/agent-skills/<agent-name>/` runtime directory.
 - **SELinux / stronger isolation:** SELinux is not used here: it is a host-level MAC system,
   unavailable/unsupported in typical Docker Desktop setups, and labels cannot be chosen dynamically
-  per chat inside a single shared `herdr` container. The permission stripping, read-only mount,
+  per chat inside a single shared `roost` container. The permission stripping, read-only mount,
   hidden originals, and Pi bash guard are practical app-level controls, but a determined root agent
   could still copy a binary to `/workspace` and chmod it, or inspect another agent's runtime copy.
   For untrusted/hostile skills use a real execution boundary. See
@@ -469,10 +469,10 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
 ### Other chat actions
 
 - `PATCH /api/chats/{id}` body `{title?, agent_name?, provider?, model?, cwd?, system_prompt?, skills?, skill_tools?, allow_skill_tools?, network?, limits?}`
-  → updates the chat's name or settings (title renames the Herdr tab; network/limits/title apply live,
+  → updates the chat's name or settings (title renames the Roost tab; network/limits/title apply live,
   skills refresh the runtime copy, and provider/model/cwd/system_prompt are stored for the chat and
   future restores). Also available as `Edit settings` in the chat/team context menu.
-- `DELETE /api/chats/{id}` → closes Herdr tab (and its pane) and removes metadata/token.
+- `DELETE /api/chats/{id}` → closes Roost tab (and its pane) and removes metadata/token.
 - `GET /api/chats/{id}/messages` →
   `{chat_id, chat, messages, message_revision, message_count, summary, session_path, has_session,
   status, status_label, title}`. `chat` is the current `ChatView`; `message_revision` changes when
@@ -494,7 +494,7 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   `data` (base64 image block from Pi's session, e.g. a `read` tool result) or `url` (user upload
   served by the attachment endpoint). User attachment markers embedded in the prompt are removed
   from `text` and replaced with attachment `images`.
-- `POST /api/chats/{id}/messages` body `{text, attachments?}` → calls Herdr `agent.prompt`. May
+- `POST /api/chats/{id}/messages` body `{text, attachments?}` → calls Roost `agent.prompt`. May
   return 409 `agent_blocked` if Pi is waiting for input. `text` may be empty when `attachments` is
   non-empty. Each attachment is `{filename, mime_type, data_base64}`; up to 8 images per message,
   max 10 MB decoded each, MIME restricted to PNG/JPEG/GIF/WebP/BMP/AVIF (sniffed and validated). Files
@@ -522,7 +522,7 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
 - `POST /api/chats/{id}/resume` → `agent.prompt "Continue"`, marks the chat active again.
   Agents whose active run was interrupted by an external stop/restart are detected on
   startup, marked `restore_state: "interrupted"`, and automatically resumed via
-  `agent.prompt "Continue"` once Herdr restores the pane; manual resume remains available
+  `agent.prompt "Continue"` once Roost restores the pane; manual resume remains available
   if the automatic attempt cannot complete.
 - `GET /api/teams/{id}` → `{team:{id, name, workspace_id, provider, model, cwd, prompt, network,
   skills, skill_tools, allow_skill_tools, limits, max_spawned_agents, management:{enabled, skill,
@@ -550,7 +550,7 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
     skill changes); payload `{chat_id, chat}`.
   - `messages`: the conversation changed (new/updated messages); payload matches
     `GET /api/chats/{id}/messages`, SSE `id:` is the new `message_revision`.
-  - `state`: Herdr disconnected (`{chat_id, connected:false, error}`); stream stays open and will
+  - `state`: Roost disconnected (`{chat_id, connected:false, error}`); stream stays open and will
     emit `chat`/`messages` after reconnect.
   - `deleted`: the chat/workspace was closed/removed; the stream ends.
   Keep-alive comments are sent every 15 s. SSE is used instead of WebSockets because monitoring is

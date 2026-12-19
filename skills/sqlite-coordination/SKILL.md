@@ -21,9 +21,9 @@ Do not use it for single-agent scratch notes, secrets, or large binary blobs.
 
 ## Prerequisites and database location
 
-- The Herdr image already has `python3` with the stdlib `sqlite3` module. There is **no** `sqlite3`
+- The Roost image already has `python3` with the stdlib `sqlite3` module. There is **no** `sqlite3`
   CLI binary; do not try to install one or `pip install` anything. Use `python3`.
-- All agents in a team (and all chats) share `/workspace` inside one `herdr` container, so a
+- All agents in a team (and all chats) share `/workspace` inside one `roost` container, so a
   database there is visible to everyone immediately. Keep it under `/workspace/.coord/`.
 - Never put the DB in a skill directory (`/data/agent-skills`, `/data/skills`,
   `/data/session-skills` are read-only). Never place it on a network/FUSE filesystem.
@@ -31,13 +31,13 @@ Do not use it for single-agent scratch notes, secrets, or large binary blobs.
 
 ```bash
 COORD_DIR="${COORD_DIR:-/workspace/.coord}"
-SCOPE="${STORMO_TEAM_ID:-${HERDR_PANE_ID:-default}}"
+SCOPE="${STORMO_TEAM_ID:-${ROOST_PANE_ID:-default}}"
 DB="$COORD_DIR/$(printf '%s' "$SCOPE" | tr -c 'A-Za-z0-9._-' '_').db"
 ```
 
 `STORMO_TEAM_ID` makes all team agents share one DB; a solo chat falls back to its pane ID.
 Set `COORD_DB=/workspace/.coord/<name>.db` to force a specific database. Identity defaults to
-`STORMO_AGENT_NAME`, then `HERDR_PANE_ID`, then `agent`; pass `--agent` or set `COORD_AGENT` to
+`STORMO_AGENT_NAME`, then `ROOST_PANE_ID`, then `agent`; pass `--agent` or set `COORD_AGENT` to
 override. Use the same `COORD_DB` value for every command in a session.
 
 ## Recommended setup: materialize the helper once
@@ -76,7 +76,7 @@ snippets for initialization and every operation.
 python3 - <<'PY'
 import os, re, sqlite3
 base = os.environ.get("COORD_DIR", "/workspace/.coord")
-scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
+scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("ROOST_PANE_ID") or "default"
 path = os.environ.get("COORD_DB") or os.path.join(base, re.sub(r"[^A-Za-z0-9._-]", "_", scope) + ".db")
 os.makedirs(os.path.dirname(path), exist_ok=True)
 con = sqlite3.connect(path, timeout=10, isolation_level=None)

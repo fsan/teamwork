@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::config::{normalize_allow_entry, normalize_policy_mode, Config};
-use crate::herdr::HerdrError;
+use crate::roost::RoostError;
 use crate::pi_session::{
     extension_for_image_mime, mime_from_image_extension, normalize_image_mime, ImageAttachmentView,
     SessionSummary,
@@ -133,13 +133,13 @@ impl ApiError {
     }
 }
 
-impl From<HerdrError> for ApiError {
-    fn from(err: HerdrError) -> Self {
+impl From<RoostError> for ApiError {
+    fn from(err: RoostError) -> Self {
         let status = match err.code.as_str() {
             "agent_blocked" => StatusCode::CONFLICT,
             "not_found" | "agent_not_found" | "pane_not_found" | "tab_not_found"
             | "workspace_not_found" | "agent_pane_not_found" => StatusCode::NOT_FOUND,
-            "herdr_unavailable" | "herdr_disconnected" | "timeout" => {
+            "roost_unavailable" | "roost_disconnected" | "timeout" => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             "agent_name_taken" | "agent_pane_busy" | "invalid_agent_name"
@@ -222,8 +222,8 @@ async fn health(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "connected": view.connected,
-        "herdr_version": view.herdr_version,
-        "herdr_error": view.error,
+        "roost_version": view.roost_version,
+        "roost_error": view.error,
         "network_backend": view.network_backend,
         "chats": view.chats.len(),
         "timestamp": unix_ms(),
@@ -1347,7 +1347,7 @@ async fn delete_workspace(
         .filter(|c| c.workspace_id == id)
         .cloned()
         .collect();
-    let close_result = match shared.herdr.close_workspace(&id).await {
+    let close_result = match shared.roost.close_workspace(&id).await {
         Ok(v) => v,
         Err(err) => {
             if err.code == "workspace_not_found" || err.code == "not_found" {
@@ -1926,9 +1926,9 @@ fn cli_safe_arg(value: &str) -> String {
 
 /// Pi reads `--append-system-prompt` arguments as file contents when the value
 /// is an existing path. Store the prompt inside the per-agent runtime
-/// directory (mounted read-only into Herdr) instead of passing it on the
+/// directory (mounted read-only into Roost) instead of passing it on the
 /// terminal command line: that preserves formatting and avoids control
-/// characters or long prompts breaking Herdr's shell encoding.
+/// characters or long prompts breaking Roost's shell encoding.
 fn write_agent_system_prompt(
     agent_skills_dir: &PathBuf,
     agent_name: &str,
@@ -2122,8 +2122,8 @@ async fn create_chat(
     if !view.connected {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "herdr_unavailable",
-            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+            "roost_unavailable",
+            view.error.unwrap_or_else(|| "Roost is not connected".into()),
         ));
     }
     let used_names: HashSet<String> = view
@@ -2330,13 +2330,13 @@ async fn create_chat(
 
     let (pane_id, workspace_id, tab_id, created_new_workspace) = if let Some(ws) = existing_ws {
         let result = shared
-            .herdr
+            .roost
             .create_tab(&ws.id, &chat_cwd, &tab_label, env_json)
             .await?;
         let pane_id = extract_string(&result, &["root_pane", "pane_id"])
-            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "tab.create returned no pane id"))?;
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", "tab.create returned no pane id"))?;
         let tab_id = extract_string(&result, &["tab", "tab_id"])
-            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "tab.create returned no tab id"))?;
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", "tab.create returned no tab id"))?;
         (pane_id, ws.id, tab_id, false)
     } else {
         let workspace_label = req
@@ -2353,23 +2353,23 @@ async fn create_chat(
                     .unwrap_or_else(|| title.clone())
             });
         let result = shared
-            .herdr
+            .roost
             .create_workspace(&chat_cwd, &workspace_label, env_json)
             .await?;
         let pane_id = extract_string(&result, &["root_pane", "pane_id"])
-            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "workspace.create returned no pane id"))?;
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", "workspace.create returned no pane id"))?;
         let workspace_id = extract_string(&result, &["workspace", "workspace_id"])
-            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "workspace.create returned no workspace id"))?;
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", "workspace.create returned no workspace id"))?;
         let tab_id = extract_string(&result, &["tab", "tab_id"])
-            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "workspace.create returned no tab id"))?;
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", "workspace.create returned no tab id"))?;
         // Rename the auto-created tab to the chat title.
-        let _ = shared.herdr.rename_tab(&tab_id, &tab_label).await;
+        let _ = shared.roost.rename_tab(&tab_id, &tab_label).await;
         (pane_id, workspace_id, tab_id, true)
     };
 
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        // Always record the root for a newly created workspace. Herdr may
+        // Always record the root for a newly created workspace. Roost may
         // reuse workspace ids (for example `w1` after a server restart), so a
         // stale entry from a previous workspace must not win.
         store
@@ -2407,7 +2407,7 @@ async fn create_chat(
     }
 
     match shared
-        .herdr
+        .roost
         .start_agent(&agent_name, "pi", &pane_id, args)
         .await
     {
@@ -2429,7 +2429,7 @@ async fn create_chat(
             })))
         }
         Err(err) => {
-            let _ = shared.herdr.close_tab(&tab_id).await;
+            let _ = shared.roost.close_tab(&tab_id).await;
             sandbox::remove_agent_state(&cfg, &agent_name);
             let _ = std::fs::remove_dir_all(sandbox::upload_dir(&cfg, &agent_name));
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -3081,9 +3081,9 @@ fn build_team_agent_env(
 
 fn collect_team_tabs(result: &Value, what: &str) -> Result<(String, String), ApiError> {
     let pane_id = extract_string(result, &["root_pane", "pane_id"])
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", format!("{what} returned no pane id")))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", format!("{what} returned no pane id")))?;
     let tab_id = extract_string(result, &["tab", "tab_id"])
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", format!("{what} returned no tab id")))?;
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", format!("{what} returned no tab id")))?;
     Ok((pane_id, tab_id))
 }
 
@@ -3200,8 +3200,8 @@ async fn create_team(
     if !view.connected {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "herdr_unavailable",
-            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+            "roost_unavailable",
+            view.error.unwrap_or_else(|| "Roost is not connected".into()),
         ));
     }
     if req.agents.len() < 2 {
@@ -3550,7 +3550,7 @@ async fn create_team(
             for idx in 0..planned.len() {
                 let env = agent_envs[idx].clone();
                 let result = shared
-                    .herdr
+                    .roost
                     .create_tab(&workspace_id, &cwd, &planned[idx].title, env)
                     .await?;
                 let (pane_id, tab_id) = collect_team_tabs(&result, "tab.create")?;
@@ -3560,18 +3560,18 @@ async fn create_team(
             created_workspace = true;
             let env0 = agent_envs[0].clone();
             let result = shared
-                .herdr
+                .roost
                 .create_workspace(&cwd, &workspace_label, env0)
                 .await?;
             let (pane_id, tab_id) = collect_team_tabs(&result, "workspace.create")?;
             workspace_id = extract_string(&result, &["workspace", "workspace_id"])
-                .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "herdr_bad_response", "workspace.create returned no workspace id"))?;
-            let _ = shared.herdr.rename_tab(&tab_id, &planned[0].title).await;
+                .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", "workspace.create returned no workspace id"))?;
+            let _ = shared.roost.rename_tab(&tab_id, &planned[0].title).await;
             created_tabs.push((pane_id, tab_id));
             for idx in 1..planned.len() {
                 let env = agent_envs[idx].clone();
                 let result = shared
-                    .herdr
+                    .roost
                     .create_tab(&workspace_id, &cwd, &planned[idx].title, env)
                     .await?;
                 let (pane_id, tab_id) = collect_team_tabs(&result, "tab.create")?;
@@ -3583,7 +3583,7 @@ async fn create_team(
     .await;
     if let Err(err) = creation_result {
         for (_, tab_id) in &created_tabs {
-            let _ = shared.herdr.close_tab(tab_id).await;
+            let _ = shared.roost.close_tab(tab_id).await;
         }
         for agent in &planned {
             sandbox::remove_agent_state(&cfg, &agent.agent_name);
@@ -3594,7 +3594,7 @@ async fn create_team(
 
     {
         let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        // Always record the root for a newly created workspace. Herdr may
+        // Always record the root for a newly created workspace. Roost may
         // reuse workspace ids (for example `w1` after a server restart), so a
         // stale entry from a previous workspace must not win.
         store
@@ -3659,7 +3659,7 @@ async fn create_team(
     for (idx, (pane_id, tab_id)) in created_tabs.iter().enumerate() {
         let agent = &planned[idx];
         let args = agent_args[idx].clone();
-        match shared.herdr.start_agent(&agent.agent_name, "pi", pane_id, args).await {
+        match shared.roost.start_agent(&agent.agent_name, "pi", pane_id, args).await {
             Ok(_) => {
                 started.push(json!({
                     "chat_id": pane_id,
@@ -3676,7 +3676,7 @@ async fn create_team(
             }
             Err(err) => {
                 for (_, tid) in &created_tabs {
-                    let _ = shared.herdr.close_tab(tid).await;
+                    let _ = shared.roost.close_tab(tid).await;
                 }
                 for agent in &planned {
                     sandbox::remove_agent_state(&cfg, &agent.agent_name);
@@ -4098,7 +4098,7 @@ async fn update_team(
     }
     for (chat_id, title) in &title_renames {
         if let Some(chat) = view.find_chat(chat_id) {
-            shared.herdr.rename_tab(&chat.tab_id, title).await?;
+            shared.roost.rename_tab(&chat.tab_id, title).await?;
         }
     }
 
@@ -4342,8 +4342,8 @@ async fn add_team_agent_internal(
     if !view.connected {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "herdr_unavailable",
-            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+            "roost_unavailable",
+            view.error.unwrap_or_else(|| "Roost is not connected".into()),
         ));
     }
 
@@ -4599,7 +4599,7 @@ async fn add_team_agent_internal(
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "resume_script_error", e))?;
 
     let result = shared
-        .herdr
+        .roost
         .create_tab(&team.workspace_id, &cwd, &planned.title, env)
         .await?;
     let (pane_id, tab_id) = collect_team_tabs(&result, "tab.create")?;
@@ -4641,7 +4641,7 @@ async fn add_team_agent_internal(
     }
 
     match shared
-        .herdr
+        .roost
         .start_agent(&planned.agent_name, "pi", &pane_id, args)
         .await
     {
@@ -4681,7 +4681,7 @@ async fn add_team_agent_internal(
             }))
         }
         Err(err) => {
-            let _ = shared.herdr.close_tab(&tab_id).await;
+            let _ = shared.roost.close_tab(&tab_id).await;
             sandbox::remove_agent_state(&cfg, &planned.agent_name);
             let _ = std::fs::remove_dir_all(sandbox::upload_dir(&cfg, &planned.agent_name));
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4888,7 +4888,7 @@ async fn team_agent_action(
     match action.as_str() {
         "interrupt" => {
             let result = shared
-                .herdr
+                .roost
                 .send_keys(&pane_id, vec!["esc".into()])
                 .await?;
             Ok(Json(json!({
@@ -4904,7 +4904,7 @@ async fn team_agent_action(
         }
         "pause" => {
             let result = shared
-                .herdr
+                .roost
                 .send_keys(&pane_id, vec!["esc".into()])
                 .await?;
             set_chat_restore_state(&shared, &pane_id, "interrupted");
@@ -4921,12 +4921,12 @@ async fn team_agent_action(
         }
         "stop" | "cancel" => {
             let first = shared
-                .herdr
+                .roost
                 .send_keys(&pane_id, vec!["esc".into()])
                 .await?;
             tokio::time::sleep(Duration::from_millis(250)).await;
             let second = shared
-                .herdr
+                .roost
                 .send_keys(&pane_id, vec!["ctrl+c".into()])
                 .await
                 .unwrap_or(Value::Null);
@@ -4946,7 +4946,7 @@ async fn team_agent_action(
         "resume" | "start" => {
             ensure_chat_not_limited(&shared, &pane_id)?;
             let result = shared
-                .herdr
+                .roost
                 .prompt_agent(&pane_id, "Continue")
                 .await?;
             set_chat_restore_state(&shared, &pane_id, "active");
@@ -4997,8 +4997,8 @@ async fn remove_team_agent_impl(
     if !view.connected {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "herdr_unavailable",
-            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+            "roost_unavailable",
+            view.error.unwrap_or_else(|| "Roost is not connected".into()),
         ));
     }
     let team = {
@@ -5035,7 +5035,7 @@ async fn remove_team_agent_impl(
     }
     let view_chat = view.find_chat(chat_id).cloned();
     if let Some(view_chat) = &view_chat {
-        let result = shared.herdr.close_tab(&view_chat.tab_id).await;
+        let result = shared.roost.close_tab(&view_chat.tab_id).await;
         if let Err(err) = result {
             if err.code != "tab_not_found" && err.code != "not_found" {
                 return Err(ApiError::from(err));
@@ -5124,8 +5124,8 @@ fn authenticate_team(shared: &Shared, headers: &HeaderMap) -> Result<TeamMeta, A
 struct TeamMemberInfo {
     /// Pane id stored in state.json for this member.
     pane_id: String,
-    /// Current live pane id in Herdr when the member is running. This can
-    /// differ from `pane_id` after a Herdr restore/recreate remaps panes.
+    /// Current live pane id in Roost when the member is running. This can
+    /// differ from `pane_id` after a Roost restore/recreate remaps panes.
     live_pane_id: Option<String>,
     agent_name: String,
     title: String,
@@ -5437,7 +5437,7 @@ async fn team_message(
             }));
             continue;
         }
-        let mut result = shared.herdr.prompt_agent(&live_pane_id, &formatted).await;
+        let mut result = shared.roost.prompt_agent(&live_pane_id, &formatted).await;
         if let Err(err) = &result {
             if err.code == "agent_not_found" {
                 let live_chat_name = view
@@ -5451,7 +5451,7 @@ async fn team_message(
                     }
                 });
                 if let Some(name) = fallback_name.filter(|name| name != &live_pane_id) {
-                    result = shared.herdr.prompt_agent(&name, &formatted).await;
+                    result = shared.roost.prompt_agent(&name, &formatted).await;
                 }
             }
         }
@@ -5541,7 +5541,7 @@ async fn update_chat(
             if title.is_empty() {
                 return Err(ApiError::bad_request("title cannot be empty"));
             }
-            shared.herdr.rename_tab(&chat.tab_id, &title).await?;
+            shared.roost.rename_tab(&chat.tab_id, &title).await?;
             Some(title)
         }
         None => None,
@@ -5730,7 +5730,7 @@ async fn delete_chat(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let chat = get_chat(&shared, &id)?;
-    let result = match shared.herdr.close_tab(&chat.tab_id).await {
+    let result = match shared.roost.close_tab(&chat.tab_id).await {
         Ok(v) => v,
         Err(err) => {
             // If the tab is already gone, still clean up app metadata.
@@ -6003,7 +6003,7 @@ fn enrich_messages_with_attachments(
 ) {
     const PREFIXES: [&str; 2] = [
         "<!-- stormo-attachments:",
-        "<!-- herdr-chat-attachments:",
+        "<!-- roost-chat-attachments:",
     ];
     for msg in messages.iter_mut() {
         if msg.role != "user" {
@@ -6173,7 +6173,7 @@ async fn send_message(
         prompt.push_str(&format!("<!-- stormo-attachments:{} -->", group_id));
     }
 
-    let result = match shared.herdr.prompt_agent(&chat.pane_id, &prompt).await {
+    let result = match shared.roost.prompt_agent(&chat.pane_id, &prompt).await {
         Ok(v) => v,
         Err(err) => {
             for path in written_paths {
@@ -6803,7 +6803,7 @@ async fn pause_chat(
 ) -> Result<Json<Value>, ApiError> {
     let chat = get_chat(&shared, &id)?;
     let result = shared
-        .herdr
+        .roost
         .send_keys(&chat.pane_id, vec!["esc".into()])
         .await?;
     set_chat_restore_state(&shared, &id, "interrupted");
@@ -6817,7 +6817,7 @@ async fn resume_chat(
     let chat = get_chat(&shared, &id)?;
     ensure_chat_not_limited(&shared, &id)?;
     let result = shared
-        .herdr
+        .roost
         .prompt_agent(&chat.pane_id, "Continue")
         .await?;
     set_chat_restore_state(&shared, &id, "active");
@@ -6851,8 +6851,8 @@ fn get_team_chats(shared: &Shared, team_id: &str) -> Result<Vec<ChatView>, ApiEr
     if !view.connected {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "herdr_unavailable",
-            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+            "roost_unavailable",
+            view.error.unwrap_or_else(|| "Roost is not connected".into()),
         ));
     }
     let chats: Vec<ChatView> = view
@@ -6873,11 +6873,11 @@ async fn pause_team(
 ) -> Result<Json<Value>, ApiError> {
     let chats = get_team_chats(&shared, &id)?;
     let mut results = Vec::new();
-    let mut first_error: Option<HerdrError> = None;
+    let mut first_error: Option<RoostError> = None;
     let mut failed = 0usize;
     for chat in &chats {
         match shared
-            .herdr
+            .roost
             .send_keys(&chat.pane_id, vec!["esc".into()])
             .await
         {
@@ -6931,11 +6931,11 @@ async fn resume_team(
         ));
     }
     let mut results = Vec::new();
-    let mut first_error: Option<HerdrError> = None;
+    let mut first_error: Option<RoostError> = None;
     let mut failed = 0usize;
     for chat in &paused {
         match shared
-            .herdr
+            .roost
             .prompt_agent(&chat.pane_id, "Continue")
             .await
         {
@@ -6971,12 +6971,12 @@ async fn cancel_chat(
 ) -> Result<Json<Value>, ApiError> {
     let chat = get_chat(&shared, &id)?;
     let first = shared
-        .herdr
+        .roost
         .send_keys(&chat.pane_id, vec!["esc".into()])
         .await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
     let second = shared
-        .herdr
+        .roost
         .send_keys(&chat.pane_id, vec!["ctrl+c".into()])
         .await
         .unwrap_or(Value::Null);
@@ -7006,7 +7006,7 @@ async fn send_keys_chat(
         return Err(ApiError::bad_request("invalid keys"));
     }
     let chat = get_chat(&shared, &id)?;
-    let result = shared.herdr.send_keys(&chat.pane_id, req.keys).await?;
+    let result = shared.roost.send_keys(&chat.pane_id, req.keys).await?;
     Ok(Json(json!({"ok": true, "result": result})))
 }
 
@@ -7034,7 +7034,7 @@ async fn get_terminal(
         Some("detection") => "detection",
         _ => "recent_unwrapped",
     };
-    let result = shared.herdr.read_pane(&chat.pane_id, lines, source).await?;
+    let result = shared.roost.read_pane(&chat.pane_id, lines, source).await?;
     let text = result
         .get("read")
         .and_then(|r| r.get("text"))
@@ -7125,8 +7125,8 @@ fn get_chat(shared: &Shared, id: &str) -> Result<ChatView, ApiError> {
     if !view.connected {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "herdr_unavailable",
-            view.error.unwrap_or_else(|| "Herdr is not connected".into()),
+            "roost_unavailable",
+            view.error.unwrap_or_else(|| "Roost is not connected".into()),
         ));
     }
     view.find_chat(id)
@@ -7284,7 +7284,7 @@ fn validate_cwd_in_sandbox(root: &str, cwd: &str) -> Result<String, ApiError> {
 /// Choose the sandbox root for an existing workspace. The stored root is
 /// normally authoritative (so later `cd`s cannot widen the sandbox), but if it
 /// no longer contains the workspace's persisted cwd it is stale — typically a
-/// reused Herdr workspace id left over from a previous server session. In that
+/// reused Roost workspace id left over from a previous server session. In that
 /// case re-anchor to the workspace cwd instead of sandboxing new agents to the
 /// wrong directory.
 fn effective_workspace_root(
@@ -7589,7 +7589,7 @@ mod tests {
         let view = AppView {
             connected: true,
             error: None,
-            herdr_version: None,
+            roost_version: None,
             generated_at: 0,
             workspaces: Vec::new(),
             chats: vec![live],
@@ -7678,7 +7678,7 @@ mod tests {
         let mut cfg = Config::from_env();
         cfg.default_cwd = app_root.clone();
 
-        // A root from a reused Herdr workspace id that does not contain the
+        // A root from a reused Roost workspace id that does not contain the
         // workspace's persisted cwd is stale and must be re-anchored.
         assert_eq!(
             effective_workspace_root(&cfg, Some(&old), &new, &app_root),
@@ -7751,7 +7751,7 @@ mod tests {
         };
         assert!(is_management_skill_id("team-management"));
         assert!(is_management_skill_id("session/team-management"));
-        assert!(!is_management_skill_id("herdr"));
+        assert!(!is_management_skill_id("roost"));
         assert!(team_management_enabled(&team, &["team-management".into()]));
         assert!(!team_management_enabled(&team, &["code-review".into()]));
         let mut no_limit = team.clone();

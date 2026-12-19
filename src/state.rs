@@ -372,7 +372,7 @@ pub struct AgentTemplate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachmentFile {
     pub name: String,
-    /// Path inside the Herdr/app shared filesystem (usually /workspace/...).
+    /// Path inside the Roost/app shared filesystem (usually /workspace/...).
     pub path: String,
     pub mime: String,
 }
@@ -425,7 +425,7 @@ pub struct ChatMeta {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub attachment_groups: Vec<AttachmentGroup>,
-    /// Persistent restore intent for Herdr agent restoration: "active",
+    /// Persistent restore intent for Roost agent restoration: "active",
     /// "interrupted" (restore) or "canceled" (do not restore).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_state: Option<String>,
@@ -497,7 +497,7 @@ pub struct Store {
     #[serde(default)]
     pub archived_workspaces: Vec<String>,
     /// Persistent per-workspace filesystem sandbox roots (canonical cwd of the
-    /// workspace), keyed by Herdr workspace id.
+    /// workspace), keyed by Roost workspace id.
     #[serde(default)]
     pub workspace_roots: HashMap<String, String>,
     #[serde(default)]
@@ -649,7 +649,7 @@ pub struct ChatView {
 pub struct AppView {
     pub connected: bool,
     pub error: Option<String>,
-    pub herdr_version: Option<String>,
+    pub roost_version: Option<String>,
     pub generated_at: u64,
     pub workspaces: Vec<WorkspaceView>,
     pub chats: Vec<ChatView>,
@@ -661,7 +661,7 @@ impl AppView {
         Self {
             connected: false,
             error: Some(error),
-            herdr_version: None,
+            roost_version: None,
             generated_at: unix_ms(),
             workspaces: Vec::new(),
             chats: Vec::new(),
@@ -756,7 +756,7 @@ fn parse_snapshot(value: Value) -> SnapshotRaw {
     serde_json::from_value(value).unwrap_or_default()
 }
 
-/// Build the UI view from a Herdr session snapshot and update app metadata for
+/// Build the UI view from a Roost session snapshot and update app metadata for
 /// newly discovered agents. Returns (view, store_changed).
 #[allow(dead_code)]
 pub fn build_view(
@@ -794,7 +794,7 @@ fn reconcile_workspace_root(
 }
 
 /// Same as [`build_view`], with a caller-owned set of chats already observed in
-/// the current Herdr connection epoch so first observations after a restart or
+/// the current Roost connection epoch so first observations after a restart or
 /// reconnect can be checked for interrupted runs.
 pub fn build_view_observed(
     snapshot_value: Value,
@@ -888,7 +888,7 @@ pub fn build_view_observed(
             // A workspace root must stay inside the mounted workspace tree,
             // and it must still contain this workspace's chats. Discard
             // stale/out-of-tree roots (for example `/workspace_new`) and
-            // re-anchor roots left behind by a reused Herdr workspace id.
+            // re-anchor roots left behind by a reused Roost workspace id.
             let root = reconcile_workspace_root(cfg, &app_root, &candidate, &workspace_cwds);
             if store.workspace_roots.get(&w.workspace_id) != Some(&root) {
                 store.workspace_roots.insert(w.workspace_id.clone(), root.clone());
@@ -910,7 +910,7 @@ pub fn build_view_observed(
             }
         }
     }
-    // Herdr can restore or recreate panes under different public pane ids
+    // Roost can restore or recreate panes under different public pane ids
     // while preserving agent names. Re-attach team chat metadata to the live
     // pane id so team membership and messaging never keep targeting a pane
     // that no longer exists.
@@ -1102,7 +1102,7 @@ pub fn build_view_observed(
         } else {
             observed.insert(agent.pane_id.clone())
         };
-        // Only chats that existed before this Herdr connection epoch can have
+        // Only chats that existed before this Roost connection epoch can have
         // been interrupted by an external restart. Chats created while
         // connected are starting fresh and must not be auto-resumed.
         if first_observation
@@ -1292,7 +1292,7 @@ pub fn build_view_observed(
         AppView {
             connected: true,
             error: None,
-            herdr_version: snapshot.version,
+            roost_version: snapshot.version,
             generated_at: unix_ms(),
             workspaces,
             chats,

@@ -2,7 +2,7 @@
 name = "stormo"
 version = "0.1.0"
 edition = "2021"
-description = "Stormo — web chat interface for flocks of Pi agents running inside Herdr"
+description = "Stormo — web chat interface for flocks of Pi agents running inside Roost"
 license = "MIT"
 
 [dependencies]

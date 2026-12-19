@@ -6,7 +6,7 @@
 src/
   main.rs       shared state, 400 ms poll/broadcast loop, graceful shutdown
   api.rs        Axum router + handlers, chat creation/rollback, network endpoints
-  herdr.rs      JSONL-over-Unix-socket Herdr API client
+  roost.rs      JSONL-over-Unix-socket Roost API client
   pi_session.rs incremental Pi JSONL session parser (messages, thinking, tools, usage)
   state.rs      persisted chat metadata, policy file writer, snapshot → AppView projection
   skills.rs     SKILL.md discovery/frontmatter parser and skill metadata
@@ -19,13 +19,15 @@ web/
   app.js        SSE client, rendering, actions, modals
   styles.css    dark responsive theme
 docker/
-  entrypoint-herdr.sh  generates Pi config, installs Herdr Pi integration + team extension, starts herdr server
+  entrypoint-roost.sh  generates Pi config, installs roost-agent-state.ts + team extensions, starts roost server
+  roost-agent-state.ts Pi extension: reports status, session path, and Stormo resume argv to Roost
   egress_proxy.py      token-authenticated policy-enforcing HTTP/CONNECT proxy + access log
   model_relay.py       streaming byte relay to the configured LLM upstream
   stormo-team.ts   Pi extension: team system prompt + team_message/team_roster tools
   stormo-skill-tools.ts  Pi extension: skill tool policy note + bash guard
-skills/         default Pi skills (herdr, code-review, systematic-debugging, plan-first)
-Dockerfile.app / Dockerfile.herdr / Dockerfile.proxy / Dockerfile.relay
+skills/         default Pi skills (roost, code-review, systematic-debugging, plan-first)
+roost/          in-house Roost server + CLI crate (portable-pty + vt100, JSONL socket API)
+Dockerfile.app / Dockerfile.roost / Dockerfile.proxy / Dockerfile.relay
 docker-compose.yml
 ```
 
@@ -35,8 +37,8 @@ docker-compose.yml
 iterate on compile errors quickly:
 
 ```bash
-docker run --rm -v "$PWD":/app -w /app -v herdr-cargo-reg:/usr/local/cargo/registry \
-  -v herdr-target:/app/target rust:bookworm cargo check
+docker run --rm -v "$PWD":/app -w /app -v roost-cargo-reg:/usr/local/cargo/registry \
+  -v roost-target:/app/target rust:bookworm cargo check
 ```
 
 Then rebuild the app image: `docker compose build app && docker compose up -d app`.
@@ -87,42 +89,50 @@ curl -s localhost:3000/api/chats/<id>/messages
 curl -s -X DELETE 'localhost:3000/api/skills?id=my-uploaded-skill'
 ```
 
-Verify egress control from inside the Herdr container using the chat token from
+Verify egress control from inside the Roost container using the chat token from
 `policies.json`:
 
 ```bash
 docker compose exec app cat /data/policy/policies.json
-docker compose exec herdr sh -lc \
+docker compose exec roost sh -lc \
   'curl -sS -m 8 -x http://<token>:x@egress-proxy:8888 -o /dev/null -w "%{http_code}\n" https://example.com'
 # expect 403 with empty allowlist; PUT /api/chats/<id>/network allow example.com, then 200
 # direct (no proxy) attempts fail DNS/routing because agentnet is internal:
-docker compose exec herdr sh -lc 'curl -sS -m 5 https://example.com'
+docker compose exec roost sh -lc 'curl -sS -m 5 https://example.com'
 ```
 
-## Herdr details
+## Roost details
 
 - API client sends one JSON object per line on the Unix socket with unique `id` and `method`; reads
   lines until matching `id`. Responses are `{"id": "...", "result": {...}}` or
   `{"id": "...", "error": {"code": "...", "message": "..."}}`.
 - `agent.start` returns immediately with `launch_pending: true`; a subsequent `agent.get` after
-  Herdr's launch settle window clears it. The poll loop targets pending panes every 400 ms.
-- Pi's JSONL session path is reported in `agent_session` (`kind: "path"`, `source: "herdr:pi"`) by
-  the installed Pi extension. The parser tails appended lines and builds a revision from file size +
+  Roost's 3 s launch settle window clears it once the agent has reported state. The poll loop
+  targets pending panes every 400 ms. The same settle/reconcile logic clears restored agents once
+  their resumed Pi process reports `idle`/`blocked`.
+- Pi's JSONL session path is reported in `agent_session` (`kind: "path"`, `source: "roost:pi"`) by
+  `docker/roost-agent-state.ts`. The parser tails appended lines and builds a revision from file size +
   message count so the frontend can poll cheaply.
-- Pi is preconfigured with the Herdr extension and provider `models.json` under
+- Roost persists workspaces/tabs/panes/agents (including the per-chat `resume_argv` reported from
+  `STORMO_RESUME_SCRIPT`) to `/data/roost/state/session.json`. On restart it respawns each pane's
+  shell and types the resume command; Stormo then auto-resumes interrupted chats once ready.
+- The Roost crate can be built and tested standalone: `cd roost && cargo build --release` and
+  `cd roost && cargo test`. Its CLI (`roost --help`) talks to `ROOST_SOCKET_PATH` and is what the
+  in-pane `roost` skill uses.
+- Pi is preconfigured with the Roost extension and provider `models.json` under
   `/data/pi-agent`, persisted in the `pi-agent` volume. `PI_OFFLINE=1` stops automatic pi.dev
   catalogue/version network calls; the `fd` binary is preinstalled for Pi's find tool.
-- The `app` container mounts `./workspace:/workspace` (same bind as `herdr`) so uploaded image
+- The `app` container mounts `./workspace:/workspace` (same bind as `roost`) so uploaded image
   attachments under `/workspace/.stormo-uploads/` are readable by Pi agents and the
   workspace-image endpoint can serve files created by agents.
 - Skills live in `./skills` (`/data/skills` in `app` only) and, for session-only uploads, in the
   `session-skills` volume (`/data/session-skills`, `app` only). At creation the app copies selected
-  skills into `agent-skills:/data/agent-skills/<agent-name>/` (read-only in `herdr`) with permissions
+  skills into `agent-skills:/data/agent-skills/<agent-name>/` (read-only in `roost`) with permissions
   determined by `allow_skill_tools`; Pi is launched with `--no-skills --skill
   /data/agent-skills/<agent-name>/<skill>`. Startup pane output lists the loaded skills under
   `[Skills]` and extensions including `stormo-skill-tools.ts`. Check permissions with
-  `docker exec stormo-herdr-1 find /data/agent-skills -maxdepth 4 -printf '%m %p\n'`; direct
-  execution in `herdr` should fail (`Permission denied`) when tools are blocked and succeed when
+  `docker exec stormo-roost-1 find /data/agent-skills -maxdepth 4 -printf '%m %p\n'`; direct
+  execution in `roost` should fail (`Permission denied`) when tools are blocked and succeed when
   allowed. Add `./skills/<name>/SKILL.md` or upload a `.zip`/`.tar`/`.tar.gz` from the creation modal
   (tick **Save to library for future sessions** to persist it in `./skills`; leave it unchecked for
   a session-only skill).
@@ -143,7 +153,7 @@ curl -s -X DELETE localhost:3000/api/workspaces/<id>
 ## Common issues
 
 - **Agent never leaves "Starting"**: the poll loop calls `agent.get` to reconcile `launch_pending`;
-  if Herdr is unavailable check `docker compose logs herdr` and the socket in `herdr-run`.
+  if Roost is unavailable check `docker compose logs roost` and the socket in `roost-run`.
 - **Model errors / no reply**: failed assistant turns now show Pi's `errorMessage` in the chat
   bubble (e.g. `model upstream unavailable: ...` or HTTP status from the provider). Check
   `docker compose logs model-relay` and `LLM_UPSTREAM_URL`. The relay tries

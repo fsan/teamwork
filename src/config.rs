@@ -6,7 +6,7 @@ use crate::state::ModelOptions;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: String,
-    pub herdr_socket: PathBuf,
+    pub roost_socket: PathBuf,
     pub pi_agent_dir: PathBuf,
     pub agent_state_dir: PathBuf,
     pub sandbox_enabled: bool,
@@ -65,7 +65,7 @@ impl Config {
 
         Self {
             bind_addr: env_or("BIND_ADDR", "0.0.0.0:3000"),
-            herdr_socket: PathBuf::from(env_or("HERDR_SOCKET", "/run/herdr/herdr.sock")),
+            roost_socket: PathBuf::from(env_or("ROOST_SOCKET", "/run/roost/roost.sock")),
             pi_agent_dir: PathBuf::from(env_or("PI_AGENT_DIR", "/data/pi-agent")),
             agent_state_dir: PathBuf::from(env_or("AGENT_STATE_DIR", "/data/agent-state")),
             sandbox_enabled: env_or("AGENT_SANDBOX", "1") != "0",

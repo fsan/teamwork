@@ -315,6 +315,13 @@ a { color: var(--accent); }
 .day-divider { align-self: center; font-size: 11px; color: var(--dim); background: rgba(11,16,23,0.72); padding: 2px 9px; border-radius: 999px; margin: 4px 0; }
 
 .msg { max-width: min(760px, 86%); display: flex; flex-direction: column; gap: 5px; }
+.msg-load-earlier { align-self: center; margin: 2px 0 6px; }
+/* Skip layout/paint work for long off-screen conversations. */
+.messages > .msg,
+.team-pane-body > .msg {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
 .msg.user { align-self: flex-end; align-items: flex-end; }
 .msg.assistant { align-self: flex-start; align-items: flex-start; }
 .msg.tool { align-self: flex-start; align-items: flex-start; max-width: min(820px, 92%); }

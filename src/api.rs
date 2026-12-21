@@ -5767,27 +5767,34 @@ async fn delete_chat(
     Ok(Json(json!({"ok": true, "result": result})))
 }
 
-fn messages_payload(shared: &Shared, chat: &ChatView, id: &str) -> Value {
+fn messages_payload(shared: &Shared, chat: &ChatView, id: &str, offset: usize) -> Value {
     let (summary, mut messages) = if let Some(path) = chat.session_path.as_deref() {
-        shared.cache.messages(&PathBuf::from(path))
+        shared.cache.messages_since(&PathBuf::from(path), offset)
     } else {
         (SessionSummary::default(), Vec::new())
     };
-    let groups = {
-        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        store
-            .chats
-            .get(id)
-            .map(|m| m.attachment_groups.clone())
-            .unwrap_or_default()
-    };
-    enrich_messages_with_attachments(&mut messages, id, &groups);
+    let has_attachment_refs = messages.iter().any(|m| {
+        m.role == "user"
+            && (m.text.contains("<!-- stormo-attachments:")
+                || m.text.contains("<!-- roost-chat-attachments:"))
+    });
+    if has_attachment_refs {
+        let groups = {
+            let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .chats
+                .get(id)
+                .map(|m| m.attachment_groups.clone())
+                .unwrap_or_default()
+        };
+        enrich_messages_with_attachments(&mut messages, id, &groups);
+    }
     json!({
         "chat_id": id,
-        "chat": chat,
         "messages": messages,
+        "offset": offset,
         "message_revision": chat.message_revision,
-        "message_count": messages.len(),
+        "message_count": summary.message_count,
         "summary": summary,
         "session_path": chat.session_path,
         "has_session": chat.has_session,
@@ -5797,12 +5804,20 @@ fn messages_payload(shared: &Shared, chat: &ChatView, id: &str) -> Value {
     })
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct MessagesQuery {
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
 async fn get_messages(
     State(shared): State<std::sync::Arc<Shared>>,
     Path(id): Path<String>,
+    Query(query): Query<MessagesQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let chat = get_chat(&shared, &id)?;
-    Ok(Json(messages_payload(&shared, &chat, &id)))
+    let offset = query.offset.unwrap_or(0);
+    Ok(Json(messages_payload(&shared, &chat, &id, offset)))
 }
 
 /// Per-chat SSE stream for monitoring a conversation.
@@ -5818,7 +5833,7 @@ async fn chat_events(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let initial_chat = get_chat(&shared, &id)?;
-    let initial_payload = messages_payload(&shared, &initial_chat, &id);
+    let initial_payload = messages_payload(&shared, &initial_chat, &id, 0);
     let mut rx = shared.tx.subscribe();
     let (tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
 
@@ -5878,7 +5893,7 @@ async fn chat_events(
                 }
             }
             if messages_changed {
-                let payload = messages_payload(&shared, &chat, &id);
+                let payload = messages_payload(&shared, &chat, &id, 0);
                 if let Ok(event) = Event::default()
                     .event("messages")
                     .id(chat.message_revision.clone())

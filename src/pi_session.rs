@@ -265,12 +265,21 @@ impl SessionCache {
     }
 
     pub fn messages(&self, path: &Path) -> (SessionSummary, Vec<ChatMessage>) {
-        let summary = self.refresh(path);
-        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        let messages = files
-            .get(path)
-            .map(|entry| entry.messages.clone())
-            .unwrap_or_default();
+        self.messages_since(path, 0)
+    }
+
+    /// Refresh the cached session and return only messages at `offset` or later.
+    /// The summary's `message_count` is always the total number of messages.
+    pub fn messages_since(&self, path: &Path, offset: usize) -> (SessionSummary, Vec<ChatMessage>) {
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = files.entry(path.to_path_buf()).or_default();
+        refresh_entry(path, entry);
+        let messages = if offset < entry.messages.len() {
+            entry.messages[offset..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let summary = summarize(path, entry);
         (summary, messages)
     }
 }

@@ -500,7 +500,16 @@ pub fn spec() -> Value {
                 "get": {
                     "tags": ["Messages & media"],
                     "summary": "Fetch parsed conversation",
-                    "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
+                    "parameters": [
+                        { "$ref": "#/components/parameters/ChatId" },
+                        {
+                            "name": "offset",
+                            "in": "query",
+                            "required": false,
+                            "description": "Only return messages at this zero-based index or later",
+                            "schema": { "type": "integer", "minimum": 0 }
+                        }
+                    ],
                     "responses": {
                         "200": {
                             "description": "Conversation snapshot",
@@ -1538,8 +1547,8 @@ pub fn spec() -> Value {
                     "type": "object",
                     "properties": {
                         "chat_id": { "type": "string" },
-                        "chat": { "$ref": "#/components/schemas/ChatView" },
                         "messages": { "type": "array", "items": { "$ref": "#/components/schemas/ChatMessage" } },
+                        "offset": { "type": "integer" },
                         "message_revision": { "type": "string" },
                         "message_count": { "type": "integer" },
                         "summary": { "type": "object" },

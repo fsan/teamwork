@@ -237,9 +237,11 @@
   let messagesFollowing = true;
   let lastFetchedRevision = {};
   let currentMessagesRevision = null;
+  let soloLoadSeq = 0;
   let terminalTimer = null;
   let blockedTerminalFetchedFor = null;
   let searchQuery = '';
+  let lastSidebarSignature = null;
   const collapsedWorkspaces = new Set(JSON.parse(localStorage.getItem('stormo-collapsed') || '[]'));
   const collapsedTeams = new Set(JSON.parse(localStorage.getItem('stormo-collapsed-teams') || '[]'));
   let networkModalChatId = null;
@@ -1468,11 +1470,25 @@
   }
 
   // ---------- Connection / state ----------
+  let pendingStateView = null;
+  let stateApplyRaf = 0;
+
+  function queueStateApply(next) {
+    pendingStateView = next;
+    if (stateApplyRaf) return;
+    stateApplyRaf = requestAnimationFrame(() => {
+      stateApplyRaf = 0;
+      const pending = pendingStateView;
+      pendingStateView = null;
+      if (pending) applyState(pending);
+    });
+  }
+
   function connectEvents() {
     const source = new EventSource('/api/events');
     source.addEventListener('state', (event) => {
       try {
-        applyState(JSON.parse(event.data));
+        queueStateApply(JSON.parse(event.data));
       } catch (err) {
         console.error('bad state event', err);
       }
@@ -2190,7 +2206,73 @@
     return chunks.join('');
   }
 
+  function sidebarSignature() {
+    const searching = Boolean(searchQuery.trim());
+    return JSON.stringify({
+      selectedId,
+      searchQuery,
+      archivedExpanded,
+      workspaces: state.workspaces,
+      collapsedWorkspaces: [...collapsedWorkspaces],
+      collapsedTeams: [...collapsedTeams],
+      chats: state.chats.map((c) => [
+        c.id,
+        c.title,
+        c.agent_name,
+        c.workspace_id,
+        c.workspace_label,
+        c.workspace_number,
+        c.team_id,
+        c.team_name,
+        c.team_role,
+        c.status,
+        c.status_label,
+        c.created_at,
+        searching ? c.preview : '',
+        c.network,
+        c.model,
+        c.tab_label,
+        c.skills,
+        c.cwd,
+      ]),
+    });
+  }
+
+  function updateSidebarDynamic() {
+    const byId = new Map(state.chats.map((c) => [c.id, c]));
+    els.chatList.querySelectorAll('[data-chat-id]').forEach((row) => {
+      const chat = byId.get(row.getAttribute('data-chat-id'));
+      if (!chat) return;
+      const previewEl = row.querySelector('.chat-row-preview');
+      if (previewEl) {
+        const preview = chat.preview || (chat.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet');
+        if (previewEl.textContent !== preview) previewEl.textContent = preview;
+      }
+      const timeEl = row.querySelector('.chat-row-time');
+      if (timeEl) {
+        const time = relativeTime(chat.last_activity_ms || chat.created_at);
+        if (timeEl.textContent !== time) timeEl.textContent = time;
+      }
+    });
+    els.chatList.querySelectorAll('[data-team-id]').forEach((row) => {
+      const teamId = row.getAttribute('data-team-id');
+      const members = state.chats.filter((c) => c.team_id === teamId);
+      if (!members.length) return;
+      const timeEl = row.querySelector('.chat-row-time');
+      if (!timeEl) return;
+      const lastMs = Math.max(...members.map((m) => Number(m.last_activity_ms || m.created_at || 0)), 0);
+      const time = relativeTime(lastMs);
+      if (timeEl.textContent !== time) timeEl.textContent = time;
+    });
+  }
+
   function renderSidebar() {
+    const signature = sidebarSignature();
+    if (signature === lastSidebarSignature) {
+      updateSidebarDynamic();
+      return;
+    }
+    lastSidebarSignature = signature;
     const groups = groupChats();
     if (!groups.length) {
       els.chatList.innerHTML = `<div class="list-empty">${state.chats.length ? 'No chats match your search.' : 'No agent chats yet. Start one with ＋.'}</div>`;
@@ -2289,10 +2371,16 @@
     }
 
     els.chatTitle.textContent = chat.title;
-    els.chatAvatar.innerHTML = agentAvatarSvg(chat, { master: chat.team_role === 'master' });
+    const avatarKey = agentAvatarCacheKey(chat, chat.team_role === 'master');
+    if (els.chatAvatar.dataset.avatarKey !== avatarKey) {
+      els.chatAvatar.innerHTML = agentAvatarSvg(chat, { master: chat.team_role === 'master' });
+      els.chatAvatar.dataset.avatarKey = avatarKey;
+    }
     els.chatAvatar.title = chat.team_role === 'master' ? 'Team lead avatar' : 'Agent avatar';
-    els.statusPill.className = `status-pill ${chat.status}`;
-    els.statusPill.textContent = statusText(chat);
+    const pillClass = `status-pill ${chat.status}`;
+    if (els.statusPill.className !== pillClass) els.statusPill.className = pillClass;
+    const pillLabel = statusText(chat);
+    if (els.statusPill.textContent !== pillLabel) els.statusPill.textContent = pillLabel;
     const chatSkillTools = resolvedSkillToolIds(chat);
     const metaParts = [
       chat.team_name ? `👥 Team: ${chat.team_name}${chat.team_role === 'master' ? ' (you are viewing the master)' : ''}` : null,
@@ -2311,6 +2399,8 @@
     els.messages.classList.toggle('hidden', inTeam);
     if (inTeam) {
       renderTeamView(chat);
+    } else {
+      delete els.teamView.dataset.structureSig;
     }
 
     const renderMode = renderModeFor(chat.id);
@@ -2365,6 +2455,142 @@
     els.sendBtn.title = isWorking ? 'Queue / steer message (Enter)' : 'Send (Enter)';
   }
 
+  const messageHtmlCache = new WeakMap();
+  const messageSigCache = new WeakMap();
+  const messageListState = new WeakMap();
+  const lazyTextCache = new Map();
+
+  function lazyTextAttr(chat, msg, kind, text, index = 0) {
+    const key = `${chat.id}|${msg.id}|${kind}|${index}`;
+    lazyTextCache.set(key, String(text ?? ''));
+    return ` data-lazy-text="${escapeHtml(key)}"`;
+  }
+
+  function hydrateLazyText(root) {
+    if (!root) return;
+    const els = root.matches?.('[data-lazy-text]')
+      ? [root]
+      : root.querySelectorAll?.('[data-lazy-text]') || [];
+    els.forEach((el) => {
+      const key = el.getAttribute('data-lazy-text');
+      if (key && lazyTextCache.has(key)) el.textContent = lazyTextCache.get(key);
+      el.removeAttribute('data-lazy-text');
+    });
+  }
+
+  function messageSignature(msg) {
+    let sig = messageSigCache.get(msg);
+    if (sig === undefined) {
+      sig = JSON.stringify(msg);
+      messageSigCache.set(msg, sig);
+    }
+    return sig;
+  }
+
+  function resetMessageList(container) {
+    if (!container) return;
+    messageListState.delete(container);
+    delete container.dataset.msgListKey;
+  }
+
+  function dayDividerHtml(ms) {
+    return `<div class="day-divider">${escapeHtml(new Date(ms).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }))}</div>`;
+  }
+
+  function singleMessageHtml(chat, msg, opts) {
+    const renderMode = opts.renderMode;
+    const ms = parseTimestamp(msg);
+    const time = ms ? formatTime(ms) : '';
+    if (msg.role === 'user') {
+      const copyBtn = msg.text ? copyButtonHtml(msg, 'Copy message') : '';
+      return `<div class="msg user" data-msg-id="${escapeHtml(msg.id)}">
+          <div class="bubble">${renderChatText(msg.text, chat.id, renderMode)}${renderImagesHtml(msg.images)}</div>
+          <div class="msg-meta">${escapeHtml(time)} <span class="ticks">✓</span>${copyBtn}</div>
+        </div>`;
+    }
+    if (msg.role === 'assistant') {
+      const parts = [];
+      if (msg.thinking) {
+        const thinkingText = String(msg.thinking);
+        const lazyThinking = thinkingText.length > 8192;
+        parts.push(`<details class="thinking"><summary>Thinking</summary><div class="thinking-body"${lazyThinking ? lazyTextAttr(chat, msg, 'thinking', thinkingText) : ''}>${lazyThinking ? '' : escapeHtml(thinkingText)}</div></details>`);
+      }
+      if (msg.tool_calls?.length) {
+        for (let tcIndex = 0; tcIndex < msg.tool_calls.length; tcIndex += 1) {
+          const tc = msg.tool_calls[tcIndex];
+          const args = String(tc.arguments || '');
+          const lazyArgs = args.length > 4096;
+          parts.push(`<details class="toolcall"><summary><span class="tool-name">⚙ ${escapeHtml(tc.name || 'tool')}</span> <span class="muted">· ${escapeHtml((tc.id || '').slice(0, 18))}</span></summary><pre class="tool-args"${lazyArgs ? lazyTextAttr(chat, msg, 'toolarg', args, tcIndex) : ''}>${lazyArgs ? '' : escapeHtml(args)}</pre></details>`);
+        }
+      }
+      if (msg.images?.length) {
+        parts.push(renderImagesHtml(msg.images));
+      }
+      if (msg.text) {
+        parts.push(renderChatText(msg.text, chat.id, renderMode));
+      }
+      if (msg.error_message) {
+        parts.push(`<div class="msg-aborted"><strong>${msg.stop_reason === 'aborted' ? 'Interrupted' : 'Model error'}:</strong> ${escapeHtml(msg.error_message)}</div>`);
+      }
+      if (!parts.length) {
+        parts.push(`<div class="md-body"><p class="muted">${msg.stop_reason === 'aborted' ? 'Run cancelled.' : 'No text content.'}</p></div>`);
+      }
+      const aborted = msg.stop_reason === 'aborted' || msg.stop_reason === 'error';
+      if (aborted) {
+        const label = msg.stop_reason === 'aborted'
+          ? 'Cancelled / interrupted'
+          : (msg.error_message ? 'Request failed · see error above' : `Stopped: ${escapeHtml(msg.stop_reason)}`);
+        parts.push(`<div class="msg-aborted">${label}</div>`);
+      }
+      const metaBits = [];
+      if (msg.model) metaBits.push(`<span class="model">${escapeHtml(msg.model)}</span>`);
+      if (msg.usage) metaBits.push(`<span>${escapeHtml(msg.usage)}</span>`);
+      if (time) metaBits.push(`<span>${escapeHtml(time)}</span>`);
+      const copyBtn = msg.text ? copyButtonHtml(msg, 'Copy answer') : '';
+      return `<div class="msg assistant" data-msg-id="${escapeHtml(msg.id)}">
+          <div class="bubble ${aborted ? 'stopped' : ''}">${parts.join('')}</div>
+          <div class="msg-meta">${metaBits.length ? `<span class="msg-meta-text">${metaBits.join(' · ')}</span>` : ''}${copyBtn}</div>
+        </div>`;
+    }
+    if (msg.role === 'tool') {
+      const errClass = msg.is_error ? 'error' : '';
+      const title = `🔧 ${msg.tool_name || 'tool'} ${msg.is_error ? '· error' : ''}`;
+      const toolText = String(msg.text || '');
+      const firstBreak = toolText.indexOf('\n');
+      const firstLine = firstBreak === -1 ? toolText : toolText.slice(0, firstBreak);
+      const preview = firstLine.slice(0, 100) || (msg.images?.length ? '[image]' : '');
+      const imagesHtml = renderImagesHtml(msg.images);
+      const initiallyOpen = Boolean(msg.is_error || imagesHtml);
+      const lazyText = !initiallyOpen && toolText.length > 4096;
+      return `<div class="msg tool" data-msg-id="${escapeHtml(msg.id)}">
+          <details class="tool-result ${errClass}" ${initiallyOpen ? 'open' : ''}>
+            <summary>${escapeHtml(title)} <span class="muted">· ${escapeHtml(preview)}${toolText.length > preview.length ? '…' : ''}</span></summary>
+            <pre${lazyText ? lazyTextAttr(chat, msg, 'tool', toolText) : ''}>${lazyText ? '' : escapeHtml(toolText)}</pre>
+            ${imagesHtml}
+          </details>
+        </div>`;
+    }
+    if (msg.role === 'system') {
+      return `<div class="msg system" data-msg-id="${escapeHtml(msg.id)}"><div class="bubble">${escapeHtml(msg.text)}</div></div>`;
+    }
+    return '';
+  }
+
+  function messageHtmlFor(chat, msg, opts) {
+    let byKey = messageHtmlCache.get(msg);
+    if (!byKey) {
+      byKey = new Map();
+      messageHtmlCache.set(msg, byKey);
+    }
+    const key = `${chat.id}\u0000${opts.compact ? 'c' : 'f'}\u0000${opts.renderMode}`;
+    let html = byKey.get(key);
+    if (html === undefined) {
+      html = singleMessageHtml(chat, msg, opts);
+      byKey.set(key, html);
+    }
+    return html;
+  }
+
   function buildMessagesHtml(chat, messages, opts = {}) {
     const compact = Boolean(opts.compact);
     const renderMode = renderModeFor(chat.id);
@@ -2391,71 +2617,190 @@
         const day = ms ? new Date(ms).toDateString() : '';
         if (day && day !== lastDay) {
           lastDay = day;
-          chunks.push(`<div class="day-divider">${escapeHtml(new Date(ms).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }))}</div>`);
+          chunks.push(dayDividerHtml(ms));
         }
       }
-      const time = ms ? formatTime(ms) : '';
-      if (msg.role === 'user') {
-        const copyBtn = msg.text ? copyButtonHtml(msg, 'Copy message') : '';
-        chunks.push(`<div class="msg user" data-msg-id="${escapeHtml(msg.id)}">
-          <div class="bubble">${renderChatText(msg.text, chat.id, renderMode)}${renderImagesHtml(msg.images)}</div>
-          <div class="msg-meta">${escapeHtml(time)} <span class="ticks">✓</span>${copyBtn}</div>
-        </div>`);
-      } else if (msg.role === 'assistant') {
-        const parts = [];
-        if (msg.thinking) {
-          parts.push(`<details class="thinking"><summary>Thinking</summary><div class="thinking-body">${escapeHtml(msg.thinking)}</div></details>`);
-        }
-        if (msg.tool_calls?.length) {
-          for (const tc of msg.tool_calls) {
-            parts.push(`<details class="toolcall"><summary><span class="tool-name">⚙ ${escapeHtml(tc.name || 'tool')}</span> <span class="muted">· ${escapeHtml((tc.id || '').slice(0, 18))}</span></summary><pre class="tool-args">${escapeHtml(tc.arguments || '')}</pre></details>`);
-          }
-        }
-        if (msg.images?.length) {
-          parts.push(renderImagesHtml(msg.images));
-        }
-        if (msg.text) {
-          parts.push(renderChatText(msg.text, chat.id, renderMode));
-        }
-        if (msg.error_message) {
-          parts.push(`<div class="msg-aborted"><strong>${msg.stop_reason === 'aborted' ? 'Interrupted' : 'Model error'}:</strong> ${escapeHtml(msg.error_message)}</div>`);
-        }
-        if (!parts.length) {
-          parts.push(`<div class="md-body"><p class="muted">${msg.stop_reason === 'aborted' ? 'Run cancelled.' : 'No text content.'}</p></div>`);
-        }
-        const aborted = msg.stop_reason === 'aborted' || msg.stop_reason === 'error';
-        if (aborted) {
-          const label = msg.stop_reason === 'aborted'
-            ? 'Cancelled / interrupted'
-            : (msg.error_message ? 'Request failed · see error above' : `Stopped: ${escapeHtml(msg.stop_reason)}`);
-          parts.push(`<div class="msg-aborted">${label}</div>`);
-        }
-        const metaBits = [];
-        if (msg.model) metaBits.push(`<span class="model">${escapeHtml(msg.model)}</span>`);
-        if (msg.usage) metaBits.push(`<span>${escapeHtml(msg.usage)}</span>`);
-        if (time) metaBits.push(`<span>${escapeHtml(time)}</span>`);
-        const copyBtn = msg.text ? copyButtonHtml(msg, 'Copy answer') : '';
-        chunks.push(`<div class="msg assistant" data-msg-id="${escapeHtml(msg.id)}">
-          <div class="bubble ${aborted ? 'stopped' : ''}">${parts.join('')}</div>
-          <div class="msg-meta">${metaBits.length ? `<span class="msg-meta-text">${metaBits.join(' · ')}</span>` : ''}${copyBtn}</div>
-        </div>`);
-      } else if (msg.role === 'tool') {
-        const errClass = msg.is_error ? 'error' : '';
-        const title = `🔧 ${msg.tool_name || 'tool'} ${msg.is_error ? '· error' : ''}`;
-        const preview = String(msg.text || '').split('\n')[0].slice(0, 100) || (msg.images?.length ? '[image]' : '');
-        const imagesHtml = renderImagesHtml(msg.images);
-        chunks.push(`<div class="msg tool" data-msg-id="${escapeHtml(msg.id)}">
-          <details class="tool-result ${errClass}" ${msg.is_error || imagesHtml ? 'open' : ''}>
-            <summary>${escapeHtml(title)} <span class="muted">· ${escapeHtml(preview)}${String(msg.text || '').length > preview.length ? '…' : ''}</span></summary>
-            <pre>${escapeHtml(msg.text || '')}</pre>
-            ${imagesHtml}
-          </details>
-        </div>`);
-      } else if (msg.role === 'system') {
-        chunks.push(`<div class="msg system" data-msg-id="${escapeHtml(msg.id)}"><div class="bubble">${escapeHtml(msg.text)}</div></div>`);
-      }
+      const html = messageHtmlFor(chat, msg, { compact, renderMode });
+      if (html) chunks.push(html);
     }
     return chunks.join('');
+  }
+
+  // Renders a message list incrementally: unchanged messages keep their DOM
+  // nodes, and only the changed tail (usually the streaming assistant message)
+  // is re-rendered. Markdown parsing is additionally cached per message object.
+  function messageListKey(chat, compact) {
+    return `${chat.id}|${compact ? 'c' : 'f'}|${renderModeFor(chat.id)}`;
+  }
+
+  function messageWindowSize(compact) {
+    return compact ? 120 : 300;
+  }
+
+  function syncLoadEarlierButton(container, st) {
+    if (st.start > 0) {
+      if (!st.loadEarlierEl || !container.contains(st.loadEarlierEl)) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'msg-load-earlier btn ghost small';
+        btn.setAttribute('data-load-earlier', '1');
+        st.loadEarlierEl = btn;
+        container.insertBefore(btn, container.firstChild);
+      }
+      const label = `↑ Show earlier messages (${st.start} hidden)`;
+      if (st.loadEarlierEl.textContent !== label) st.loadEarlierEl.textContent = label;
+    } else if (st.loadEarlierEl) {
+      if (container.contains(st.loadEarlierEl)) st.loadEarlierEl.remove();
+      st.loadEarlierEl = null;
+    }
+  }
+
+  function renderMessageList(container, chat, messages, opts = {}) {
+    const compact = Boolean(opts.compact);
+    const renderMode = renderModeFor(chat.id);
+    const key = messageListKey(chat, compact);
+    let st = messageListState.get(container);
+    const firstAttached = st?.entries?.find((entry) => entry.nodes.length);
+    const buttonDetached = st?.loadEarlierEl && !container.contains(st.loadEarlierEl);
+    if (st && ((firstAttached && !container.contains(firstAttached.nodes[0])) || buttonDetached)) {
+      st = null;
+      container.innerHTML = '';
+    }
+    if (!st || st.key !== key || container.dataset.msgListKey !== key) {
+      container.innerHTML = '';
+      st = {
+        key,
+        entries: [],
+        placeholder: false,
+        messagesRef: null,
+        start: Math.max(0, messages.length - messageWindowSize(compact)),
+        renderedStart: -1,
+        loadEarlierEl: null,
+      };
+      messageListState.set(container, st);
+      container.dataset.msgListKey = key;
+    }
+    if (!messages.length) {
+      const emptyKey = `${chat.status}|${chat.title}`;
+      if (st.placeholder && st.messagesRef === messages && st.emptyKey === emptyKey) return false;
+      container.innerHTML = buildMessagesHtml(chat, [], { compact });
+      st.entries = [];
+      st.placeholder = true;
+      st.messagesRef = messages;
+      st.start = 0;
+      st.renderedStart = 0;
+      st.emptyKey = emptyKey;
+      st.loadEarlierEl = null;
+      return true;
+    }
+    let changed = false;
+    if (st.placeholder) {
+      container.innerHTML = '';
+      st.placeholder = false;
+      st.entries = [];
+      st.loadEarlierEl = null;
+      st.renderedStart = -1;
+      st.start = Math.max(0, messages.length - messageWindowSize(compact));
+      changed = true;
+    }
+    if (st.start > messages.length) {
+      st.start = Math.max(0, messages.length - messageWindowSize(compact));
+    }
+    const slice = messages.slice(st.start);
+    if (st.messagesRef === messages && st.renderedStart === st.start && st.entries.length === slice.length) {
+      return false;
+    }
+    let keep = 0;
+    while (keep < st.entries.length && keep < slice.length) {
+      const entry = st.entries[keep];
+      const msg = slice[keep];
+      if (entry.id !== msg.id) break;
+      if (entry.msg !== msg) {
+        const prevSig = entry.sig ?? messageSignature(entry.msg);
+        const nextSig = messageSignature(msg);
+        if (prevSig !== nextSig) break;
+        entry.msg = msg;
+        entry.sig = nextSig;
+      }
+      keep += 1;
+    }
+    if (keep < st.entries.length && keep < slice.length) {
+      container.innerHTML = '';
+      st.entries = [];
+      st.loadEarlierEl = null;
+      keep = 0;
+      changed = true;
+    }
+    if (st.entries.length > keep) {
+      for (let i = keep; i < st.entries.length; i += 1) {
+        for (const node of st.entries[i].nodes) node.remove();
+      }
+      st.entries.length = keep;
+      changed = true;
+    }
+    if (keep < slice.length) {
+      let lastDay = '';
+      if (!compact && keep > 0) {
+        const prevMs = parseTimestamp(slice[keep - 1]);
+        lastDay = prevMs ? new Date(prevMs).toDateString() : '';
+      }
+      const frag = document.createDocumentFragment();
+      let appended = false;
+      for (let i = keep; i < slice.length; i += 1) {
+        const msg = slice[i];
+        const nodes = [];
+        const ms = parseTimestamp(msg);
+        if (!compact) {
+          const day = ms ? new Date(ms).toDateString() : '';
+          if (day && day !== lastDay) {
+            lastDay = day;
+            const dayTpl = document.createElement('template');
+            dayTpl.innerHTML = dayDividerHtml(ms);
+            const dayNode = dayTpl.content.firstElementChild;
+            if (dayNode) {
+              nodes.push(dayNode);
+              frag.appendChild(dayNode);
+              appended = true;
+            }
+          }
+        }
+        const html = messageHtmlFor(chat, msg, { compact, renderMode });
+        if (html) {
+          const tpl = document.createElement('template');
+          tpl.innerHTML = html;
+          while (tpl.content.firstChild) {
+            const node = tpl.content.firstChild;
+            frag.appendChild(node);
+            nodes.push(node);
+            appended = true;
+          }
+        }
+        st.entries.push({ id: msg.id, msg, sig: null, nodes });
+      }
+      if (appended) {
+        container.appendChild(frag);
+        changed = true;
+      }
+    }
+    st.messagesRef = messages;
+    st.renderedStart = st.start;
+    syncLoadEarlierButton(container, st);
+    return changed;
+  }
+
+  function expandMessageWindow(container, chat, messages, opts = {}) {
+    const st = messageListState.get(container);
+    if (!st) return false;
+    const step = messageWindowSize(Boolean(opts.compact));
+    const nextStart = Math.max(0, (st.start || 0) - step);
+    if (nextStart === st.start) return false;
+    const prevTop = container.scrollTop;
+    const prevHeight = container.scrollHeight;
+    st.start = nextStart;
+    st.renderedStart = -1;
+    renderMessageList(container, chat, messages, opts);
+    container.scrollTop = prevTop + Math.max(0, container.scrollHeight - prevHeight);
+    return true;
   }
 
   function isScrolledToBottom(el) {
@@ -2477,17 +2822,19 @@
 
   function renderMessages() {
     const chat = selectedChat();
-    if (!chat) return;
+    if (!chat) return false;
     const el = els.messages;
     const prevScrollTop = el.scrollTop;
     const stick = messagesFollowing;
-    el.innerHTML = buildMessagesHtml(chat, selectedMessages, { compact: false });
+    const changed = renderMessageList(el, chat, selectedMessages, { compact: false });
+    if (!changed) return false;
     if (stick) {
       el.scrollTop = el.scrollHeight;
     } else {
       el.scrollTop = Math.min(prevScrollTop, Math.max(0, el.scrollHeight - el.clientHeight));
     }
     updateGoToBottomButton();
+    return true;
   }
 
   // ---------- Team panes ----------
@@ -2648,6 +2995,17 @@
     return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_THRESHOLD;
   }
 
+  function captureTeamPaneScrollFor(paneEl) {
+    const id = paneEl.getAttribute('data-team-pane');
+    const body = paneEl.querySelector('.team-pane-body');
+    if (!id || !body) return;
+    const prev = teamPaneScrollState.get(id);
+    teamPaneScrollState.set(id, {
+      following: prev ? isPaneScrolledToBottom(body) : true,
+      scrollTop: body.scrollTop,
+    });
+  }
+
   function captureTeamPaneScroll(teamId) {
     if (teamId) {
       const sideCol = els.teamPanes.querySelector('.team-side-col');
@@ -2658,16 +3016,7 @@
         topStrip: topStrip ? topStrip.scrollLeft : 0,
       });
     }
-    els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
-      const id = paneEl.getAttribute('data-team-pane');
-      const body = paneEl.querySelector('.team-pane-body');
-      if (!id || !body) return;
-      const prev = teamPaneScrollState.get(id);
-      teamPaneScrollState.set(id, {
-        following: prev ? isPaneScrolledToBottom(body) : true,
-        scrollTop: body.scrollTop,
-      });
-    });
+    els.teamPanes.querySelectorAll('[data-team-pane]').forEach(captureTeamPaneScrollFor);
   }
 
   function rememberTeamScrollerScroll(target) {
@@ -2692,6 +3041,21 @@
     btn.classList.toggle('hidden', !canScroll || isPaneScrolledToBottom(body));
   }
 
+  function applyTeamPaneScrollToPane(paneEl) {
+    const id = paneEl.getAttribute('data-team-pane');
+    const body = paneEl.querySelector('.team-pane-body');
+    if (!id || !body) return;
+    const state = teamPaneScrollState.get(id);
+    if (!state || state.following) {
+      body.scrollTop = body.scrollHeight;
+      teamPaneScrollState.set(id, { following: true, scrollTop: body.scrollTop });
+    } else {
+      body.scrollTop = Math.min(state.scrollTop, Math.max(0, body.scrollHeight - body.clientHeight));
+      state.scrollTop = body.scrollTop;
+    }
+    updateTeamPaneBottomButton(paneEl, id);
+  }
+
   function applyTeamPaneScroll(teamId) {
     if (teamId) {
       const scroller = teamScrollerScrollState.get(teamId);
@@ -2703,26 +3067,113 @@
         if (topStrip) topStrip.scrollLeft = scroller.topStrip;
       }
     }
-    els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
-      const id = paneEl.getAttribute('data-team-pane');
-      const body = paneEl.querySelector('.team-pane-body');
-      if (!id || !body) return;
-      const state = teamPaneScrollState.get(id);
-      if (!state || state.following) {
-        body.scrollTop = body.scrollHeight;
-        teamPaneScrollState.set(id, { following: true, scrollTop: body.scrollTop });
-      } else {
-        body.scrollTop = Math.min(state.scrollTop, Math.max(0, body.scrollHeight - body.clientHeight));
-        state.scrollTop = body.scrollTop;
-      }
-      updateTeamPaneBottomButton(paneEl, id);
-    });
+    els.teamPanes.querySelectorAll('[data-team-pane]').forEach(applyTeamPaneScrollToPane);
   }
 
   function teamLeadId(visible, members) {
     const pool = visible.length ? visible : members;
     const lead = pool.find((m) => m.team_role === 'master') || pool[0];
     return lead ? lead.id : null;
+  }
+
+  function teamStructureSignature(chat, members, layout, maximized, effectiveArrangement) {
+    return JSON.stringify({
+      teamId: chat.team_id,
+      selected: chat.id,
+      teamName: chat.team_name || '',
+      arrangement: layout.arrangement,
+      effective: effectiveArrangement,
+      maximized,
+      birds: Boolean(layout.birds),
+      hidden: layout.hidden,
+      order: layout.order,
+      sizes: layout.sizes,
+      custom: layout.custom,
+      members: members.map((m) => [
+        m.id,
+        m.title,
+        m.team_role,
+        m.skills || [],
+        m.skill_tools || [],
+        m.allow_skill_tools,
+        m.limit_hit || null,
+        renderModeFor(m.id),
+      ]),
+    });
+  }
+
+  function updateTeamPaneHeaders(members) {
+    const byId = new Map(members.map((m) => [m.id, m]));
+    els.teamBar.querySelectorAll('[data-team-toggle]').forEach((btn) => {
+      const member = byId.get(btn.getAttribute('data-team-toggle'));
+      if (!member) return;
+      const dot = btn.querySelector('.status-dot');
+      if (dot) {
+        const cls = `status-dot ${member.status || 'unknown'}`;
+        if (dot.className !== cls) dot.className = cls;
+      }
+    });
+    els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
+      const member = byId.get(paneEl.getAttribute('data-team-pane'));
+      if (!member) return;
+      const status = member.status || 'unknown';
+      const label = member.status_label || status;
+      const pill = paneEl.querySelector('.team-pane-head .status-pill');
+      if (pill) {
+        const cls = `status-pill small ${status}`;
+        if (pill.className !== cls) pill.className = cls;
+        if (pill.textContent !== label) pill.textContent = label;
+      }
+      paneEl.querySelectorAll('.team-pane-head .status-dot').forEach((dot) => {
+        const cls = `status-dot ${status}`;
+        if (dot.className !== cls) dot.className = cls;
+      });
+      const nameEl = paneEl.querySelector('.team-agent-name');
+      if (nameEl && nameEl.textContent !== (member.agent_name || '')) {
+        nameEl.textContent = member.agent_name || '';
+      }
+    });
+  }
+
+  function updateTeamPaneBody(paneEl, member) {
+    const body = paneEl.querySelector('.team-pane-body');
+    if (!body) return false;
+    const messages = teamMessages.get(member.id) || [];
+    if (!messages.length) {
+      const emptyKey = `empty|${member.id}|${member.status === 'starting' ? 'starting' : 'none'}`;
+      if (body.dataset.msgListKey === emptyKey) return false;
+      body.innerHTML = `<div class="team-pane-empty">${member.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet.'}</div>`;
+      resetMessageList(body);
+      body.dataset.msgListKey = emptyKey;
+      return true;
+    }
+    return renderMessageList(body, member, messages, { compact: true });
+  }
+
+  function teamPaneBodyNeedsUpdate(paneEl, member) {
+    const body = paneEl.querySelector('.team-pane-body');
+    if (!body) return false;
+    const messages = teamMessages.get(member.id) || [];
+    if (!messages.length) {
+      const emptyKey = `empty|${member.id}|${member.status === 'starting' ? 'starting' : 'none'}`;
+      return body.dataset.msgListKey !== emptyKey;
+    }
+    const key = messageListKey(member, true);
+    if (body.dataset.msgListKey !== key) return true;
+    const st = messageListState.get(body);
+    if (!st || st.placeholder) return true;
+    return !(st.messagesRef === messages && st.entries.length === messages.length);
+  }
+
+  function updateAllTeamPaneBodies(members) {
+    const byId = new Map(members.map((m) => [m.id, m]));
+    let changed = false;
+    els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
+      const id = paneEl.getAttribute('data-team-pane');
+      const member = byId.get(id);
+      if (member && updateTeamPaneBody(paneEl, member)) changed = true;
+    });
+    return changed;
   }
 
   function renderTeamView(chat) {
@@ -2736,6 +3187,7 @@
       els.birdsView.classList.add('hidden');
       els.birdsView.innerHTML = '';
       delete els.birdsView.dataset.signature;
+      delete els.teamView.dataset.structureSig;
       clearArrangementClasses();
       return;
     }
@@ -2747,11 +3199,32 @@
     const arrangement = layout.arrangement;
     const effectiveArrangement = isMaximized ? 'grid' : arrangement;
     const birdsOn = Boolean(layout.birds);
+    const structureSig = teamStructureSignature(chat, members, layout, maximized, effectiveArrangement);
+    const sameStructure = els.teamView.dataset.structureSig === structureSig;
+    els.teamView.dataset.structureSig = structureSig;
     els.teamPanes.classList.toggle('maximized', isMaximized);
     clearArrangementClasses();
     if (!isMaximized) els.teamPanes.classList.add(`layout-${arrangement}`);
     els.teamPanes.style.setProperty('--lead-left-size', `${(layout.sizes.leadLeft * 100).toFixed(2)}%`);
     els.teamPanes.style.setProperty('--lead-top-size', `${(layout.sizes.leadTop * 100).toFixed(2)}%`);
+    if (sameStructure) {
+      updateTeamPaneHeaders(members);
+      if (birdsOn) {
+        renderBirdsView(chat, members, layout, members);
+        return;
+      }
+      if (els.teamPanes.querySelector('[data-team-pane]')) {
+        const byId = new Map(members.map((m) => [m.id, m]));
+        els.teamPanes.querySelectorAll('[data-team-pane]').forEach((paneEl) => {
+          const member = byId.get(paneEl.getAttribute('data-team-pane'));
+          if (!member || !teamPaneBodyNeedsUpdate(paneEl, member)) return;
+          captureTeamPaneScrollFor(paneEl);
+          updateTeamPaneBody(paneEl, member);
+          applyTeamPaneScrollToPane(paneEl);
+        });
+        return;
+      }
+    }
     const arrangementButtons = [
       ['grid', '▦ Grid', 'Auto-flow grid (default) · drag a pane corner to resize it'],
       ['lead-left', '◧ Lead left', 'Lead agent large on the left, other agents in a scrollable column on the right · drag the divider to resize'],
@@ -2811,8 +3284,6 @@
       const isActive = m.id === chat.id;
       const isMaster = m.team_role === 'master';
       const isPaneMaximized = maximized === m.id;
-      const messages = teamMessages.get(m.id) || [];
-      const body = buildMessagesHtml(m, messages, { compact: true });
       const status = m.status_label || m.status || 'unknown';
       const memberSkillTools = resolvedSkillToolIds(m);
       const styleParts = [];
@@ -2855,7 +3326,7 @@
             <button type="button" class="pane-btn" data-team-hide="${escapeHtml(m.id)}" title="Hide this pane">×</button>
           </div>
         </header>
-        <div class="team-pane-body">${body || `<div class="team-pane-empty">${m.status === 'starting' ? 'Starting Pi agent…' : 'No messages yet.'}</div>`}</div>
+        <div class="team-pane-body"></div>
         <button type="button" class="go-to-bottom team-pane-bottom hidden" data-team-bottom="${escapeHtml(m.id)}" title="Scroll to latest messages">↓ Bottom</button>
         <footer class="team-pane-foot">${isActive ? 'Selected · composer below targets this agent' : 'Click to select this agent'}${isPaneMaximized ? ' · double-click to restore layout' : ''}</footer>
         ${resizeHtml}
@@ -2890,6 +3361,7 @@
       const colTemplate = custom.colSizes.map((v) => `minmax(0, ${v}fr)`).join(' ');
       const rowTemplate = custom.rowSizes.map((v) => `minmax(0, ${v}fr)`).join(' ');
       els.teamPanes.innerHTML = `<div class="custom-grid-wrap"><div class="custom-grid-stage" style="grid-template-columns:${colTemplate};grid-template-rows:${rowTemplate}">${panesHtml || '<div class="team-empty">No panes assigned to this grid.</div>'}</div></div>`;
+      updateAllTeamPaneBodies(visible);
       mountCustomGridSplitters(chat, custom);
       requestAnimationFrame(() => {
         positionCustomGridSplitters(custom);
@@ -2923,6 +3395,7 @@
       panesHtml = visible.map((m) => renderPane(m)).join('');
     }
     els.teamPanes.innerHTML = panesHtml;
+    updateAllTeamPaneBodies(visible);
     applyTeamPaneScroll(chat.team_id);
     requestAnimationFrame(() => {
       if (!els.teamPanes.querySelector('[data-team-pane]')) return;
@@ -3391,7 +3864,7 @@
     return `${msg?.role || ''}:${msg?.ts || ''}:${index}:${String(msg?.text || '').slice(0, 32)}`;
   }
 
-  function trackTeamMessages(teamChat, member, messages) {
+  function trackTeamMessages(teamChat, member, messages, fromIndex = 0) {
     const st = teamBirdState(teamChat.team_id);
     const isBaseline = !st.seen.has(member.id);
     const seen = st.seen.get(member.id) || new Set();
@@ -3399,16 +3872,18 @@
     const lead = members.find((m) => m.team_role === 'master') || members[0] || null;
     const pulses = [];
     if (lead) {
-      messages.forEach((msg, index) => {
+      const start = isBaseline ? 0 : Math.max(0, fromIndex);
+      for (let index = start; index < messages.length; index += 1) {
+        const msg = messages[index];
         const key = stableMessageKey(msg, index);
-        if (seen.has(key)) return;
+        if (seen.has(key)) continue;
         seen.add(key);
         const senderName = parseTeamMessageSender(msg);
-        if (!senderName) return;
+        if (!senderName) continue;
         const sender = members.find((m) => (m.agent_name || '').toLowerCase() === senderName.toLowerCase())
           || members.find((m) => (m.title || '').toLowerCase() === senderName.toLowerCase())
           || members.find((m) => m.id === senderName);
-        if (!sender || sender.id === member.id) return;
+        if (!sender || sender.id === member.id) continue;
         let otherId = null;
         let reverse = false;
         if (sender.id === lead.id && member.id !== lead.id) {
@@ -3418,7 +3893,7 @@
           otherId = sender.id;
           reverse = true;
         } else {
-          return;
+          continue;
         }
         const edgeKey = `${lead.id}::${otherId}`;
         const count = (st.edgeCounts.get(edgeKey) || 0) + 1;
@@ -3429,7 +3904,7 @@
           st.activePulses.set(edgeKey, pulse);
           pulses.push(pulse);
         }
-      });
+      }
     }
     st.seen.set(member.id, seen);
     return pulses;
@@ -3452,13 +3927,23 @@
       visible: visible.map((m) => {
         const msgs = teamMessages.get(m.id) || [];
         const last = msgs[msgs.length - 1];
-        return [m.id, m.title, m.status, m.status_label, m.message_revision, msgs.length, last?.id, String(last?.text || '').length];
+        return [
+          m.id,
+          m.title,
+          m.status,
+          m.status_label,
+          msgs.length,
+          last?.id,
+          last?.stop_reason || '',
+          last?.error_message || '',
+          last?.tool_calls?.length || 0,
+        ];
       }),
       selected: chat.id,
     });
     if (els.birdsView.dataset.signature === signature) {
-      drawBirdEdges(chat.team_id);
-      applyActiveBirdPulses(chat.team_id);
+      const st = teamBirdState(chat.team_id);
+      if (st.activePulses.size) applyActiveBirdPulses(chat.team_id);
       return;
     }
     els.birdsView.dataset.signature = signature;
@@ -3616,43 +4101,67 @@
     }
   }
 
-  function refreshTeamMessages(teamChat) {
+  async function fetchChatMessages(chatId, existing, opts = {}) {
+    const offset = opts.forceFull || !existing.length ? 0 : existing.length - 1;
+    const query = offset ? `?offset=${offset}` : '';
+    const data = await api(`/api/chats/${encodeURIComponent(chatId)}/messages${query}`);
+    const incoming = data.messages || [];
+    const revision = data.message_revision || null;
+    if (!offset) return { messages: incoming, revision };
+    const total = Number.isFinite(data.message_count) ? data.message_count : offset + incoming.length;
+    const idMismatch = existing[offset] && incoming[0] && existing[offset].id !== incoming[0].id;
+    if (!opts.noRetry && (total < existing.length || idMismatch || (!incoming.length && total > offset))) {
+      return fetchChatMessages(chatId, existing, { forceFull: true, noRetry: true });
+    }
+    return { messages: existing.slice(0, offset).concat(incoming), revision };
+  }
+
+  async function refreshTeamMessages(teamChat) {
     if (!teamChat?.team_id) return;
+    const tasks = [];
     for (const member of teamMembersFor(teamChat)) {
       if (teamLoading.has(member.id)) continue;
       if (teamRevisions.get(member.id) === member.message_revision) continue;
       teamLoading.add(member.id);
       const expectedRevision = member.message_revision;
-      api(`/api/chats/${encodeURIComponent(member.id)}/messages`)
-        .then((data) => {
-          const messages = data.messages || [];
-          teamMessages.set(member.id, messages);
-          teamRevisions.set(member.id, expectedRevision);
-          trackTeamMessages(teamChat, member, messages);
-        })
-        .catch(() => {})
-        .finally(() => {
-          teamLoading.delete(member.id);
-          const current = selectedChat();
-          if (current && current.team_id === teamChat.team_id) {
-            renderTeamView(current);
-          }
-        });
+      const existing = teamMessages.get(member.id) || [];
+      tasks.push(
+        fetchChatMessages(member.id, existing)
+          .then((res) => {
+            const messages = res.messages;
+            teamMessages.set(member.id, messages);
+            teamRevisions.set(member.id, expectedRevision);
+            const st = teamBirdState(teamChat.team_id);
+            const fromIndex = st.seen.has(member.id) && existing.length > 1 ? existing.length - 1 : 0;
+            trackTeamMessages(teamChat, member, messages, fromIndex);
+          })
+          .catch(() => {})
+          .finally(() => {
+            teamLoading.delete(member.id);
+          })
+      );
+    }
+    if (!tasks.length) return;
+    await Promise.all(tasks);
+    const current = selectedChat();
+    if (current && current.team_id === teamChat.team_id) {
+      renderTeamView(current);
     }
   }
 
   async function loadMessages(chatId, opts = {}) {
     const chat = state.chats.find((c) => c.id === chatId);
     if (!chat) return;
+    const existing = selectedId === chatId ? selectedMessages : [];
+    const seq = ++soloLoadSeq;
     try {
-      const data = await api(`/api/chats/${encodeURIComponent(chatId)}/messages`);
-      if (selectedId !== chatId) return;
-      if (data.chat_id !== selectedId) return;
-      selectedMessages = data.messages || [];
+      const res = await fetchChatMessages(chatId, existing, opts);
+      if (selectedId !== chatId || seq !== soloLoadSeq) return;
+      selectedMessages = res.messages;
       currentMessagesRevision = chat.message_revision;
-      lastFetchedRevision[chatId] = chat.message_revision;
-      renderMessages();
-      if (messagesFollowing) {
+      lastFetchedRevision[chatId] = currentMessagesRevision;
+      const changed = renderMessages();
+      if (changed && messagesFollowing) {
         requestAnimationFrame(() => {
           if (messagesFollowing && selectedId === chatId) scrollMessagesToBottom();
         });
@@ -3701,6 +4210,7 @@
   async function fetchLiveTerminal() {
     const chat = selectedChat();
     if (!chat) return;
+    if (document.hidden) return;
     if (chat.status !== 'working' && chat.status !== 'starting' && chat.status !== 'blocked') {
       stopTerminalPolling();
       return;
@@ -3709,15 +4219,19 @@
       const data = await api(`/api/chats/${encodeURIComponent(chat.id)}/terminal?lines=45`);
       if (selectedId !== chat.id) return;
       els.livePanel.classList.remove('hidden');
-      els.liveTitle.textContent = chat.status === 'blocked'
+      const title = chat.status === 'blocked'
         ? 'Terminal · waiting for input'
         : chat.status === 'starting'
           ? 'Starting agent in terminal…'
           : 'Live terminal output';
+      if (els.liveTitle.textContent !== title) els.liveTitle.textContent = title;
       const text = (data.text || '').trimEnd();
-      const wasNearBottom = els.liveText.scrollHeight - els.liveText.scrollTop - els.liveText.clientHeight < 50;
-      els.liveText.textContent = text || '(no terminal output yet)';
-      if (wasNearBottom) els.liveText.scrollTop = els.liveText.scrollHeight;
+      const nextText = text || '(no terminal output yet)';
+      if (els.liveText.textContent !== nextText) {
+        const wasNearBottom = els.liveText.scrollHeight - els.liveText.scrollTop - els.liveText.clientHeight < 50;
+        els.liveText.textContent = nextText;
+        if (wasNearBottom) els.liveText.scrollTop = els.liveText.scrollHeight;
+      }
       if (chat.status === 'blocked' && blockedTerminalFetchedFor !== chat.id) {
         blockedTerminalFetchedFor = chat.id;
       }
@@ -7541,7 +8055,20 @@
     els.pauseBtn.addEventListener('click', pauseChat);
     els.cancelBtn.addEventListener('click', cancelChat);
 
+    document.addEventListener('toggle', (event) => {
+      const target = event.target;
+      if (target?.tagName === 'DETAILS' && target.open) hydrateLazyText(target);
+    }, true);
     els.messages.addEventListener('click', (event) => {
+      if (event.target.closest('[data-load-earlier]')) {
+        const chat = selectedChat();
+        if (chat && !isTeamView(chat)) {
+          expandMessageWindow(els.messages, chat, selectedMessages, { compact: false });
+          messagesFollowing = false;
+          updateGoToBottomButton();
+        }
+        return;
+      }
       if (event.target.closest('[data-copy-msg]')) {
         handleCopyMessage(event);
         return;
@@ -7567,6 +8094,11 @@
     });
     $('keyBarTerminal').addEventListener('click', openTerminalModal);
 
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      const chat = selectedChat();
+      if (chat && !isTeamView(chat)) fetchLiveTerminal();
+    });
     els.renderModeBtn.addEventListener('click', () => {
       const chat = selectedChat();
       if (chat) toggleChatRenderMode(chat.id);
@@ -7823,6 +8355,20 @@
       node.click();
     });
     els.teamPanes.addEventListener('click', (event) => {
+      if (event.target.closest('[data-load-earlier]')) {
+        const chat = selectedChat();
+        const pane = event.target.closest('[data-team-pane]');
+        const id = pane?.getAttribute('data-team-pane');
+        const member = id ? state.chats.find((c) => c.id === id) : null;
+        const body = pane?.querySelector('.team-pane-body');
+        if (chat?.team_id && member && body) {
+          const messages = teamMessages.get(member.id) || [];
+          expandMessageWindow(body, member, messages, { compact: true });
+          teamPaneScrollState.set(member.id, { following: false, scrollTop: body.scrollTop });
+          updateTeamPaneBottomButton(pane, member.id);
+        }
+        return;
+      }
       if (event.target.closest('[data-copy-msg]')) {
         handleCopyMessage(event);
         return;

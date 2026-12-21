@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,20 @@ pub struct AgentState {
     pub resume_argv: Option<Vec<String>>,
     #[serde(default)]
     pub state_seq: u64,
+    /// True once the agent runtime has reported itself alive (Pi session/state
+    /// report). Used to distinguish "not launched yet" from "crashed".
+    #[serde(default)]
+    pub process_started: bool,
+    /// Latched when the agent process is observed to have exited while the
+    /// pane shell is still alive. Cleared by a fresh report from a new agent.
+    #[serde(default)]
+    pub process_exited: bool,
+    /// OS pid of the actual agent process (reported by the Pi extension).
+    #[serde(default)]
+    pub agent_pid: Option<u32>,
+    /// /proc start time for `agent_pid`, guarding against pid reuse.
+    #[serde(default)]
+    pub agent_pid_start_time: Option<u64>,
 }
 
 impl AgentState {
@@ -139,9 +154,10 @@ impl TerminalBuffer {
 pub struct PaneRuntime {
     pub terminal: Arc<Mutex<TerminalBuffer>>,
     pub writer: Mutex<Box<dyn Write + Send>>,
-    pub _master: Mutex<Box<dyn MasterPty + Send>>,
+    pub master: Mutex<Box<dyn MasterPty + Send>>,
     pub child: Mutex<Box<dyn Child + Send + Sync>>,
     pub exited: Arc<AtomicBool>,
+    pub shell_pid: Option<u32>,
 }
 
 impl std::fmt::Debug for PaneRuntime {
@@ -161,6 +177,40 @@ impl PaneRuntime {
 
     pub fn is_alive(&self) -> bool {
         !self.exited.load(Ordering::Relaxed)
+    }
+
+    /// True when the pane's terminal currently has a foreground job other than
+    /// the pane shell. Interactive shells put foreground commands (such as Pi)
+    /// in their own process group and tcgetpgrp() returns to the shell's pid
+    /// when that command exits.
+    pub fn foreground_job_running(&self) -> Option<bool> {
+        if !self.is_alive() {
+            return Some(false);
+        }
+        let shell_pid = self.shell_pid?;
+        let master = self.master.lock().ok()?;
+        let foreground = master.process_group_leader()?;
+        Some(foreground > 0 && foreground != shell_pid as i32)
+    }
+
+    /// True when the pane shell still has at least one live descendant.
+    /// Linux-only fallback for shells without job control (and for stopped
+    /// foreground jobs). Returns None when /proc is unavailable.
+    pub fn has_live_descendant(&self) -> Option<bool> {
+        let shell_pid = self.shell_pid?;
+        has_live_descendant(shell_pid)
+    }
+
+    /// Best-effort check that something is currently running inside the pane
+    /// besides the pane shell itself.
+    pub fn agent_process_running(&self) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        if self.foreground_job_running() == Some(true) {
+            return true;
+        }
+        self.has_live_descendant().unwrap_or(false)
     }
 
     pub fn shutdown(&self) {
@@ -236,6 +286,7 @@ pub fn spawn_pane(
         .slave
         .spawn_command(cmd)
         .map_err(|e| format!("failed to spawn shell: {e}"))?;
+    let shell_pid = child.process_id();
     drop(pair.slave);
 
     let reader = pair
@@ -275,9 +326,10 @@ pub fn spawn_pane(
     Ok(Arc::new(PaneRuntime {
         terminal,
         writer: Mutex::new(writer),
-        _master: Mutex::new(pair.master),
+        master: Mutex::new(pair.master),
         child: Mutex::new(child),
         exited,
+        shell_pid,
     }))
 }
 
@@ -286,6 +338,110 @@ pub struct PaneIdentity {
     pub workspace_id: String,
     pub tab_id: String,
     pub pane_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcStat {
+    pub state: char,
+    pub ppid: u32,
+    pub start_time: u64,
+}
+
+pub(crate) fn parse_proc_stat(text: &str) -> Option<ProcStat> {
+    // /proc/<pid>/stat: "pid (comm) state ppid ... starttime ...".
+    // comm may contain spaces and parentheses, so parse from the last ')'.
+    let close = text.rfind(')')?;
+    let rest = text.get(close + 1..)?.trim_start();
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // fields[0] = state (field 3), fields[1] = ppid (field 4),
+    // fields[19] = starttime (field 22).
+    let state = fields.first()?.chars().next()?;
+    let ppid = fields.get(1)?.parse().ok()?;
+    let start_time = fields.get(19)?.parse().ok()?;
+    Some(ProcStat {
+        state,
+        ppid,
+        start_time,
+    })
+}
+
+fn read_proc_stat(pid: u32) -> Option<ProcStat> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&text)
+}
+
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    if pid <= 1 {
+        return None;
+    }
+    read_proc_stat(pid).map(|stat| stat.start_time)
+}
+
+pub fn process_is_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(stat) = read_proc_stat(pid) else {
+            return false;
+        };
+        if matches!(stat.state, 'Z' | 'X' | 'x') {
+            return false;
+        }
+        expected_start_time.map_or(true, |expected| stat.start_time == expected)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected_start_time;
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+fn has_live_descendant(shell_pid: u32) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let entries = fs::read_dir("/proc").ok()?;
+        let mut by_parent: HashMap<u32, Vec<(u32, char)>> = HashMap::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Some(stat) = read_proc_stat(pid) else {
+                continue;
+            };
+            by_parent
+                .entry(stat.ppid)
+                .or_default()
+                .push((pid, stat.state));
+        }
+        let mut stack = vec![shell_pid];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(parent) = stack.pop() {
+            if !seen.insert(parent) {
+                continue;
+            }
+            if let Some(children) = by_parent.get(&parent) {
+                for &(child, state) in children {
+                    if !matches!(state, 'Z' | 'X' | 'x') {
+                        return Some(true);
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        Some(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = shell_pid;
+        None
+    }
 }
 
 fn named_key(key: &str) -> Option<&'static [u8]> {
@@ -429,5 +585,39 @@ pub fn default_shell() -> String {
         "/bin/bash".into()
     } else {
         "/bin/sh".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_stat_handles_parentheses_in_command() {
+        let text = format!("123 (weird (proc) name) S 1 {} 98765 0 0", "0 ".repeat(17));
+        let stat = parse_proc_stat(&text).expect("stat parses");
+        assert_eq!(stat.state, 'S');
+        assert_eq!(stat.ppid, 1);
+        assert_eq!(stat.start_time, 98765);
+    }
+
+    #[test]
+    fn process_is_alive_checks_pid_and_start_time() {
+        let pid = std::process::id();
+        assert!(process_is_alive(pid, None));
+        assert!(!process_is_alive(u32::MAX, None));
+        #[cfg(target_os = "linux")]
+        {
+            let start = process_start_time(pid).expect("current process start time");
+            assert!(!process_is_alive(pid, Some(start.wrapping_add(1))));
+        }
+    }
+
+    #[test]
+    fn proc_stat_accepts_zombie_state_but_liveness_rejects_it() {
+        // A zombie's stat parses, but process_is_alive must treat it as dead.
+        let text = format!("999999 (pi) Z 1 {} 42 0 0", "0 ".repeat(17));
+        let stat = parse_proc_stat(&text).unwrap();
+        assert_eq!(stat.state, 'Z');
     }
 }

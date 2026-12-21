@@ -1370,7 +1370,7 @@ fn normalize_status(status: &str, launch_pending: bool) -> String {
         return "starting".into();
     }
     match status {
-        "idle" | "working" | "blocked" | "done" | "unknown" => status.to_string(),
+        "idle" | "working" | "blocked" | "done" | "exited" | "unknown" => status.to_string(),
         _ => "unknown".into(),
     }
 }
@@ -1386,6 +1386,7 @@ fn status_label(status: &str, labels: &HashMap<String, String>) -> String {
         "working" => "Working",
         "blocked" => "Needs input",
         "done" => "Done",
+        "exited" => "Exited",
         "starting" => "Starting",
         _ => "Unknown",
     }

@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 
 use crate::terminal::{
     command_from_argv, default_shell, encode_keys, encode_submission, encode_text_for_pane,
-    now_ms, spawn_pane, AgentSession, AgentState, PaneIdentity, PaneRuntime, DEFAULT_COLS,
-    DEFAULT_ROWS,
+    now_ms, process_is_alive, process_start_time, spawn_pane, AgentSession, AgentState,
+    PaneIdentity, PaneRuntime, DEFAULT_COLS, DEFAULT_ROWS,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -346,27 +346,67 @@ fn validate_resume_argv(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn reconcile_agent_at(agent: &mut AgentState, now: u64) -> bool {
-    if !agent.launch_pending {
+fn mark_agent_process_exited(agent: &mut AgentState) -> bool {
+    if agent.process_exited {
         return false;
     }
-    if now < agent.launch_started_ms.saturating_add(SETTLE_MS) {
+    agent.process_exited = true;
+    agent.launch_pending = false;
+    agent.interactive_ready = false;
+    if agent.status != "exited" {
+        agent.status = "exited".into();
+        agent.message = Some("agent process exited unexpectedly".into());
+        agent.state_seq = agent.state_seq.saturating_add(1);
+    }
+    true
+}
+
+fn agent_process_alive(agent: &AgentState, runtime: Option<&PaneRuntime>) -> bool {
+    if agent.process_exited {
         return false;
     }
-    if agent.status == "blocked" {
-        agent.launch_pending = false;
-        agent.interactive_ready = true;
-        return true;
+    if let Some(pid) = agent.agent_pid {
+        return process_is_alive(pid, agent.agent_pid_start_time);
     }
-    if agent.reported_state || now >= agent.launch_started_ms.saturating_add(START_TIMEOUT_MS) {
-        agent.launch_pending = false;
-        agent.interactive_ready = true;
-        if !agent.reported_state && agent.status == "unknown" {
-            agent.status = "idle".into();
+    match runtime {
+        Some(runtime) => runtime.agent_process_running(),
+        // Without a runtime (e.g. while restoring) we cannot conclude death.
+        None => true,
+    }
+}
+
+fn reconcile_agent_at(agent: &mut AgentState, runtime: Option<&PaneRuntime>, now: u64) -> bool {
+    let mut changed = false;
+    if agent.launch_pending && now >= agent.launch_started_ms.saturating_add(SETTLE_MS) {
+        if agent.status == "blocked" {
+            agent.launch_pending = false;
+            agent.interactive_ready = true;
+            changed = true;
+        } else if agent.reported_state
+            || agent.process_started
+            || now >= agent.launch_started_ms.saturating_add(START_TIMEOUT_MS)
+        {
+            agent.launch_pending = false;
+            agent.interactive_ready = true;
+            if !agent.reported_state && agent.status == "unknown" {
+                agent.status = "idle".into();
+            }
+            changed = true;
         }
-        return true;
     }
-    false
+    // Once the agent process has reported itself, keep checking that the
+    // actual process is still alive. Pi can be killed (e.g. OOM SIGKILL) while
+    // the pane shell stays alive, which would otherwise leave it "working"
+    // forever because the killed process never sends an idle/done report.
+    if !agent.process_exited {
+        let should_check = agent.process_started
+            || agent.agent_pid.is_some()
+            || !agent.launch_pending;
+        if should_check && !agent_process_alive(agent, runtime) {
+            changed |= mark_agent_process_exited(agent);
+        }
+    }
+    changed
 }
 
 fn reconcile_all(data: &mut PersistedState, now: u64) -> bool {
@@ -374,8 +414,9 @@ fn reconcile_all(data: &mut PersistedState, now: u64) -> bool {
     for ws in &mut data.workspaces {
         for tab in &mut ws.tabs {
             for pane in &mut tab.panes {
+                let runtime = pane.runtime.clone();
                 if let Some(agent) = pane.agent.as_mut() {
-                    changed |= reconcile_agent_at(agent, now);
+                    changed |= reconcile_agent_at(agent, runtime.as_deref(), now);
                 }
             }
         }
@@ -574,6 +615,9 @@ fn agent_info_json(
         "state_labels": agent.state_labels,
         "message": agent.message,
         "state_change_seq": agent.state_seq,
+        "process_started": agent.process_started,
+        "process_exited": agent.process_exited,
+        "agent_pid": agent.agent_pid,
         "revision": pane_revision(pane),
     })
 }
@@ -581,12 +625,14 @@ fn agent_info_json(
 fn aggregate_status(statuses: &[&str]) -> &'static str {
     let mut blocked = false;
     let mut working = false;
+    let mut exited = false;
     let mut idle = false;
     let mut done = false;
     for status in statuses {
         match *status {
             "blocked" => blocked = true,
             "working" => working = true,
+            "exited" => exited = true,
             "idle" => idle = true,
             "done" => done = true,
             _ => {}
@@ -596,6 +642,8 @@ fn aggregate_status(statuses: &[&str]) -> &'static str {
         "blocked"
     } else if working {
         "working"
+    } else if exited {
+        "exited"
     } else if idle {
         "idle"
     } else if done {
@@ -819,6 +867,10 @@ fn restore_runtimes(state: &mut State) -> anyhow::Result<()> {
                         agent.interactive_ready = false;
                         agent.launch_started_ms = now;
                         agent.reported_state = false;
+                        agent.process_started = false;
+                        agent.process_exited = false;
+                        agent.agent_pid = None;
+                        agent.agent_pid_start_time = None;
                         agent.status = "unknown".into();
                         if let Some(argv) = agent.resume_argv.clone() {
                             launches.push((Arc::clone(&runtime), argv));
@@ -931,12 +983,20 @@ fn parse_state_report(value: Option<&str>) -> Result<String, RpcError> {
     };
     let state = raw.trim().to_ascii_lowercase();
     match state.as_str() {
-        "idle" | "working" | "blocked" | "done" | "unknown" => Ok(state),
+        "idle" | "working" | "blocked" | "done" | "exited" | "unknown" => Ok(state),
         _ => Err(RpcError::new(
             "invalid_agent_state",
             format!("unsupported agent state {raw}"),
         )),
     }
+}
+
+fn parse_agent_pid(params: &Value) -> Option<u32> {
+    let pid = params.get("agent_pid").and_then(Value::as_u64)?;
+    if pid <= 1 || pid > u32::MAX as u64 {
+        return None;
+    }
+    Some(pid as u32)
 }
 
 fn read_pane_value(
@@ -1636,6 +1696,7 @@ fn report_agent(
         .ok_or_else(|| RpcError::new("invalid_agent", "invalid reported agent label"))?;
     let resume_argv = parse_resume_argv(params)?;
     let session = parse_session_report(params, &agent_label);
+    let agent_pid = parse_agent_pid(params);
     let state_update = if with_state {
         Some(parse_state_report(get_str(params, "state"))?)
     } else {
@@ -1647,6 +1708,7 @@ fn report_agent(
     let now = now_ms();
     {
         let pane = &mut state.data.workspaces[loc.0].tabs[loc.1].panes[loc.2];
+        let runtime = pane.runtime.clone();
         let agent = pane.agent.get_or_insert_with(|| AgentState {
             kind: agent_label.clone(),
             status: "unknown".into(),
@@ -1661,6 +1723,23 @@ fn report_agent(
         if let Some(argv) = resume_argv {
             agent.resume_argv = Some(argv);
         }
+        if let Some(pid) = agent_pid {
+            agent.agent_pid = Some(pid);
+            agent.agent_pid_start_time = process_start_time(pid);
+        }
+        let was_exited = agent.process_exited;
+        agent.process_started = true;
+        agent.process_exited = false;
+        let has_state_update = state_update.is_some();
+        if was_exited && !has_state_update && agent.status == "exited" {
+            // A fresh process reported a session without a state yet; clear
+            // the exited latch but wait for an explicit state report (or the
+            // launch settle timeout) before calling it ready.
+            agent.status = "unknown".into();
+            agent.message = None;
+            agent.interactive_ready = false;
+            agent.state_seq = agent.state_seq.saturating_add(1);
+        }
         if let Some(state_update) = state_update {
             let previous_status = agent.status.clone();
             let previous_message = agent.message.clone();
@@ -1674,7 +1753,7 @@ fn report_agent(
                 agent.interactive_ready = true;
             }
         }
-        reconcile_agent_at(agent, now);
+        reconcile_agent_at(agent, runtime.as_deref(), now);
     }
     state.save();
     Ok(json!({}))
@@ -1829,6 +1908,10 @@ fn handle_agent_start(state: &mut State, params: &Value) -> Result<Value, RpcErr
         session: None,
         resume_argv: None,
         state_seq: 0,
+        process_started: false,
+        process_exited: false,
+        agent_pid: None,
+        agent_pid_start_time: None,
     });
     state.save();
     let agent = agent_info_at(&state.data, loc)
@@ -1853,6 +1936,12 @@ fn handle_agent_prompt(state: &mut State, params: &Value) -> Result<Value, RpcEr
     let (runtime, bracketed) = {
         let pane = &state.data.workspaces[loc.0].tabs[loc.1].panes[loc.2];
         let agent = pane.agent.as_ref().unwrap();
+        if agent.process_exited || agent.status == "exited" {
+            return Err(RpcError::new(
+                "agent_not_running",
+                format!("agent {target} is not running; its process exited"),
+            ));
+        }
         if agent.is_blocked() {
             return Err(RpcError::new(
                 "agent_blocked",
@@ -1868,6 +1957,12 @@ fn handle_agent_prompt(state: &mut State, params: &Value) -> Result<Value, RpcEr
         let runtime = pane.runtime.as_ref().ok_or_else(|| {
             RpcError::new("agent_not_found", format!("agent target {target} not found"))
         })?;
+        if !agent_process_alive(agent, Some(runtime)) {
+            return Err(RpcError::new(
+                "agent_not_running",
+                format!("agent {target} is not running; its process exited"),
+            ));
+        }
         let bracketed = runtime
             .terminal
             .lock()
@@ -1888,11 +1983,29 @@ fn handle_agent_send_keys(state: &mut State, params: &Value) -> Result<Value, Rp
     let target = require_str(params, "target")?;
     let keys = parse_keys(params)?;
     let bytes = encode_keys(&keys).map_err(|err| RpcError::new("invalid_keys", err))?;
+    let now = now_ms();
+    if reconcile_all(&mut state.data, now) {
+        state.save();
+    }
     let loc = resolve_agent_target(&state.data, &target)?;
-    let runtime = state.data.workspaces[loc.0].tabs[loc.1].panes[loc.2]
+    let pane = &state.data.workspaces[loc.0].tabs[loc.1].panes[loc.2];
+    let agent = pane.agent.as_ref().unwrap();
+    if agent.process_exited || agent.status == "exited" {
+        return Err(RpcError::new(
+            "agent_not_running",
+            format!("agent {target} is not running; its process exited"),
+        ));
+    }
+    let runtime = pane
         .runtime
         .as_ref()
         .ok_or_else(|| RpcError::new("agent_not_found", format!("agent target {target} not found")))?;
+    if !agent_process_alive(agent, Some(runtime)) {
+        return Err(RpcError::new(
+            "agent_not_running",
+            format!("agent {target} is not running; its process exited"),
+        ));
+    }
     runtime
         .write_bytes(&bytes)
         .map_err(|err| RpcError::new("agent_input_failed", err))?;
@@ -2013,7 +2126,7 @@ fn handle_request_locked(
 fn wait_agent(shared: &Shared, params: Value) -> Result<Value, RpcError> {
     let target = require_str(&params, "target")?;
     let mut until: Vec<String> = match params.get("until") {
-        None | Some(Value::Null) => vec!["idle".into(), "done".into(), "blocked".into()],
+        None | Some(Value::Null) => vec!["idle".into(), "done".into(), "blocked".into(), "exited".into()],
         Some(Value::Array(items)) => {
             let mut out = Vec::new();
             for item in items {
@@ -2025,10 +2138,10 @@ fn wait_agent(shared: &Shared, params: Value) -> Result<Value, RpcError> {
                 };
                 let state = value.trim().to_ascii_lowercase();
                 if state == "settled" {
-                    out.extend(["idle".to_string(), "done".into(), "blocked".into()]);
+                    out.extend(["idle".to_string(), "done".into(), "blocked".into(), "exited".into()]);
                 } else if matches!(
                     state.as_str(),
-                    "idle" | "working" | "blocked" | "done" | "unknown"
+                    "idle" | "working" | "blocked" | "done" | "exited" | "unknown"
                 ) {
                     out.push(state);
                 } else {
@@ -2039,7 +2152,7 @@ fn wait_agent(shared: &Shared, params: Value) -> Result<Value, RpcError> {
                 }
             }
             if out.is_empty() {
-                vec!["idle".into(), "done".into(), "blocked".into()]
+                vec!["idle".into(), "done".into(), "blocked".into(), "exited".into()]
             } else {
                 out
             }
@@ -2048,7 +2161,7 @@ fn wait_agent(shared: &Shared, params: Value) -> Result<Value, RpcError> {
             let state = value.trim().to_ascii_lowercase();
             if matches!(
                 state.as_str(),
-                "idle" | "working" | "blocked" | "done" | "unknown"
+                "idle" | "working" | "blocked" | "done" | "exited" | "unknown"
             ) {
                 vec![state]
             } else {
@@ -2304,4 +2417,71 @@ pub fn run_server(socket_path: &Path, state_dir: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_agent(status: &str) -> AgentState {
+        AgentState {
+            kind: "pi".into(),
+            status: status.into(),
+            ..AgentState::default()
+        }
+    }
+
+    #[test]
+    fn reconcile_marks_dead_reported_process_exited() {
+        let mut agent = test_agent("working");
+        agent.process_started = true;
+        agent.agent_pid = Some(u32::MAX);
+        let changed = reconcile_agent_at(&mut agent, None, now_ms());
+        assert!(changed);
+        assert_eq!(agent.status, "exited");
+        assert!(agent.process_exited);
+        assert_eq!(agent.message.as_deref(), Some("agent process exited unexpectedly"));
+        // Latching is idempotent: no further state_seq churn.
+        let seq = agent.state_seq;
+        assert!(!reconcile_agent_at(&mut agent, None, now_ms()));
+        assert_eq!(agent.state_seq, seq);
+    }
+
+    #[test]
+    fn reconcile_keeps_live_reported_process_working() {
+        let pid = std::process::id();
+        let mut agent = test_agent("working");
+        agent.process_started = true;
+        agent.agent_pid = Some(pid);
+        agent.agent_pid_start_time = process_start_time(pid);
+        assert!(!reconcile_agent_at(&mut agent, None, now_ms()));
+        assert_eq!(agent.status, "working");
+        assert!(!agent.process_exited);
+    }
+
+    #[test]
+    fn reconcile_settles_launch_once_agent_reports() {
+        let now = now_ms();
+        let mut agent = test_agent("unknown");
+        agent.launch_pending = true;
+        agent.launch_started_ms = now.saturating_sub(SETTLE_MS + 10);
+        agent.reported_state = true;
+        agent.status = "idle".into();
+        assert!(reconcile_agent_at(&mut agent, None, now));
+        assert!(!agent.launch_pending);
+        assert!(agent.interactive_ready);
+    }
+
+    #[test]
+    fn aggregate_prioritizes_exited_over_idle_and_done() {
+        assert_eq!(aggregate_status(&["idle", "exited", "done"]), "exited");
+        assert_eq!(aggregate_status(&["working", "exited"]), "working");
+        assert_eq!(aggregate_status(&["blocked", "exited"]), "blocked");
+    }
+
+    #[test]
+    fn state_report_accepts_exited() {
+        assert_eq!(parse_state_report(Some("EXITED")).unwrap(), "exited");
+        assert!(parse_state_report(Some("bogus")).is_err());
+    }
 }

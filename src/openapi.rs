@@ -369,7 +369,7 @@ pub fn spec() -> Value {
                     "parameters": [
                         { "name": "workspace_id", "in": "query", "schema": { "type": "string" } },
                         { "name": "team_id", "in": "query", "schema": { "type": "string" } },
-                        { "name": "status", "in": "query", "schema": { "type": "string" }, "description": "starting, working, blocked, idle, or done" },
+                        { "name": "status", "in": "query", "schema": { "type": "string" }, "description": "starting, working, blocked, idle, done, or exited" },
                         { "name": "q", "in": "query", "schema": { "type": "string" }, "description": "Search title, agent, workspace, cwd, model, preview, and id" }
                     ],
                     "responses": {

@@ -327,7 +327,7 @@ async fn auto_resume_pending(
         // Wait until Roost has restored and initialized the pane.
         if chat.launch_pending
             || !chat.interactive_ready
-            || matches!(chat.status.as_str(), "working" | "starting")
+            || matches!(chat.status.as_str(), "working" | "starting" | "exited")
         {
             continue;
         }

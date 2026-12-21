@@ -136,7 +136,7 @@ impl ApiError {
 impl From<RoostError> for ApiError {
     fn from(err: RoostError) -> Self {
         let status = match err.code.as_str() {
-            "agent_blocked" => StatusCode::CONFLICT,
+            "agent_blocked" | "agent_not_running" | "agent_not_ready" => StatusCode::CONFLICT,
             "not_found" | "agent_not_found" | "pane_not_found" | "tab_not_found"
             | "workspace_not_found" | "agent_pane_not_found" => StatusCode::NOT_FOUND,
             "roost_unavailable" | "roost_disconnected" | "timeout" => {
@@ -6919,7 +6919,7 @@ async fn resume_team(
                 && c.restore_state.as_deref() != Some("canceled")
                 && (c.restore_state.as_deref() == Some("interrupted")
                     || (c.has_session
-                        && !matches!(c.status.as_str(), "working" | "starting")))
+                        && !matches!(c.status.as_str(), "working" | "starting" | "exited")))
         })
         .cloned()
         .collect();

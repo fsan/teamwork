@@ -689,6 +689,12 @@ pub fn run(cli: Cli) -> Result<Option<Value>, CliError> {
                             .get("state_change_seq")
                             .and_then(Value::as_u64)
                             .unwrap_or(before_seq);
+                        if status == "exited" {
+                            return Err(CliError::new(
+                                "agent_not_running",
+                                format!("agent {target} process exited before it started working"),
+                            ));
+                        }
                         if matches!(status, "working" | "blocked") && seq != before_seq {
                             break;
                         }

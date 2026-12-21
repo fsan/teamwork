@@ -47,7 +47,9 @@
 2. `app` calls Roost `agent.prompt` with the pane target.
 3. Roost writes the prompt into the pane PTY and submits it.
 4. Pi runs, appends events to its JSONL session file, and its Roost integration reports status
-   changes (`working` → `idle`/`done`/`blocked`).
+   changes (`working` → `idle`/`done`/`blocked`), and reconciles the reported process
+   against the live pane/process table so a killed agent becomes `exited` instead of
+   staying stale at `working`.
 5. The poller refreshes the session summary/file revision, updates the `AppView`, and emits an SSE
    `state` event. The browser sees `message_revision` change and fetches
    `/api/chats/{pane_id}/messages`, rendering the new user/assistant/tool messages.

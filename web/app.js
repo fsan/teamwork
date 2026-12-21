@@ -2050,6 +2050,7 @@
 
   function chatBadgeHtml(chat) {
     if (chat.status === 'blocked') return '<span class="badge blocked">!</span>';
+    if (chat.status === 'exited') return '<span class="badge exited" title="Agent process exited">✕</span>';
     if (chat.status === 'done') return '<span class="badge done">✓</span>';
     if (chat.status === 'working' || chat.status === 'starting') return '<span class="spinner small"></span>';
     if (chat.status === 'idle') return '<span class="badge">π</span>';
@@ -2061,6 +2062,7 @@
     const statuses = members.map((m) => m.status || 'unknown');
     if (statuses.includes('blocked')) return 'blocked';
     if (statuses.includes('working') || statuses.includes('starting')) return 'working';
+    if (statuses.includes('exited')) return 'exited';
     if (statuses.includes('done')) return 'done';
     if (statuses.includes('idle')) return 'idle';
     return statuses[0];
@@ -2068,6 +2070,7 @@
 
   function teamBadgeHtml(status, count) {
     if (status === 'blocked') return '<span class="badge blocked">!</span>';
+    if (status === 'exited') return '<span class="badge exited" title="One or more agent processes exited">✕</span>';
     if (status === 'done') return '<span class="badge done">✓</span>';
     if (status === 'working' || status === 'starting') return '<span class="spinner small"></span>';
     return `<span class="badge" title="${count} agent${count === 1 ? '' : 's'} in this team">${count}</span>`;
@@ -3500,7 +3503,7 @@
       const classes = ['bird-node'];
       if (m.id === lead.id) classes.push('lead');
       if (status === 'done') classes.push('finished');
-      if (status === 'blocked' || m.limit_hit) classes.push('attention');
+      if (status === 'blocked' || status === 'exited' || m.limit_hit) classes.push('attention');
       if (status === 'working' || status === 'starting') classes.push('working');
       if (m.id === chat.id) classes.push('selected');
       const isLead = m.id === lead.id;
@@ -3521,7 +3524,7 @@
       </div>`;
     }).join('');
     const doneCount = visible.filter((m) => m.status === 'done').length;
-    const attentionCount = visible.filter((m) => m.status === 'blocked' || m.limit_hit).length;
+    const attentionCount = visible.filter((m) => m.status === 'blocked' || m.status === 'exited' || m.limit_hit).length;
     const workingCount = visible.filter((m) => m.status === 'working' || m.status === 'starting').length;
     els.birdsView.innerHTML = `
       <div class="bird-graph">
@@ -4275,6 +4278,7 @@
     const canResume = chats.some((c) =>
       c.limit_hit == null &&
       c.restore_state !== 'canceled' &&
+      c.status !== 'exited' &&
       (c.restore_state === 'interrupted' ||
         (c.has_session && c.status !== 'working' && c.status !== 'starting')));
     const newTeamItem = target.type === 'team'

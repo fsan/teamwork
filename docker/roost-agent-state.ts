@@ -97,15 +97,21 @@ function resumeArgvField(): Record<string, unknown> {
   return { resume_argv: ["sh", resumeScript] };
 }
 
+function processRefField(): Record<string, unknown> {
+  const pid = typeof process.pid === "number" && process.pid > 1 ? process.pid : undefined;
+  return pid ? { agent_pid: pid } : {};
+}
+
 function withSessionRef(params: Record<string, unknown>): Record<string, unknown> {
   const resume = resumeArgvField();
+  const processRef = processRefField();
   if (currentAgentSessionPath) {
-    return { ...params, agent_session_path: currentAgentSessionPath, ...resume };
+    return { ...params, agent_session_path: currentAgentSessionPath, ...resume, ...processRef };
   }
   if (currentAgentSessionId) {
-    return { ...params, agent_session_id: currentAgentSessionId, ...resume };
+    return { ...params, agent_session_id: currentAgentSessionId, ...resume, ...processRef };
   }
-  return { ...params, ...resume };
+  return { ...params, ...resume, ...processRef };
 }
 
 function reportSession(sessionStartSource?: string): Promise<boolean> {

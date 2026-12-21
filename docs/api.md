@@ -14,7 +14,8 @@ Base URL: `http://localhost:3000`. All request/response bodies are JSON unless n
 - `GET /api/openapi.json` (aliases: `/openapi.json`, `/swagger.json`) → OpenAPI 3.0.3 specification
   for all REST/SSE endpoints.
 
-Common Roost-derived error codes map to HTTP statuses: `agent_blocked` → 409, `*_not_found` → 404,
+Common Roost-derived error codes map to HTTP statuses: `agent_blocked`, `agent_not_ready`,
+`agent_not_running` → 409, `*_not_found` → 404,
 `roost_unavailable`/timeout → 503, name conflicts/invalid arguments → 409, others → 500.
 
 ## Health and state
@@ -185,7 +186,7 @@ metadata, policy tokens and archive state. Running panes in that workspace are t
 ## Chats and teams
 
 - `GET /api/chats?workspace_id=&team_id=&status=&q=` → `{chats: ChatView[]}`. Filters by workspace,
-  team, status (`starting|working|blocked|idle|done`), and case-insensitive search across title,
+  team, status (`starting|working|blocked|idle|done|exited`), and case-insensitive search across title,
   agent name, workspace, cwd, model, preview, and id. Without query parameters returns all chats.
 - `GET /api/chats/{id}` → `{chat: ChatView}` for a single running chat/agent.
 - `GET /api/teams?workspace_id=&q=` → `{teams:[{id, name, workspace_id, created_at, master_agent,

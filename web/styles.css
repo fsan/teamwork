@@ -168,6 +168,7 @@ a { color: var(--accent); }
 .avatar .status-dot.working { background: var(--accent); }
 .avatar .status-dot.blocked { background: var(--amber); }
 .avatar .status-dot.done { background: var(--green); }
+.avatar .status-dot.exited { background: #ef6b6b; }
 .avatar .status-dot.idle { background: #6f899f; }
 .avatar .status-dot.starting { background: var(--amber); }
 .avatar .status-dot.unknown { background: var(--dim); }
@@ -190,6 +191,7 @@ a { color: var(--accent); }
 }
 .badge.blocked { background: var(--amber); color: #241600; }
 .badge.done { background: var(--green); color: #04231a; }
+.badge.exited { background: #ef6b6b; color: #2a0707; }
 .badge.working { background: var(--accent); color: #031a30; }
 
 .sidebar-foot {
@@ -243,6 +245,7 @@ a { color: var(--accent); }
 .status-pill.working { background: var(--accent-soft); color: #9ecbff; }
 .status-pill.blocked { background: var(--amber-soft); color: #ffd28c; }
 .status-pill.done { background: var(--green-soft); color: #8be8c4; }
+.status-pill.exited { background: rgba(239,107,107,0.16); color: #ffadad; }
 .status-pill.idle { background: var(--panel-3); color: #b7c8d9; }
 .status-pill.starting { background: var(--amber-soft); color: #ffd28c; }
 .status-pill.unknown { background: var(--panel-3); color: var(--muted); }
@@ -770,6 +773,7 @@ details.tool-result pre { max-height: 280px; overflow-y: auto; margin-top: 6px; 
 .dot.working { background: var(--accent); }
 .dot.blocked { background: var(--amber); }
 .dot.done { background: var(--green); }
+.dot.exited { background: #ef6b6b; }
 .dot.idle { background: #6f899f; }
 .dot.starting { background: var(--amber); }
 .dot.unknown { background: var(--dim); }
@@ -2380,6 +2384,7 @@ body.resizing-layout .team-pane { transition: none; }
   text-overflow: ellipsis;
 }
 .bird-status.done { color: #8fe6c3; background: rgba(51, 196, 141, 0.16); }
+.bird-status.exited { color: #ffadad; background: rgba(239, 107, 107, 0.18); }
 .bird-status.blocked { color: #ffd28c; background: rgba(240, 168, 59, 0.18); }
 .bird-status.working,
 .bird-status.starting { color: #9ecbff; background: rgba(78, 161, 255, 0.18); }

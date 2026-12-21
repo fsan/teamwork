@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::skill_tools::agent_runtime_dir;
 use crate::state::Store;
 
-/// Per-agent sandbox/paths handed to the launcher in the herdr container.
+/// Per-agent sandbox/paths handed to the launcher in the roost container.
 #[derive(Debug, Clone)]
 pub struct AgentSandbox {
     pub root: String,
@@ -176,7 +176,7 @@ pub fn prepare_agent(cfg: &Config, agent_name: &str, root: &str) -> Result<Agent
 }
 
 impl AgentSandbox {
-    /// Environment variables consumed by the `pi` wrapper in the herdr container.
+    /// Environment variables consumed by the `pi` wrapper in the roost container.
     pub fn env_pairs(&self, agent_name: &str) -> Vec<(&'static str, String)> {
         vec![
             ("PI_CODING_AGENT_DIR", self.pi_dir.clone()),

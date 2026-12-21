@@ -39,13 +39,12 @@ services:
       - egressnet
     restart: unless-stopped
 
-  herdr:
+  roost:
     build:
       context: .
-      dockerfile: Dockerfile.herdr
+      dockerfile: Dockerfile.roost
       args:
         PI_VERSION: ${PI_VERSION:-1.10.0}
-        HERDR_VERSION: ${HERDR_VERSION:-0.9.5}
         STORMO_LANDLOCK_ENABLED: ${STORMO_LANDLOCK_ENABLED:-1}
         STORMO_LANDLOCK_AUTO_DISABLE: ${STORMO_LANDLOCK_AUTO_DISABLE:-1}
     depends_on:
@@ -54,9 +53,8 @@ services:
       model-relay:
         condition: service_started
     environment:
-      HERDR_SOCKET_PATH: /run/herdr/herdr.sock
-      HERDR_CONFIG_PATH: /data/herdr/config/herdr/config.toml
-      HERDR_DISABLE_SOUND: "1"
+      ROOST_SOCKET_PATH: /run/roost/roost.sock
+      ROOST_STATE_DIR: /data/roost/state
       PI_CODING_AGENT_DIR: /data/pi-agent
       PI_PROVIDER: ${LLM_PROVIDER:-ollama}
       PI_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
@@ -88,8 +86,8 @@ services:
       - agent-skills:/data/agent-skills:ro
       - agent-state:/data/agent-state
       - pi-agent:/data/pi-agent
-      - herdr-run:/run/herdr
-      - herdr-data:/data/herdr
+      - roost-run:/run/roost
+      - roost-data:/data/roost
     # stormo-sandbox creates a private mount namespace per agent so sibling
     # workspace folders under /workspace cannot be seen. The launcher drops
     # mount/unshare via seccomp before exec'ing Pi.
@@ -105,11 +103,11 @@ services:
       context: .
       dockerfile: Dockerfile.app
     depends_on:
-      - herdr
+      - roost
       - egress-proxy
     environment:
       BIND_ADDR: 0.0.0.0:3000
-      HERDR_SOCKET: /run/herdr/herdr.sock
+      ROOST_SOCKET: /run/roost/roost.sock
       PI_AGENT_DIR: /data/pi-agent
       SKILLS_DIR: /data/skills
       USER_SKILLS_DIR: /data/user-skills
@@ -152,7 +150,7 @@ services:
     ports:
       - "${PORT:-3000}:3000"
     volumes:
-      - herdr-run:/run/herdr
+      - roost-run:/run/roost
       - pi-agent:/data/pi-agent
       - relay-data:/data/relay
       - ./workspace:/workspace
@@ -181,10 +179,10 @@ networks:
   egressnet: {}
 
 volumes:
-  herdr-run: {}
+  roost-run: {}
   pi-agent: {}
   relay-data: {}
-  herdr-data: {}
+  roost-data: {}
   policy-data: {}
   app-data: {}
   session-skills: {}

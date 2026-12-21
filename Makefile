@@ -32,7 +32,7 @@ define maybe_recreate
 endef
 
 help:
-	@echo "Stormo — web UI for Pi agents running inside Herdr"
+	@echo "Stormo — web UI for Pi agents running inside Roost"
 	@echo ""
 	@echo "  make build    Build all Docker images"
 	@echo "  make serve    Build and start the stack in the background"

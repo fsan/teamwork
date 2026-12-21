@@ -756,7 +756,7 @@ fn extract_assistant_content(
     (texts.join("\n\n"), thinking, tool_calls)
 }
 
-/// Resolve a session path from Herdr's reported session reference. Herdr's Pi
+/// Resolve a session path from Roost's reported session reference. Roost's Pi
 /// integration always reports an absolute path, but fall back to a scan by id.
 pub fn resolve_session_path(
     agent_dir: &Path,

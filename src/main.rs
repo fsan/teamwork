@@ -2,7 +2,7 @@
 
 mod api;
 mod config;
-mod herdr;
+mod roost;
 mod llm;
 mod openapi;
 mod pi_session;
@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 use tracing::{info, warn};
 
 use crate::config::Config;
-use crate::herdr::HerdrClient;
+use crate::roost::RoostClient;
 use crate::pi_session::SessionCache;
 use crate::skill_tools::set_restore_state;
 use crate::state::{
@@ -31,7 +31,7 @@ use crate::state::{
 
 pub struct Shared {
     pub cfg: Config,
-    pub herdr: HerdrClient,
+    pub roost: RoostClient,
     pub store: Mutex<Store>,
     pub cache: SessionCache,
     pub view: RwLock<AppView>,
@@ -63,21 +63,21 @@ async fn main() -> anyhow::Result<()> {
     providers::sync_pi_models(&cfg, &store);
     write_policy_file(&cfg, &store);
 
-    let herdr = HerdrClient::new(cfg.herdr_socket.clone());
+    let roost = RoostClient::new(cfg.roost_socket.clone());
     let (tx, _rx) = broadcast::channel::<AppView>(64);
     let shared = Arc::new(Shared {
         cfg: cfg.clone(),
-        herdr,
+        roost,
         store: Mutex::new(store),
         cache: SessionCache::new(),
         view: RwLock::new(AppView::disconnected(
             &cfg,
-            "Connecting to Herdr...".to_string(),
+            "Connecting to Roost...".to_string(),
         )),
         tx,
     });
 
-    // Poll Herdr and Pi session files, pushing state changes to SSE clients.
+    // Poll Roost and Pi session files, pushing state changes to SSE clients.
     {
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
@@ -88,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
     let app = api::router(Arc::clone(&shared));
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
     info!(address = %cfg.bind_addr, "Stormo listening");
-    info!(herdr_socket = %cfg.herdr_socket.display(), "Herdr socket");
+    info!(roost_socket = %cfg.roost_socket.display(), "Roost socket");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -102,7 +102,7 @@ async fn poll_loop(shared: Arc<Shared>) {
     let mut resume_attempts: std::collections::HashMap<String, (u64, u32)> =
         std::collections::HashMap::new();
     loop {
-        // Herdr keeps a freshly started agent in `launch_pending` until a targeted
+        // Roost keeps a freshly started agent in `launch_pending` until a targeted
         // `agent.get` reconciles it (the CLI does this on `agent start`, raw API
         // callers must do it themselves). Poll those panes so the UI advances.
         let pending: Vec<String> = {
@@ -115,10 +115,10 @@ async fn poll_loop(shared: Arc<Shared>) {
                 .collect()
         };
         for pane_id in pending {
-            let _ = shared.herdr.get_agent(&pane_id).await;
+            let _ = shared.roost.get_agent(&pane_id).await;
         }
 
-        let next_view = match shared.herdr.snapshot().await {
+        let next_view = match shared.roost.snapshot().await {
             Ok(snapshot) => {
                 let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
                 let (view, store_changed) = build_view_observed(
@@ -161,7 +161,7 @@ async fn poll_loop(shared: Arc<Shared>) {
 fn views_equal(a: &AppView, b: &AppView) -> bool {
     a.connected == b.connected
         && a.error == b.error
-        && a.herdr_version == b.herdr_version
+        && a.roost_version == b.roost_version
         && a.network_backend == b.network_backend
         && a.workspaces == b.workspaces
         && a.chats == b.chats
@@ -274,7 +274,7 @@ async fn enforce_execution_limits(shared: &Arc<Shared>, view: &AppView) {
     }
     for chat_id in &to_interrupt {
         let _ = shared
-            .herdr
+            .roost
             .send_keys(chat_id, vec!["esc".into()])
             .await;
     }
@@ -282,7 +282,7 @@ async fn enforce_execution_limits(shared: &Arc<Shared>, view: &AppView) {
         tokio::time::sleep(Duration::from_millis(250)).await;
         for chat_id in &to_interrupt {
             let _ = shared
-                .herdr
+                .roost
                 .send_keys(chat_id, vec!["ctrl+c".into()])
                 .await;
         }
@@ -324,7 +324,7 @@ async fn auto_resume_pending(
             }
             continue;
         }
-        // Wait until Herdr has restored and initialized the pane.
+        // Wait until Roost has restored and initialized the pane.
         if chat.launch_pending
             || !chat.interactive_ready
             || matches!(chat.status.as_str(), "working" | "starting")
@@ -338,7 +338,7 @@ async fn auto_resume_pending(
         }
         attempt.0 = now;
         attempt.1 = attempt.1.saturating_add(1);
-        match shared.herdr.prompt_agent(&chat.pane_id, "Continue").await {
+        match shared.roost.prompt_agent(&chat.pane_id, "Continue").await {
             Ok(_) => {
                 info!(chat_id = %chat_id, "automatically resumed agent interrupted by restart");
                 attempts.remove(&chat_id);

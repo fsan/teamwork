@@ -6,3 +6,5 @@ docker/__pycache__
 **/*.pyc
 *.log
 user-skills
+
+roost/target

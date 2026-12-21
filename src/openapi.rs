@@ -7,7 +7,7 @@ pub fn spec() -> Value {
         "info": {
             "title": "Stormo API",
             "version": "0.1.0",
-            "description": "REST and SSE API for managing Pi agents and teams running inside Herdr, including conversations, skills, network policies, templates, settings, and workspace exports. Interactive documentation is also available at /docs.",
+            "description": "REST and SSE API for managing Pi agents and teams running inside Roost, including conversations, skills, network policies, templates, settings, and workspace exports. Interactive documentation is also available at /docs.",
         },
         "servers": [
             { "url": "/", "description": "Current Stormo server" }
@@ -26,7 +26,7 @@ pub fn spec() -> Value {
             "/api/health": {
                 "get": {
                     "tags": ["Health & state"],
-                    "summary": "Liveness and Herdr connection status",
+                    "summary": "Liveness and Roost connection status",
                     "responses": {
                         "200": {
                             "description": "Health payload",
@@ -39,7 +39,7 @@ pub fn spec() -> Value {
                 "get": {
                     "tags": ["Health & state"],
                     "summary": "Full AppView snapshot",
-                    "description": "Returns connected state, Herdr version, network backend, workspaces, and chats.",
+                    "description": "Returns connected state, Roost version, network backend, workspaces, and chats.",
                     "responses": {
                         "200": {
                             "description": "Current app view",
@@ -391,7 +391,7 @@ pub fn spec() -> Value {
                 "post": {
                     "tags": ["Chats"],
                     "summary": "Create an agent chat",
-                    "description": "Starts a new Herdr workspace/tab or adds a tab to an existing workspace and launches Pi with the selected skills and network policy.",
+                    "description": "Starts a new Roost workspace/tab or adds a tab to an existing workspace and launches Pi with the selected skills and network policy.",
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -1234,7 +1234,7 @@ pub fn spec() -> Value {
                     "in": "path",
                     "required": true,
                     "schema": { "type": "string" },
-                    "description": "Herdr pane/chat id, e.g. w1:p1"
+                    "description": "Roost pane/chat id, e.g. w1:p1"
                 },
                 "Id": {
                     "name": "id",
@@ -1257,7 +1257,7 @@ pub fn spec() -> Value {
                     "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
                 },
                 "ServiceUnavailable": {
-                    "description": "Herdr unavailable",
+                    "description": "Roost unavailable",
                     "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
                 }
             },

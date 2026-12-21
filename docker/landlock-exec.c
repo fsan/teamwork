@@ -1,10 +1,10 @@
 // Stormo per-agent sandbox launcher.
 //
 // Applies a Landlock filesystem allow-list and a small seccomp filter, then
-// execs the real executable (Pi). It runs inside the existing herdr container
+// execs the real executable (Pi). It runs inside the existing roost container
 // and needs no extra privileges: Landlock only requires PR_SET_NO_NEW_PRIVS.
 //
-// Environment (all paths are inside the herdr container):
+// Environment (all paths are inside the roost container):
 //   STORMO_SANDBOX_ROOT        writable workspace root (the isolation boundary)
 //   STORMO_SANDBOX_AGENT_DIR   writable per-agent Pi state dir
 //   STORMO_SANDBOX_SKILL_DIR   read-only per-agent skill dir (optional)
@@ -323,16 +323,16 @@ static int apply_landlock(const char *root, const char *agent_dir,
         }
     }
 
-    // Herdr's control socket is required by Pi's state integration.
-    const char *herdr_socket = getenv("HERDR_SOCKET_PATH");
-    if (herdr_socket && *herdr_socket) {
-        if (add_path_rule(ruleset_fd, herdr_socket, DEV_RIGHTS, 1, "rw-") !=
+    // Roost's control socket is required by Pi's state integration.
+    const char *roost_socket = getenv("ROOST_SOCKET_PATH");
+    if (roost_socket && *roost_socket) {
+        if (add_path_rule(ruleset_fd, roost_socket, DEV_RIGHTS, 1, "rw-") !=
             0) {
             close(ruleset_fd);
             return -1;
         }
     }
-    if (add_path_rule(ruleset_fd, "/run/herdr/herdr.sock", DEV_RIGHTS, 1,
+    if (add_path_rule(ruleset_fd, "/run/roost/roost.sock", DEV_RIGHTS, 1,
                       "rw-") != 0) {
         close(ruleset_fd);
         return -1;
@@ -419,7 +419,7 @@ static int mkdir_workspace_path(const char *path) {
 // mount namespace in which `/workspace` is an empty tmpfs containing only its
 // own workspace root (plus its upload dir and the shared coordination dir).
 // This works on macOS Docker Desktop FUSE/virtiofs bind mounts, where Landlock
-// path-beneath rules are unreliable. Requires CAP_SYS_ADMIN in the herdr
+// path-beneath rules are unreliable. Requires CAP_SYS_ADMIN in the roost
 // container; failures are logged and non-fatal so older deployments can still
 // start agents (Landlock remains the fallback on native filesystems).
 static int isolate_workspace_mount(const char *root, const char *upload_dir,

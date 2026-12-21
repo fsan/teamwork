@@ -1,7 +1,7 @@
 # SQLite coordination reference
 
 Complete schema, helper CLI source, and raw `python3` snippets for the `sqlite-coordination`
-skill. The Herdr image has `python3` with stdlib `sqlite3` but no `sqlite3` CLI.
+skill. The Roost image has `python3` with stdlib `sqlite3` but no `sqlite3` CLI.
 
 This file is documentation. If the team wants the reusable helper, read this reference and use the
 `write` tool to create `/workspace/.coord/coord.py` with the source in the last section (create the
@@ -10,8 +10,8 @@ directory. All commands below assume:
 
 ```bash
 COORD=/workspace/.coord/coord.py
-# DB path: --db, $COORD_DB, or /workspace/.coord/<STORMO_TEAM_ID|HERDR_PANE_ID|default>.db
-# Agent:   --agent/--by/--from, $COORD_AGENT, $STORMO_AGENT_NAME, $HERDR_PANE_ID, or "agent"
+# DB path: --db, $COORD_DB, or /workspace/.coord/<STORMO_TEAM_ID|ROOST_PANE_ID|default>.db
+# Agent:   --agent/--by/--from, $COORD_AGENT, $STORMO_AGENT_NAME, $ROOST_PANE_ID, or "agent"
 ```
 
 ## Schema (v1)
@@ -116,7 +116,7 @@ Set the same path logic first (export `COORD_DB` in your shell before running sn
 python3 - <<'PY'
 import os, re
 base = os.environ.get("COORD_DIR", "/workspace/.coord")
-scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
+scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("ROOST_PANE_ID") or "default"
 path = os.environ.get("COORD_DB") or os.path.join(base, re.sub(r"[^A-Za-z0-9._-]", "_", scope) + ".db")
 os.makedirs(os.path.dirname(path), exist_ok=True)
 os.environ["COORD_DB"] = path
@@ -163,7 +163,7 @@ Materialize the helper below and run `python3 /workspace/.coord/coord.py init`, 
 ### Claim next task atomically
 
 ```python
-agent = os.environ.get("STORMO_AGENT_NAME") or os.environ.get("HERDR_PANE_ID") or "agent"
+agent = os.environ.get("STORMO_AGENT_NAME") or os.environ.get("ROOST_PANE_ID") or "agent"
 def claim(con):
     con.execute(
         "INSERT INTO agents(name) VALUES(?) ON CONFLICT(name) DO UPDATE "
@@ -303,7 +303,7 @@ PY
 | `events [--limit N]` | Recent tasks by update time |
 
 Global options before the subcommand: `--db PATH`, `--agent NAME`. Environment: `COORD_DB`,
-`COORD_DIR`, `COORD_AGENT`, `STORMO_TEAM_ID`, `HERDR_PANE_ID`, `STORMO_AGENT_NAME`,
+`COORD_DIR`, `COORD_AGENT`, `STORMO_TEAM_ID`, `ROOST_PANE_ID`, `STORMO_AGENT_NAME`,
 `STORMO_MASTER_AGENT`.
 
 ## Helper source (`/workspace/.coord/coord.py`)
@@ -315,8 +315,8 @@ team wants a shared CLI. It is Python 3 stdlib only, tested with SQLite 3.40+ (`
 #!/usr/bin/env python3
 """Shared SQLite coordination CLI for multi-agent teams (Python stdlib only).
 
-DB path: --db or $COORD_DB, else /workspace/.coord/<STORMO_TEAM_ID|HERDR_PANE_ID|default>.db
-Agent name: --agent/--by/--from or $STORMO_AGENT_NAME, else $HERDR_PANE_ID, else "agent".
+DB path: --db or $COORD_DB, else /workspace/.coord/<STORMO_TEAM_ID|ROOST_PANE_ID|default>.db
+Agent name: --agent/--by/--from or $STORMO_AGENT_NAME, else $ROOST_PANE_ID, else "agent".
 Timestamps are UTC ISO-8601 strings and compare lexicographically.
 """
 import argparse
@@ -405,14 +405,14 @@ def default_db():
     if os.environ.get("COORD_DB"):
         return os.environ["COORD_DB"]
     base = os.environ.get("COORD_DIR", "/workspace/.coord")
-    scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("HERDR_PANE_ID") or "default"
+    scope = os.environ.get("STORMO_TEAM_ID") or os.environ.get("ROOST_PANE_ID") or "default"
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", scope)
     return os.path.join(base, safe + ".db")
 
 
 def default_agent():
     return (os.environ.get("COORD_AGENT") or os.environ.get("STORMO_AGENT_NAME")
-            or os.environ.get("HERDR_PANE_ID") or "agent")
+            or os.environ.get("ROOST_PANE_ID") or "agent")
 
 
 def connect(path):
@@ -742,7 +742,7 @@ def cmd_events(con, args):
 def build_parser():
     p = argparse.ArgumentParser(description="Shared SQLite coordination CLI")
     p.add_argument("--db", default=None, help="database path (else $COORD_DB or /workspace/.coord/<scope>.db)")
-    p.add_argument("--agent", default=None, help="agent name (else $STORMO_AGENT_NAME/$HERDR_PANE_ID)")
+    p.add_argument("--agent", default=None, help="agent name (else $STORMO_AGENT_NAME/$ROOST_PANE_ID)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)

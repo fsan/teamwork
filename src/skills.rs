@@ -8,7 +8,7 @@ pub struct SkillInfo {
     pub id: String,
     pub name: String,
     pub description: String,
-    /// Absolute path inside the shared skill directory (same path in app and herdr containers).
+    /// Absolute path inside the shared skill directory (same path in app and roost containers).
     pub path: String,
 }
 

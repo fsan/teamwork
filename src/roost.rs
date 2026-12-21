@@ -7,27 +7,27 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 #[derive(Debug, Clone)]
-pub struct HerdrError {
+pub struct RoostError {
     pub code: String,
     pub message: String,
 }
 
-impl std::fmt::Display for HerdrError {
+impl std::fmt::Display for RoostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
     }
 }
 
-impl std::error::Error for HerdrError {}
+impl std::error::Error for RoostError {}
 
 #[derive(Debug, Clone)]
-pub struct HerdrClient {
+pub struct RoostClient {
     socket_path: PathBuf,
     next_id: std::sync::Arc<AtomicU64>,
     timeout: Duration,
 }
 
-impl HerdrClient {
+impl RoostClient {
     pub fn new(socket_path: PathBuf) -> Self {
         Self {
             socket_path,
@@ -41,48 +41,48 @@ impl HerdrClient {
         format!("web:{}:{}", method, n)
     }
 
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value, HerdrError> {
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, RoostError> {
         match tokio::time::timeout(self.timeout, self.request_inner(method, params)).await {
             Ok(result) => result,
-            Err(_) => Err(HerdrError {
+            Err(_) => Err(RoostError {
                 code: "timeout".into(),
-                message: format!("herdr request {method} timed out"),
+                message: format!("roost request {method} timed out"),
             }),
         }
     }
 
-    async fn request_inner(&self, method: &str, params: Value) -> Result<Value, HerdrError> {
+    async fn request_inner(&self, method: &str, params: Value) -> Result<Value, RoostError> {
         let id = self.request_id(method);
         let line = serde_json::to_string(&json!({
             "id": id,
             "method": method,
             "params": params,
         }))
-        .map_err(|e| HerdrError {
+        .map_err(|e| RoostError {
             code: "encode_error".into(),
             message: e.to_string(),
         })?;
 
         let stream = UnixStream::connect(&self.socket_path)
             .await
-            .map_err(|e| HerdrError {
-                code: "herdr_unavailable".into(),
-                message: format!("cannot connect to herdr socket {}: {e}", self.socket_path.display()),
+            .map_err(|e| RoostError {
+                code: "roost_unavailable".into(),
+                message: format!("cannot connect to roost socket {}: {e}", self.socket_path.display()),
             })?;
         let (read_half, mut write_half) = stream.into_split();
         write_half
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| HerdrError {
-                code: "herdr_write_failed".into(),
+            .map_err(|e| RoostError {
+                code: "roost_write_failed".into(),
                 message: e.to_string(),
             })?;
-        write_half.write_all(b"\n").await.map_err(|e| HerdrError {
-            code: "herdr_write_failed".into(),
+        write_half.write_all(b"\n").await.map_err(|e| RoostError {
+            code: "roost_write_failed".into(),
             message: e.to_string(),
         })?;
-        write_half.flush().await.map_err(|e| HerdrError {
-            code: "herdr_write_failed".into(),
+        write_half.flush().await.map_err(|e| RoostError {
+            code: "roost_write_failed".into(),
             message: e.to_string(),
         })?;
 
@@ -90,14 +90,14 @@ impl HerdrClient {
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            let n = reader.read_until(b'\n', &mut buf).await.map_err(|e| HerdrError {
-                code: "herdr_read_failed".into(),
+            let n = reader.read_until(b'\n', &mut buf).await.map_err(|e| RoostError {
+                code: "roost_read_failed".into(),
                 message: e.to_string(),
             })?;
             if n == 0 {
-                return Err(HerdrError {
-                    code: "herdr_disconnected".into(),
-                    message: format!("herdr closed the connection during {method}"),
+                return Err(RoostError {
+                    code: "roost_disconnected".into(),
+                    message: format!("roost closed the connection during {method}"),
                 });
             }
             while matches!(buf.last(), Some(b'\n' | b'\r')) {
@@ -106,9 +106,9 @@ impl HerdrClient {
             if buf.is_empty() {
                 continue;
             }
-            let value: Value = serde_json::from_slice(&buf).map_err(|e| HerdrError {
-                code: "herdr_bad_json".into(),
-                message: format!("invalid JSON from herdr: {e}"),
+            let value: Value = serde_json::from_slice(&buf).map_err(|e| RoostError {
+                code: "roost_bad_json".into(),
+                message: format!("invalid JSON from roost: {e}"),
             })?;
             // Ordinary requests only receive a response for our id. Ignore
             // unrelated records if a server ever sends any.
@@ -128,7 +128,7 @@ impl HerdrClient {
         }
     }
 
-    pub async fn snapshot(&self) -> Result<Value, HerdrError> {
+    pub async fn snapshot(&self) -> Result<Value, RoostError> {
         let result = self.request("session.snapshot", json!({})).await?;
         Ok(result
             .get("snapshot")
@@ -136,7 +136,7 @@ impl HerdrClient {
             .unwrap_or_else(|| json!({})))
     }
 
-    pub async fn ping(&self) -> Result<Value, HerdrError> {
+    pub async fn ping(&self) -> Result<Value, RoostError> {
         self.request("ping", json!({})).await
     }
 
@@ -145,7 +145,7 @@ impl HerdrClient {
         cwd: &str,
         label: &str,
         env: Value,
-    ) -> Result<Value, HerdrError> {
+    ) -> Result<Value, RoostError> {
         self.request(
             "workspace.create",
             json!({
@@ -164,7 +164,7 @@ impl HerdrClient {
         cwd: &str,
         label: &str,
         env: Value,
-    ) -> Result<Value, HerdrError> {
+    ) -> Result<Value, RoostError> {
         self.request(
             "tab.create",
             json!({
@@ -184,7 +184,7 @@ impl HerdrClient {
         kind: &str,
         pane_id: &str,
         args: Vec<String>,
-    ) -> Result<Value, HerdrError> {
+    ) -> Result<Value, RoostError> {
         self.request(
             "agent.start",
             json!({
@@ -198,11 +198,11 @@ impl HerdrClient {
         .await
     }
 
-    pub async fn get_agent(&self, target: &str) -> Result<Value, HerdrError> {
+    pub async fn get_agent(&self, target: &str) -> Result<Value, RoostError> {
         self.request("agent.get", json!({ "target": target })).await
     }
 
-    pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<Value, HerdrError> {
+    pub async fn prompt_agent(&self, target: &str, text: &str) -> Result<Value, RoostError> {
         self.request(
             "agent.prompt",
             json!({
@@ -213,7 +213,7 @@ impl HerdrClient {
         .await
     }
 
-    pub async fn send_keys(&self, target: &str, keys: Vec<String>) -> Result<Value, HerdrError> {
+    pub async fn send_keys(&self, target: &str, keys: Vec<String>) -> Result<Value, RoostError> {
         self.request(
             "agent.send_keys",
             json!({
@@ -229,7 +229,7 @@ impl HerdrClient {
         target: &str,
         lines: u32,
         source: &str,
-    ) -> Result<Value, HerdrError> {
+    ) -> Result<Value, RoostError> {
         self.request(
             "agent.read",
             json!({
@@ -248,7 +248,7 @@ impl HerdrClient {
         pane_id: &str,
         lines: u32,
         source: &str,
-    ) -> Result<Value, HerdrError> {
+    ) -> Result<Value, RoostError> {
         self.request(
             "pane.read",
             json!({
@@ -262,11 +262,11 @@ impl HerdrClient {
         .await
     }
 
-    pub async fn close_tab(&self, tab_id: &str) -> Result<Value, HerdrError> {
+    pub async fn close_tab(&self, tab_id: &str) -> Result<Value, RoostError> {
         self.request("tab.close", json!({ "tab_id": tab_id })).await
     }
 
-    pub async fn close_workspace(&self, workspace_id: &str) -> Result<Value, HerdrError> {
+    pub async fn close_workspace(&self, workspace_id: &str) -> Result<Value, RoostError> {
         let result = self
             .request("workspace.close", json!({ "workspace_id": workspace_id }))
             .await;
@@ -282,11 +282,11 @@ impl HerdrClient {
         }
     }
 
-    pub async fn close_pane(&self, pane_id: &str) -> Result<Value, HerdrError> {
+    pub async fn close_pane(&self, pane_id: &str) -> Result<Value, RoostError> {
         self.request("pane.close", json!({ "pane_id": pane_id })).await
     }
 
-    pub async fn rename_tab(&self, tab_id: &str, label: &str) -> Result<Value, HerdrError> {
+    pub async fn rename_tab(&self, tab_id: &str, label: &str) -> Result<Value, RoostError> {
         self.request(
             "tab.rename",
             json!({ "tab_id": tab_id, "label": label }),
@@ -294,7 +294,7 @@ impl HerdrClient {
         .await
     }
 
-    pub async fn rename_agent(&self, target: &str, name: &str) -> Result<Value, HerdrError> {
+    pub async fn rename_agent(&self, target: &str, name: &str) -> Result<Value, RoostError> {
         self.request(
             "agent.rename",
             json!({ "target": target, "name": name }),
@@ -303,17 +303,17 @@ impl HerdrClient {
     }
 }
 
-fn error_from_value(err: &Value) -> HerdrError {
-    HerdrError {
+fn error_from_value(err: &Value) -> RoostError {
+    RoostError {
         code: err
             .get("code")
             .and_then(Value::as_str)
-            .unwrap_or("herdr_error")
+            .unwrap_or("roost_error")
             .to_string(),
         message: err
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("herdr request failed")
+            .unwrap_or("roost request failed")
             .to_string(),
     }
 }

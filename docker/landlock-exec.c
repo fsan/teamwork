@@ -89,7 +89,7 @@
 #define DEV_RIGHTS                                                          \
     (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE)
 
-#define STORMO_SANDBOX_VERSION "10"
+#define STORMO_SANDBOX_VERSION "11"
 
 // Build-time flag: Landlock is enabled by default; build with
 // STORMO_LANDLOCK_ENABLED=0 to disable Landlock everywhere (seccomp still
@@ -98,16 +98,16 @@
 #define STORMO_LANDLOCK_ENABLED 1
 #endif
 
-// Build-time flag: when 1 (default), automatically disable Landlock on macOS
-// Docker Desktop shared filesystems (FUSE/virtiofs/9p) or when the workspace
-// preflight fails, keeping the seccomp filter. Build with 0 to strictly
-// enforce Landlock everywhere. Only applies when Landlock is enabled.
+// Legacy build-time flag kept for compatibility. Auto-disable has been
+// removed: Landlock now fails closed (exit 126) if workspace preflight fails.
+// Set STORMO_SANDBOX_LANDLOCK=0 explicitly only to opt out.
 #ifndef STORMO_LANDLOCK_AUTO_DISABLE
-#define STORMO_LANDLOCK_AUTO_DISABLE 1
+#define STORMO_LANDLOCK_AUTO_DISABLE 0
 #endif
 
 static int verbose = 0;
 static FILE *diag_file = NULL;
+static int tmp_isolated = 0;
 
 static void log_rule(const char *mode, const char *path) {
     if (verbose) {
@@ -217,20 +217,10 @@ static int apply_landlock(const char *root, const char *agent_dir,
         return -1;
     }
 
-    // When the workspace root is a subdirectory, the launcher has already
-    // hidden sibling workspaces in a private mount namespace. Grant only
-    // read-only access to the workspace parent so directory traversal and
-    // `ls /workspace` work without giving write access to siblings (and as a
-    // fallback if the mount namespace could not be created).
-    if (strcmp(root, "/workspace") != 0) {
-        if (add_path_rule(ruleset_fd, "/workspace",
-                          LANDLOCK_ACCESS_FS_READ_FILE |
-                              LANDLOCK_ACCESS_FS_READ_DIR,
-                          1, "r-- (workspace parent)") != 0) {
-            close(ruleset_fd);
-            return -1;
-        }
-    }
+    // Do not grant access to the workspace parent: if mount-namespace
+    // isolation was unavailable, a read rule on /workspace would expose
+    // sibling agents' workspaces. The per-root rule above is sufficient to
+    // traverse and work inside this agent's own root.
 
     // Per-agent private Pi state (sessions, home, tmp, settings, extensions).
     if (agent_dir && *agent_dir) {
@@ -242,10 +232,10 @@ static int apply_landlock(const char *root, const char *agent_dir,
         }
     }
 
-    // Read-only access to this agent's runtime skill copy. Also expose the
-    // whole skill tree read-only so diagnostics like `ls /data/agent-skills`
-    // or inspecting a sibling skill copy work; execution remains limited to
-    // this agent's own skill dir (and only when skill tools are allowed).
+    // Read-only access to this agent's own runtime skill copy. The shared
+    // /data/agent-skills tree and sibling agents' copies are deliberately not
+    // exposed. Execution is limited to this agent's dir and only when skill
+    // tools are allowed.
     if (skill_dir && *skill_dir) {
         uint64_t skill_rights = READ_EXEC_RIGHTS;
         if (!skill_exec) {
@@ -256,13 +246,9 @@ static int apply_landlock(const char *root, const char *agent_dir,
             close(ruleset_fd);
             return -1;
         }
-        if (add_path_rule(ruleset_fd, "/data/agent-skills",
-                          LANDLOCK_ACCESS_FS_READ_FILE |
-                              LANDLOCK_ACCESS_FS_READ_DIR,
-                          1, "r-- (skill tree)") != 0) {
-            close(ruleset_fd);
-            return -1;
-        }
+        // Deliberately do not expose the shared /data/agent-skills tree:
+        // sibling agents' skill copies and blocked skill files must remain
+        // unreadable.
     }
 
     // Chat uploads live under the shared workspace root. Keep an explicit
@@ -288,24 +274,45 @@ static int apply_landlock(const char *root, const char *agent_dir,
         }
     }
 
-    // Read-only kernel/system views needed by common tools. Workspace files
-    // are still protected because Landlock checks the final inode as well.
-    static const char *const ro_dirs[] = {"/proc", "/sys"};
-    for (size_t i = 0; i < sizeof(ro_dirs) / sizeof(ro_dirs[0]); i++) {
-        if (add_path_rule(ruleset_fd, ro_dirs[i],
-                          LANDLOCK_ACCESS_FS_READ_FILE |
-                              LANDLOCK_ACCESS_FS_READ_DIR,
-                          1, "r--") != 0) {
+    // /proc exposes other agents' and Roost's environment, command lines,
+    // file descriptors, and status. Only expose harmless system-wide files.
+    static const char *const ro_proc_files[] = {
+        "/proc/cpuinfo", "/proc/meminfo", "/proc/stat", "/proc/loadavg",
+        "/proc/uptime", "/proc/version",
+    };
+    for (size_t i = 0; i < sizeof(ro_proc_files) / sizeof(ro_proc_files[0]);
+         i++) {
+        if (add_path_rule(ruleset_fd, ro_proc_files[i],
+                          LANDLOCK_ACCESS_FS_READ_FILE, 1, "r--") != 0) {
             close(ruleset_fd);
             return -1;
         }
     }
+    // Allow only this process's own /proc/<pid> entry (Node reads
+    // /proc/self/exe); sibling agents' /proc/<other-pid>/environ remains denied.
+    char self_proc[64];
+    snprintf(self_proc, sizeof(self_proc), "/proc/%d", (int)getpid());
+    if (add_path_rule(ruleset_fd, self_proc,
+                      LANDLOCK_ACCESS_FS_READ_FILE |
+                          LANDLOCK_ACCESS_FS_READ_DIR,
+                      1, "r-- (self proc)") != 0) {
+        close(ruleset_fd);
+        return -1;
+    }
+    if (add_path_rule(ruleset_fd, "/sys",
+                      LANDLOCK_ACCESS_FS_READ_FILE |
+                          LANDLOCK_ACCESS_FS_READ_DIR,
+                      1, "r--") != 0) {
+        close(ruleset_fd);
+        return -1;
+    }
 
-    // Many CLI tools hard-code /tmp instead of honoring TMPDIR; keep it
-    // writable so builds and helpers do not fail with EACCES.
-    if (add_path_rule(ruleset_fd, "/tmp",
+    // Only grant /tmp access when it is a private per-agent tmpfs mounted by
+    // isolate_sandbox_mounts(). Otherwise tools must use their agent TMPDIR.
+    if (tmp_isolated &&
+        add_path_rule(ruleset_fd, "/tmp",
                       write_dir | LANDLOCK_ACCESS_FS_EXECUTE, 1, "rwx (tmp)") !=
-        0) {
+            0) {
         close(ruleset_fd);
         return -1;
     }
@@ -422,20 +429,45 @@ static int mkdir_workspace_path(const char *path) {
 // path-beneath rules are unreliable. Requires CAP_SYS_ADMIN in the roost
 // container; failures are logged and non-fatal so older deployments can still
 // start agents (Landlock remains the fallback on native filesystems).
-static int isolate_workspace_mount(const char *root, const char *upload_dir,
-                                   const char *cwd, int *isolated) {
+static int isolate_sandbox_mounts(const char *root, const char *upload_dir,
+                                  const char *cwd, int *isolated) {
     *isolated = 0;
-    if (!path_is_strict_workspace_child(root)) {
-        return 0;
-    }
+    tmp_isolated = 0;
+    int workspace_child = path_is_strict_workspace_child(root);
     if (unshare(CLONE_NEWNS) != 0) {
         if (diag_file) {
-            fprintf(diag_file, "workspace_isolation=mountns_unavailable:%s\n",
+            fprintf(diag_file, "sandbox_mounts=unavailable:%s\n",
                     strerror(errno));
         }
         if (verbose) {
             fprintf(stderr, "[stormo-sandbox] mountns unavailable: %s\n",
                     strerror(errno));
+        }
+        return 0;
+    }
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        if (diag_file) {
+            fprintf(diag_file, "sandbox_mounts=private_propagation_failed:%s\n",
+                    strerror(errno));
+        }
+        return 0;
+    }
+    // Per-agent private /tmp: prevents cross-agent secret/script exchange via
+    // shared /tmp and removes execute from the shared temp directory.
+    if (mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+              "mode=1777,size=536870912") != 0) {
+        if (diag_file) {
+            fprintf(diag_file, "sandbox_mounts=tmpfs_tmp_failed:%s\n",
+                    strerror(errno));
+        }
+        return 0;
+    }
+    tmp_isolated = 1;
+    if (!workspace_child) {
+        // The agent's workspace root is /workspace itself; there are no
+        // sibling workspaces to hide, but /tmp is still private.
+        if (diag_file) {
+            fprintf(diag_file, "workspace_isolation=not_needed\n");
         }
         return 0;
     }
@@ -445,9 +477,6 @@ static int isolate_workspace_mount(const char *root, const char *upload_dir,
     char *staging_dir = mkdtemp(staging);
     if (!staging_dir) {
         goto fail_no_staging;
-    }
-    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
-        goto fail;
     }
     if (mount("/workspace", staging_dir, NULL, MS_BIND | MS_REC, NULL) != 0) {
         goto fail;
@@ -460,7 +489,9 @@ static int isolate_workspace_mount(const char *root, const char *upload_dir,
     if (stat(src_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
         goto fail;
     }
-    if (mount("tmpfs", "/workspace", "tmpfs", 0, "mode=0755") != 0) {
+    if (mount("tmpfs", "/workspace", "tmpfs",
+              MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0755,size=268435456") !=
+        0) {
         goto fail;
     }
     tmpfs_mounted = 1;
@@ -531,7 +562,8 @@ fail_no_staging:
 
 static int probe_workspace_access(const char *cwd, int log_results) {
     int ok = 1;
-    int fd = open("/workspace", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const char *probe_dir = (cwd && *cwd) ? cwd : "/workspace";
+    int fd = open(probe_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
         close(fd);
         if (log_results && diag_file) {
@@ -544,16 +576,18 @@ static int probe_workspace_access(const char *cwd, int log_results) {
                     strerror(errno));
         }
     }
-    fd = open("/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd >= 0) {
-        close(fd);
-        if (log_results && diag_file) {
-            fprintf(diag_file, "selftest tmp_read=ok\n");
-        }
-    } else {
-        ok = 0;
-        if (log_results && diag_file) {
-            fprintf(diag_file, "selftest tmp_read=error:%s\n", strerror(errno));
+    if (tmp_isolated) {
+        fd = open("/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) {
+            close(fd);
+            if (log_results && diag_file) {
+                fprintf(diag_file, "selftest tmp_read=ok\n");
+            }
+        } else {
+            ok = 0;
+            if (log_results && diag_file) {
+                fprintf(diag_file, "selftest tmp_read=error:%s\n", strerror(errno));
+            }
         }
     }
     if (cwd && *cwd) {
@@ -576,21 +610,23 @@ static int probe_workspace_access(const char *cwd, int log_results) {
                         strerror(errno));
             }
         }
-        char tprobe[128];
-        snprintf(tprobe, sizeof(tprobe), "/tmp/.stormo-sandbox-probe-%d",
-                 (int)getpid());
-        pfd = open(tprobe, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-        if (pfd >= 0) {
-            close(pfd);
-            unlink(tprobe);
-            if (log_results && diag_file) {
-                fprintf(diag_file, "selftest tmp_write=ok\n");
-            }
-        } else {
-            ok = 0;
-            if (log_results && diag_file) {
-                fprintf(diag_file, "selftest tmp_write=error:%s\n",
-                        strerror(errno));
+        if (tmp_isolated) {
+            char tprobe[128];
+            snprintf(tprobe, sizeof(tprobe), "/tmp/.stormo-sandbox-probe-%d",
+                     (int)getpid());
+            pfd = open(tprobe, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            if (pfd >= 0) {
+                close(pfd);
+                unlink(tprobe);
+                if (log_results && diag_file) {
+                    fprintf(diag_file, "selftest tmp_write=ok\n");
+                }
+            } else {
+                ok = 0;
+                if (log_results && diag_file) {
+                    fprintf(diag_file, "selftest tmp_write=error:%s\n",
+                            strerror(errno));
+                }
             }
         }
     }
@@ -599,8 +635,8 @@ static int probe_workspace_access(const char *cwd, int log_results) {
 
 /// Test the Landlock policy in a throwaway child before restricting the real
 /// Pi process. Some container filesystems/bind-mount setups reject rules on
-/// /workspace even though landlock_add_rule succeeds; if that happens we fall
-/// back to running without Landlock rather than wedging every agent.
+/// /workspace even though landlock_add_rule succeeds; if that happens we fail
+/// closed (exit 126) unless the operator explicitly sets STORMO_SANDBOX_LANDLOCK=0.
 static int landlock_preflight(const char *root, const char *agent_dir,
                               const char *skill_dir, int skill_exec,
                               const char *upload_dir, const char *cwd) {
@@ -945,16 +981,21 @@ int main(int argc, char **argv) {
     }
 
     int workspace_isolated = 0;
-    isolate_workspace_mount(boundary_root, upload_dir, current_cwd,
-                            &workspace_isolated);
+    isolate_sandbox_mounts(boundary_root, upload_dir, current_cwd,
+                           &workspace_isolated);
     if (boundary_root != root) {
         setenv("STORMO_SANDBOX_ROOT", boundary_root, 1);
     }
+    // isolate_sandbox_mounts may have chdir'd into the isolated root; use the
+    // effective cwd for preflight and diagnostics, not the pre-isolation path.
+    char effective_cwd[4096];
+    const char *effective_cwd_ptr =
+        getcwd(effective_cwd, sizeof(effective_cwd)) ? effective_cwd
+                                                     : current_cwd;
 
     int use_landlock = STORMO_LANDLOCK_ENABLED ? 1 : 0;
     int force_landlock = 0;
     const char *landlock_env = getenv("STORMO_SANDBOX_LANDLOCK");
-    (void)shared_workspace_fs;
     if (landlock_env && strcmp(landlock_env, "0") == 0) {
         use_landlock = 0;
         if (diag_file) {
@@ -968,32 +1009,12 @@ int main(int argc, char **argv) {
         if (diag_file) {
             fprintf(diag_file, "landlock=disabled_by_default\n");
         }
-    } else {
-#if STORMO_LANDLOCK_AUTO_DISABLE
-        if (STORMO_LANDLOCK_AUTO_DISABLE && shared_workspace_fs &&
-            !force_landlock) {
-            use_landlock = 0;
-            if (diag_file) {
-                fprintf(diag_file, "landlock=disabled_shared_workspace_fs\n");
-            }
-        } else if (STORMO_LANDLOCK_AUTO_DISABLE && !force_landlock &&
-                   !landlock_preflight(boundary_root, agent_dir, skill_dir,
-                                       skill_exec, upload_dir, current_cwd)) {
-            // Some bind-mount/container setups reject rules on /workspace even
-            // though add_rule succeeded. Prefer a working workspace over a
-            // filesystem sandbox that blocks every command.
-            use_landlock = 0;
-            if (diag_file) {
-                fprintf(diag_file, "landlock=disabled_preflight_failed\n");
-            }
-        }
-#endif
     }
+    (void)shared_workspace_fs;
     if (use_landlock) {
-        if (STORMO_LANDLOCK_ENABLED && !STORMO_LANDLOCK_AUTO_DISABLE &&
-            !force_landlock &&
+        if (!force_landlock &&
             !landlock_preflight(boundary_root, agent_dir, skill_dir,
-                                skill_exec, upload_dir, current_cwd)) {
+                                skill_exec, upload_dir, effective_cwd_ptr)) {
             if (diag_file) {
                 fprintf(diag_file, "landlock=strict_preflight_failed\n");
                 fclose(diag_file);
@@ -1001,8 +1022,8 @@ int main(int argc, char **argv) {
             }
             fprintf(stderr,
                     "[stormo-sandbox] Landlock workspace preflight failed; "
-                    "built with STORMO_LANDLOCK_AUTO_DISABLE=0, refusing to "
-                    "start without the sandbox.\n");
+                    "refusing to start without the filesystem sandbox. "
+                    "Set STORMO_SANDBOX_LANDLOCK=0 explicitly to override.\n");
             return 126;
         }
         if (apply_landlock(boundary_root, agent_dir, skill_dir, skill_exec,
@@ -1017,7 +1038,7 @@ int main(int argc, char **argv) {
             fprintf(diag_file, "landlock=applied\n");
         }
     }
-    log_selftest(current_cwd);
+    log_selftest(effective_cwd_ptr);
     if (diag_file) {
         fclose(diag_file);
         diag_file = NULL;

@@ -111,6 +111,11 @@ fn copy_file_if_exists(src: &Path, dst: &Path, overwrite: bool) -> Result<(), St
     let bytes = fs::read(src).map_err(|e| format!("cannot read '{}': {e}", src.display()))?;
     fs::write(dst, bytes)
         .map_err(|e| format!("cannot write '{}': {e}", dst.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 
@@ -145,9 +150,24 @@ pub fn prepare_agent(cfg: &Config, agent_name: &str, root: &str) -> Result<Agent
     let pi_dir = agent_pi_dir(cfg, agent_name);
     let home_dir = pi_dir.join("home");
     let tmp_dir = pi_dir.join("tmp");
-    for dir in [&pi_dir, &home_dir, &tmp_dir, &pi_dir.join("sessions"), &pi_dir.join("extensions")] {
+    for dir in [
+        &pi_dir,
+        &home_dir,
+        &tmp_dir,
+        &pi_dir.join("sessions"),
+        &pi_dir.join("extensions"),
+        &pi_dir.join(".config"),
+        &pi_dir.join(".cache"),
+        &pi_dir.join(".local/state"),
+        &pi_dir.join(".local/share"),
+    ] {
         fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create agent state '{}': {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
     }
     let shared = &cfg.pi_agent_dir;
     copy_file_if_exists(&shared.join("models.json"), &pi_dir.join("models.json"), true)?;
@@ -161,6 +181,11 @@ pub fn prepare_agent(cfg: &Config, agent_name: &str, root: &str) -> Result<Agent
             upload.display()
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&upload, fs::Permissions::from_mode(0o700));
+    }
 
     Ok(AgentSandbox {
         root: root.to_string(),
@@ -182,6 +207,10 @@ impl AgentSandbox {
             ("PI_CODING_AGENT_DIR", self.pi_dir.clone()),
             ("HOME", self.home_dir.clone()),
             ("TMPDIR", self.tmp_dir.clone()),
+            ("XDG_CONFIG_HOME", format!("{}/.config", self.pi_dir)),
+            ("XDG_CACHE_HOME", format!("{}/.cache", self.pi_dir)),
+            ("XDG_STATE_HOME", format!("{}/.local/state", self.pi_dir)),
+            ("XDG_DATA_HOME", format!("{}/.local/share", self.pi_dir)),
             ("STORMO_AGENT_NAME", agent_name.to_string()),
             (
                 "STORMO_SANDBOX",
@@ -211,6 +240,11 @@ pub fn sync_models_to_agents(cfg: &Config, store: &Store) {
         }
         let tmp = dir.join("models.json.tmp");
         if fs::write(&tmp, &text).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
             let _ = fs::rename(&tmp, dir.join("models.json"));
         }
     }

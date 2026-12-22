@@ -773,9 +773,34 @@ pub fn resolve_session_path(
     session_id: Option<&str>,
 ) -> Option<PathBuf> {
     if let Some(path) = reported_path.filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(path));
+        // Roost reports an absolute path supplied by the agent extension. Never
+        // trust it directly: the canonical path must be a .jsonl file inside
+        // this agent's own Pi state directory (symlinks are resolved first).
+        if let (Ok(base), Ok(candidate)) = (
+            std::fs::canonicalize(agent_dir),
+            std::fs::canonicalize(path),
+        ) {
+            if candidate != base
+                && candidate.starts_with(&base)
+                && candidate.is_file()
+                && candidate
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                    .unwrap_or(false)
+            {
+                return Some(candidate);
+            }
+        }
     }
-    let id = session_id.filter(|s| !s.is_empty())?;
+    let id = session_id.filter(|s| {
+        !s.is_empty()
+            && s.len() <= 160
+            && !s.chars().any(|c| c.is_control())
+            && !s.contains('/')
+            && !s.contains('\\')
+            && !s.contains("..")
+    })?;
     let sessions_dir = agent_dir.join("sessions");
     find_by_session_id(&sessions_dir, id)
 }

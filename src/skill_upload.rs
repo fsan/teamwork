@@ -251,6 +251,8 @@ pub fn store_uploaded_skills(
         }
         support_paths.sort();
 
+        let planned_folders: HashSet<String> =
+            plans.iter().map(|(_, folder, ..)| folder.clone()).collect();
         let upload_id = if save {
             String::new()
         } else {
@@ -293,18 +295,24 @@ pub fn store_uploaded_skills(
             session_dir.join(&upload_id)
         };
         for support in support_paths {
-            let Some(name) = support.file_name() else {
+            let Some(name) = support.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            // In the shared library, never overwrite or delete an existing
+            // top-level entry (or race with a symlink) just because an archive
+            // labels it as a support file. Session uploads live in a fresh
+            // per-upload directory and cannot collide with library entries.
             let dest = support_dest_root.join(name);
-            if dest.exists() {
-                if dest.is_dir() {
-                    fs::remove_dir_all(&dest)
-                        .map_err(|e| format!("cannot replace existing support dir '{}': {e}", dest.display()))?;
-                } else {
-                    fs::remove_file(&dest)
-                        .map_err(|e| format!("cannot replace existing support file '{}': {e}", dest.display()))?;
+            if save {
+                let top_level = library_dir.join(name);
+                if planned_folders.contains(name)
+                    || fs::symlink_metadata(&top_level).is_ok()
+                    || fs::symlink_metadata(&dest).is_ok()
+                {
+                    continue;
                 }
+            } else if fs::symlink_metadata(&dest).is_ok() {
+                return Err(format!("support path already exists: {}", dest.display()));
             }
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)
@@ -604,6 +612,37 @@ mod tests {
             );
         }
         prepared.disarm();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_does_not_overwrite_existing_library_support_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "stormo-skill-support-safety-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let library = root.join("library");
+        let session = root.join("session");
+        fs::create_dir_all(library.join("victim")).unwrap();
+        fs::write(library.join("victim/keep.txt"), "keep").unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (path, contents) in [
+                ("bundle/alpha/SKILL.md", "---\nname: alpha\ndescription: Alpha skill\n---\n\n# Alpha\n"),
+                ("bundle/victim/pwn.txt", "owned"),
+            ] {
+                writer.start_file(path, options).unwrap();
+                writer.write_all(contents.as_bytes()).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        store_uploaded_skills(&library, &session, &bytes, "bundle.zip", true).unwrap();
+        assert_eq!(fs::read_to_string(library.join("victim/keep.txt")).unwrap(), "keep");
+        assert!(!library.join("victim/pwn.txt").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -275,6 +275,30 @@ pub enum AgentSub {
 
 struct Client {
     socket: PathBuf,
+    auth_token: String,
+}
+
+fn resolve_auth_token(socket: &std::path::Path) -> String {
+    if let Ok(token) = std::env::var("ROOST_AUTH_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            return token.to_string();
+        }
+    }
+    let path = std::env::var("ROOST_AUTH_TOKEN_FILE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            socket
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("/run/roost"))
+                .join("roost.token")
+        });
+    std::fs::read_to_string(path)
+        .map(|token| token.trim().to_string())
+        .unwrap_or_default()
 }
 
 impl Client {
@@ -292,7 +316,7 @@ impl Client {
             )
         })?;
         let id = format!("cli:{}:{}", method, NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        let request = json!({ "id": id, "method": method, "params": params });
+        let request = json!({ "id": id, "method": method, "params": params, "auth": self.auth_token });
         let line = serde_json::to_string(&request)
             .map_err(|err| CliError::new("encode_error", err.to_string()))?;
         stream
@@ -368,7 +392,11 @@ fn resolve_state_dir(args: &ServerArgs) -> PathBuf {
 
 pub fn run(cli: Cli) -> Result<Option<Value>, CliError> {
     let socket = resolve_socket(&cli);
-    let client = Client { socket: socket.clone() };
+    let auth_token = resolve_auth_token(&socket);
+    let client = Client {
+        socket: socket.clone(),
+        auth_token,
+    };
     match cli.command {
         Commands::Server(args) => match args.command {
             Some(ServerSub::Stop) => {

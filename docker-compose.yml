@@ -16,6 +16,16 @@ services:
       - agentnet
       - egressnet
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3)"]
       interval: 5s
@@ -30,6 +40,7 @@ services:
       PORT: "18999"
       UPSTREAM_URL: ${LLM_UPSTREAM_URL:-http://host.docker.internal:11434}
       ROUTES_FILE: /data/relay/routes.json
+      RELAY_TOKEN_FILE: /data/relay/relay.token
     extra_hosts:
       - "docker-host:host-gateway"
     volumes:
@@ -38,6 +49,16 @@ services:
       - agentnet
       - egressnet
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
 
   roost:
     build:
@@ -46,7 +67,7 @@ services:
       args:
         PI_VERSION: ${PI_VERSION:-1.10.0}
         STORMO_LANDLOCK_ENABLED: ${STORMO_LANDLOCK_ENABLED:-1}
-        STORMO_LANDLOCK_AUTO_DISABLE: ${STORMO_LANDLOCK_AUTO_DISABLE:-1}
+        STORMO_LANDLOCK_AUTO_DISABLE: ${STORMO_LANDLOCK_AUTO_DISABLE:-0}
     depends_on:
       egress-proxy:
         condition: service_healthy
@@ -62,19 +83,10 @@ services:
       LLM_MODEL: ${LLM_MODEL:-deepseek-v4.1-flash:1214-cloud}
       LLM_API: ${LLM_API:-openai-completions}
       LLM_BASE_URL: ${LLM_BASE_URL:-http://model-relay:18999/v1}
-      LLM_API_KEY: ${LLM_API_KEY:-ollama}
       LLM_CONTEXT_WINDOW: ${LLM_CONTEXT_WINDOW:-262144}
       LLM_SUPPORTS_IMAGES: ${LLM_SUPPORTS_IMAGES:-1}
       LLM_COMPAT_NO_DEVELOPER_ROLE: ${LLM_COMPAT_NO_DEVELOPER_ROLE:-1}
       LLM_COMPAT_NO_REASONING_EFFORT: ${LLM_COMPAT_NO_REASONING_EFFORT:-1}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      AWS_REGION: ${AWS_REGION:-}
-      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
-      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
-      AWS_BEARER_TOKEN_BEDROCK: ${AWS_BEARER_TOKEN_BEDROCK:-}
-      AWS_PROFILE: ${AWS_PROFILE:-}
       PI_SKIP_VERSION_CHECK: "1"
       PI_OFFLINE: "1"
       NODE_USE_ENV_PROXY: "1"
@@ -93,6 +105,23 @@ services:
     # mount/unshare via seccomp before exec'ing Pi.
     cap_add:
       - SYS_ADMIN
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=512m
+      - /root:rw,nosuid,nodev,size=64m
+    mem_limit: 4g
+    cpus: 4.0
+    pids_limit: 2048
     networks:
       - agentnet
     restart: unless-stopped
@@ -146,6 +175,7 @@ services:
       EGRESS_PROXY_PORT: "8888"
       DEFAULT_NETWORK_POLICY: ${DEFAULT_NETWORK_POLICY:-allowlist}
       NETWORK_BACKEND: ${NETWORK_BACKEND:-egress-proxy}
+      STORMO_ALLOWED_HOSTS: ${STORMO_ALLOWED_HOSTS:-localhost,127.0.0.1,::1,app}
       RUST_LOG: ${RUST_LOG:-stormo=info}
     ports:
       - "${PORT:-3000}:3000"
@@ -166,6 +196,20 @@ services:
       - frontend
       - agentnet
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=512m
+    cap_add:
+      - DAC_OVERRIDE
+      - FOWNER
+      - CHOWN
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 512
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
       interval: 5s

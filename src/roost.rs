@@ -23,14 +23,54 @@ impl std::error::Error for RoostError {}
 #[derive(Debug, Clone)]
 pub struct RoostClient {
     socket_path: PathBuf,
+    auth_token: String,
     next_id: std::sync::Arc<AtomicU64>,
     timeout: Duration,
 }
 
+fn roost_token_path(socket_path: &std::path::Path) -> PathBuf {
+    socket_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/run/roost"))
+        .join("roost.token")
+}
+
+fn load_or_create_roost_token(socket_path: &std::path::Path) -> String {
+    if let Ok(token) = std::env::var("ROOST_AUTH_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            return token.to_string();
+        }
+    }
+    let path = roost_token_path(socket_path);
+    if let Ok(token) = std::fs::read_to_string(&path) {
+        let token = token.trim();
+        if !token.is_empty() {
+            return token.to_string();
+        }
+    }
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("token.tmp");
+    if std::fs::write(&tmp, &token).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    token
+}
+
 impl RoostClient {
     pub fn new(socket_path: PathBuf) -> Self {
+        let auth_token = load_or_create_roost_token(&socket_path);
         Self {
             socket_path,
+            auth_token,
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
             timeout: Duration::from_secs(35),
         }
@@ -57,6 +97,7 @@ impl RoostClient {
             "id": id,
             "method": method,
             "params": params,
+            "auth": self.auth_token,
         }))
         .map_err(|e| RoostError {
             code: "encode_error".into(),
@@ -145,6 +186,7 @@ impl RoostClient {
         cwd: &str,
         label: &str,
         env: Value,
+        agent_token: &str,
     ) -> Result<Value, RoostError> {
         self.request(
             "workspace.create",
@@ -153,6 +195,7 @@ impl RoostClient {
                 "label": label,
                 "focus": false,
                 "env": env,
+                "agent_token": agent_token,
             }),
         )
         .await
@@ -164,6 +207,7 @@ impl RoostClient {
         cwd: &str,
         label: &str,
         env: Value,
+        agent_token: &str,
     ) -> Result<Value, RoostError> {
         self.request(
             "tab.create",
@@ -173,6 +217,7 @@ impl RoostClient {
                 "label": label,
                 "focus": false,
                 "env": env,
+                "agent_token": agent_token,
             }),
         )
         .await

@@ -3,7 +3,7 @@ pub mod terminal;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -60,6 +60,10 @@ pub struct Pane {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub agent: Option<AgentState>,
+    /// Per-pane capability token that lets the agent's Pi extension report its
+    /// own status to Roost without granting full control of the control socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
     #[serde(skip)]
     pub runtime: Option<Arc<PaneRuntime>>,
 }
@@ -424,6 +428,17 @@ fn reconcile_all(data: &mut PersistedState, now: u64) -> bool {
     changed
 }
 
+fn parse_agent_token(params: &Value) -> Option<String> {
+    get_str(params, "agent_token")
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 128
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        .map(str::to_string)
+}
+
 fn parse_env(value: Option<&Value>) -> Result<BTreeMap<String, String>, RpcError> {
     let mut out = BTreeMap::new();
     let Some(value) = value else {
@@ -451,7 +466,10 @@ fn parse_env(value: Option<&Value>) -> Result<BTreeMap<String, String>, RpcError
                 format!("environment variable {key} must be a string"),
             ));
         };
-        if val.chars().any(char::is_control) && !val.contains('\n') && !val.contains('\t') {
+        if val
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
             return Err(RpcError::new(
                 "invalid_env",
                 format!("environment variable {key} contains control characters"),
@@ -1069,6 +1087,7 @@ fn read_pane_value(
 fn handle_workspace_create(state: &mut State, params: &Value) -> Result<Value, RpcError> {
     let cwd = resolve_cwd(params.get("cwd"), None)?;
     let env = parse_env(params.get("env"))?;
+    let agent_token = parse_agent_token(params);
     let focus = get_bool(params, "focus").unwrap_or(true);
     let label = sanitize_label(get_str(params, "label"), || default_label_for_cwd(&cwd));
     let ws_num = state.data.next_workspace.max(1);
@@ -1087,6 +1106,7 @@ fn handle_workspace_create(state: &mut State, params: &Value) -> Result<Value, R
         title: None,
         env,
         agent: None,
+        agent_token,
         runtime: Some(runtime),
     };
     let tab = Tab {
@@ -1126,6 +1146,7 @@ fn handle_tab_create(state: &mut State, params: &Value) -> Result<Value, RpcErro
             format!("workspace {workspace_id} not found"),
         )
     })?;
+    let agent_token = parse_agent_token(params);
     let fallback_cwd = state.data.workspaces[wi]
         .tabs
         .first()
@@ -1150,6 +1171,7 @@ fn handle_tab_create(state: &mut State, params: &Value) -> Result<Value, RpcErro
         title: None,
         env,
         agent: None,
+        agent_token,
         runtime: Some(runtime),
     };
     let tab = Tab {
@@ -1441,6 +1463,7 @@ fn handle_pane_split(state: &mut State, params: &Value) -> Result<Value, RpcErro
         .clone();
     let cwd = resolve_cwd(params.get("cwd"), Some(&parent_cwd))?;
     let env = parse_env(params.get("env"))?;
+    let agent_token = parse_agent_token(params);
     let focus = get_bool(params, "focus").unwrap_or(true);
     let ws_num = state.data.workspaces[wi].num;
     let tab_num = state.data.workspaces[wi].tabs[ti].num;
@@ -1456,6 +1479,7 @@ fn handle_pane_split(state: &mut State, params: &Value) -> Result<Value, RpcErro
         title: None,
         env,
         agent: None,
+        agent_token,
         runtime: Some(runtime),
     };
     let ws = &mut state.data.workspaces[wi];
@@ -2303,6 +2327,127 @@ fn wait_for_output(shared: &Shared, params: Value) -> Result<Value, RpcError> {
 
 pub type Shared = Arc<Mutex<State>>;
 
+const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+
+fn token_matches(supplied: &str, expected: &str) -> bool {
+    if supplied.is_empty() || expected.is_empty() {
+        return false;
+    }
+    let a = supplied.as_bytes();
+    let b = expected.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        diff |= (av ^ bv) as usize;
+    }
+    diff == 0
+}
+
+fn admin_token_path(socket_path: &Path) -> PathBuf {
+    if let Ok(path) = std::env::var("ROOST_AUTH_TOKEN_FILE") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path.trim());
+        }
+    }
+    socket_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/run/roost"))
+        .join("roost.token")
+}
+
+fn load_admin_token(socket_path: &Path) -> Option<String> {
+    if let Ok(token) = std::env::var("ROOST_AUTH_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    let token = fs::read_to_string(admin_token_path(socket_path)).ok()?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn restricted_agent_method(method: &str) -> bool {
+    matches!(
+        method,
+        "pane.report_agent" | "pane.report_agent_session" | "pane.report_metadata"
+    )
+}
+
+/// Admin clients (the Stormo app and local CLI with token file access) may call
+/// any RPC. Agents may only report status for the pane whose per-pane token
+/// they hold, which prevents the sandboxed Pi extension from controlling other
+/// panes, creating workspaces, or stopping the server.
+fn authorize_connection_request(
+    shared: &Shared,
+    socket_path: &Path,
+    supplied: &str,
+    method: &str,
+    params: &Value,
+) -> bool {
+    if let Some(admin) = load_admin_token(socket_path) {
+        if token_matches(supplied, &admin) {
+            return true;
+        }
+    }
+    if !restricted_agent_method(method) || supplied.is_empty() {
+        return false;
+    }
+    let Some(pane_id) = params.get("pane_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(loc) = locate_pane(&state.data, pane_id) else {
+        return false;
+    };
+    let expected = state.data.workspaces[loc.0].tabs[loc.1].panes[loc.2]
+        .agent_token
+        .as_deref()
+        .unwrap_or("");
+    token_matches(supplied, expected)
+}
+
+fn read_limited_line(reader: &mut BufReader<UnixStream>, max: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::BufRead;
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(out));
+        }
+        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            if out.len() + pos > max {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "request too large",
+                ));
+            }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(out));
+        }
+        if out.len() + buf.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request too large",
+            ));
+        }
+        let n = buf.len();
+        out.extend_from_slice(buf);
+        reader.consume(n);
+    }
+}
+
 pub fn handle_request(shared: &Shared, method: &str, params: Value) -> Result<Value, RpcError> {
     match method {
         "agent.wait" => wait_agent(shared, params),
@@ -2314,14 +2459,29 @@ pub fn handle_request(shared: &Shared, method: &str, params: Value) -> Result<Va
     }
 }
 
-fn handle_connection(shared: Shared, stream: UnixStream) {
+fn handle_connection(shared: Shared, stream: UnixStream, socket_path: PathBuf) {
+    // Prevent local clients from holding connections open indefinitely and
+    // exhausting the connection cap / blocking legitimate admin RPCs.
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
     let Ok(read_stream) = stream.try_clone() else {
         return;
     };
     let mut writer = stream;
-    let reader = BufReader::new(read_stream);
-    for line in reader.lines() {
-        let Ok(line) = line else {
+    let mut reader = BufReader::new(read_stream);
+    loop {
+        let line = match read_limited_line(&mut reader, MAX_RPC_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(_) => break,
+        };
+        let Ok(line) = String::from_utf8(line) else {
+            let response = json!({
+                "id": Value::Null,
+                "error": { "code": "invalid_request", "message": "request is not valid UTF-8" },
+            });
+            let _ = writeln!(writer, "{response}");
+            let _ = writer.flush();
             break;
         };
         let trimmed = line.trim();
@@ -2347,11 +2507,28 @@ fn handle_connection(shared: Shared, stream: UnixStream) {
             .unwrap_or("")
             .to_string();
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        let supplied_auth = request
+            .get("auth")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let response = if method.is_empty() {
             json!({
                 "id": id,
                 "error": { "code": "invalid_request", "message": "missing method" },
             })
+        } else if !authorize_connection_request(
+            &shared,
+            &socket_path,
+            supplied_auth,
+            &method,
+            &params,
+        ) {
+            let _ = writeln!(writer, "{response}", response = json!({
+                "id": id,
+                "error": { "code": "unauthorized", "message": "Roost authentication failed: missing or invalid token" },
+            }));
+            let _ = writer.flush();
+            break;
         } else {
             match handle_request(&shared, &method, params) {
                 Ok(result) => json!({ "id": id, "result": result }),
@@ -2375,6 +2552,7 @@ fn handle_connection(shared: Shared, stream: UnixStream) {
 
 pub fn run_server(socket_path: &Path, state_dir: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fs::create_dir_all(state_dir)
         .with_context(|| format!("cannot create state directory {}", state_dir.display()))?;
@@ -2400,13 +2578,26 @@ pub fn run_server(socket_path: &Path, state_dir: &Path) -> anyhow::Result<()> {
     state.save();
 
     let shared: Shared = Arc::new(Mutex::new(state));
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let socket_path_owned = socket_path.to_path_buf();
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                let count = active_connections.fetch_add(1, Ordering::SeqCst);
+                if count >= MAX_CONNECTIONS {
+                    active_connections.fetch_sub(1, Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
                 let shared = Arc::clone(&shared);
+                let conn_count = Arc::clone(&active_connections);
+                let token_socket = socket_path_owned.clone();
                 let _ = thread::Builder::new()
                     .name("roost-conn".into())
-                    .spawn(move || handle_connection(shared, stream));
+                    .spawn(move || {
+                        handle_connection(shared, stream, token_socket);
+                        conn_count.fetch_sub(1, Ordering::SeqCst);
+                    });
             }
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::Interrupted {

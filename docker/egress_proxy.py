@@ -7,6 +7,8 @@ proxy token in HTTP_PROXY/HTTPS_PROXY. The proxy enforces `none`, `allowlist`, o
 """
 import base64
 import fnmatch
+import hashlib
+import ipaddress
 import json
 import os
 import select
@@ -58,6 +60,60 @@ def normalize_host(value):
     return host
 
 
+def token_id(token):
+    if not token:
+        return ""
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()[:12]
+
+
+def split_endpoint(entry):
+    """Return (host_pattern, port) for a host:port policy entry, or (None, None)."""
+    value = str(entry or "").strip().lower()
+    if not value:
+        return None, None
+    if "://" in value:
+        try:
+            parsed = urllib.parse.urlsplit(value)
+            host = normalize_host(parsed.hostname or "")
+            port = parsed.port
+        except Exception:
+            return None, None
+        return (host, port) if host and port else (None, None)
+    if "/" in value:
+        value = value.split("/", 1)[0]
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None, None
+        host = value[1:end]
+        rest = value[end + 1 :]
+        if not rest.startswith(":") or not rest[1:].isdigit():
+            return None, None
+        return host, int(rest[1:])
+    if ":" not in value:
+        return None, None
+    host, port_s = value.rsplit(":", 1)
+    if not port_s.isdigit():
+        return None, None
+    return normalize_host(host), int(port_s)
+
+
+def host_pattern_matches(host, pattern):
+    host = normalize_host(host)
+    pattern = normalize_host(pattern)
+    if not host or not pattern:
+        return False
+    if pattern.startswith("*."):
+        base = pattern[2:]
+        return host == base or host.endswith("." + base)
+    if "*" in pattern:
+        return fnmatch.fnmatchcase(host, pattern)
+    if pattern.startswith("."):
+        base = pattern.lstrip(".")
+        return host == base or host.endswith("." + base)
+    return host == pattern or host.endswith("." + pattern)
+
+
 def host_matches(host, entries):
     host = normalize_host(host)
     for raw in entries or []:
@@ -83,6 +139,62 @@ def host_matches(host, entries):
             if host == entry or host.endswith("." + entry):
                 return True
     return False
+
+
+def endpoint_matches(host, port, entries):
+    host = normalize_host(host)
+    try:
+        port = int(port)
+    except Exception:
+        return False
+    for raw in entries or []:
+        pattern, entry_port = split_endpoint(raw)
+        if pattern is None or entry_port != port:
+            continue
+        if host_pattern_matches(host, pattern):
+            return True
+    return False
+
+
+def is_public_ip(address):
+    try:
+        ip = ipaddress.ip_address(str(address).split("%", 1)[0])
+    except ValueError:
+        return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def connect_target(host, port, timeout=20):
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    targets = []
+    for family, socktype, proto, _canon, sockaddr in infos:
+        if not is_public_ip(sockaddr[0]):
+            raise ValueError("blocked_private_or_reserved_address")
+        targets.append((family, socktype, proto, sockaddr))
+    if not targets:
+        raise OSError("no addresses resolved")
+    last_error = None
+    for family, socktype, proto, sockaddr in targets:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            try:
+                sock.close()
+            except OSError:
+                pass
+    raise last_error or OSError("connection failed")
 
 
 def parse_auth_token(headers):
@@ -120,12 +232,19 @@ def authorize(token, host, port):
         entry = data.get("tokens", {}).get(token)
     else:
         entry = None
+    tid = token_id(token)
     if entry is None:
-        return False, {"policy": "unknown", "reason": "unknown_or_missing_token", "token": token or "", "agent": None}
+        return False, {"policy": "unknown", "reason": "unknown_or_missing_token", "token": tid, "agent": None}
     policy_mode = entry.get("policy", "allowlist")
     allow = entry.get("allow", [])
     model_hosts = data.get("model_hosts", [])
-    if host_matches(host_norm, model_hosts):
+    try:
+        port_num = int(port)
+    except Exception:
+        port_num = -1
+    # Model endpoints are exact host:port pairs and still obey the agent's
+    # policy mode (a `none` agent must never reach any network endpoint).
+    if policy_mode != "none" and endpoint_matches(host_norm, port_num, model_hosts):
         allowed = True
         reason = "model_endpoint"
     elif policy_mode == "unrestricted":
@@ -153,7 +272,7 @@ def authorize(token, host, port):
     return allowed, {
         "policy": policy_mode,
         "reason": reason,
-        "token": token or "",
+        "token": tid,
         "agent": entry.get("agent"),
         "chat_id": entry.get("chat_id"),
     }
@@ -183,7 +302,9 @@ def log_decision(host, port, allowed, meta):
                         pass
             except OSError:
                 pass
-            with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.chmod(LOG_FILE, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry) + "\n")
     except Exception:
         pass
@@ -279,7 +400,7 @@ def handle_connect(conn, host, port, headers, rest=b""):
         deny_response(conn, meta)
         return
     try:
-        upstream = socket.create_connection((host, port), timeout=20)
+        upstream = connect_target(host, port, timeout=20)
         upstream.settimeout(None)
     except Exception as exc:
         body = f"Upstream connection failed: {exc}\n".encode()
@@ -328,7 +449,7 @@ def handle_http(conn, method, target, version, headers, rest):
         deny_response(conn, {"reason": "https_requires_CONNECT"})
         return
     try:
-        upstream = socket.create_connection((host, port), timeout=20)
+        upstream = connect_target(host, port, timeout=20)
     except Exception as exc:
         body = f"Upstream connection failed: {exc}\n".encode()
         head = (

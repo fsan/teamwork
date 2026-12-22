@@ -281,6 +281,14 @@ as soon as the restored pane is ready, retrying while Roost finishes restoring. 
 resume cannot complete, the chat stays `interrupted` so **Resume execution** is available in the
 chat/team context menu and through `POST /api/chats/{id}/resume` or `/api/teams/{id}/resume`.
 Intentionally paused agents are not auto-resumed; canceled or limit-stopped agents stay stopped.
+The same recovery applies when a Pi process is killed while the stack is running (for example
+SIGKILL/OOM): Roost captures the exit status/signal and OOM flag, Stormo relaunches the agent and
+sends a Continue prompt that includes the kill reason and recent terminal output so the agent can
+avoid repeating the cause. If the process exits unexpectedly 3 times within 5 minutes, automatic
+restarts stop and the chat shows **Unable to continue** (`restart_blocked: true`), while sending
+a message or using **Resume execution** still relaunches it manually. Sending a normal message to
+any stopped/exited agent implies restart: the message is delivered after relaunch, preceded by
+the crash context and an instruction to avoid repeating it.
 
 ## Architecture
 

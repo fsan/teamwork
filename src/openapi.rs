@@ -521,6 +521,7 @@ pub fn spec() -> Value {
                 "post": {
                     "tags": ["Messages & media"],
                     "summary": "Send a prompt (with optional image attachments)",
+                    "description": "Delivers the prompt through Roost agent.prompt. If the agent process has stopped/exited, Stormo first restarts it from its saved resume command, waits for it to become ready, and includes the recorded exit cause plus an instruction to avoid repeating it before the user's message.",
                     "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
                     "requestBody": {
                         "required": true,
@@ -572,8 +573,8 @@ pub fn spec() -> Value {
             "/api/chats/{id}/resume": {
                 "post": {
                     "tags": ["Chats"],
-                    "summary": "Resume a paused or restart-interrupted run (sends Continue)",
-                    "description": "Sends agent.prompt Continue and restores the chat to active. After an external restart, active agents are detected as interrupted and resumed automatically; manual resume remains available if automatic resume could not complete.",
+                    "summary": "Resume a paused, restart-interrupted, or exited run",
+                    "description": "Sends agent.prompt Continue and restores the chat to active. Exited/killed agents are relaunched from their saved resume command first, and the previous exit cause is included in the Continue prompt. After an external restart, active agents are detected as interrupted and resumed automatically; manual resume remains available if automatic resume could not complete or was paused after repeated crashes.",
                     "parameters": [{ "$ref": "#/components/parameters/ChatId" }],
                     "responses": {
                         "200": { "description": "Resumed", "content": { "application/json": { "schema": { "type": "object" } } } },
@@ -969,8 +970,8 @@ pub fn spec() -> Value {
             "/api/teams/{id}/resume": {
                 "post": {
                     "tags": ["Teams"],
-                    "summary": "Resume paused or restart-interrupted agents in a team (sends Continue)",
-                    "description": "Sends agent.prompt Continue to team agents marked interrupted or stopped with a session, and restores them to active.",
+                    "summary": "Resume paused, restart-interrupted, or exited agents in a team",
+                    "description": "Resumes team agents marked interrupted, stopped idle agents with a session, and exited/killed agents (relaunching them with their exit cause before sending Continue), and restores them to active.",
                     "parameters": [
                         { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
@@ -1506,6 +1507,10 @@ pub fn spec() -> Value {
                         "agent_name": { "type": "string", "nullable": true },
                         "status": { "type": "string" },
                         "status_label": { "type": "string" },
+                        "exit_reason": { "type": "string", "nullable": true, "description": "Cause reported when the agent process stopped (signal/OOM/exit status)" },
+                        "exit_output": { "type": "string", "nullable": true, "description": "Tail of terminal output captured at exit" },
+                        "exit_unexpected": { "type": "boolean", "description": "Process exited with a signal or non-zero status" },
+                        "restart_blocked": { "type": "boolean", "description": "Automatic restarts were paused after repeated exits in a short window" },
                         "message_revision": { "type": "string" },
                         "message_count": { "type": "integer" },
                         "preview": { "type": "string" },

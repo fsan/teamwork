@@ -25,6 +25,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL: u32 = 1;
 const SETTLE_MS: u64 = 3000;
 const START_TIMEOUT_MS: u64 = 30000;
+/// Unexpected agent exits inside this window count toward the crash-loop guard.
+const RESTART_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// After this many unexpected exits in the window, stop automatic restarts.
+const MAX_RECENT_EXITS: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct RpcError {
@@ -346,16 +350,191 @@ fn validate_resume_argv(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn mark_agent_process_exited(agent: &mut AgentState) -> bool {
+#[derive(Debug, Default, Clone)]
+struct AgentExitReport {
+    status: Option<i32>,
+    signal: Option<i32>,
+    oom_kill: bool,
+    unexpected: Option<bool>,
+}
+
+fn exit_report_path(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    if let Some(path) = env
+        .get("STORMO_AGENT_EXIT_FILE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(path));
+    }
+    env.get("PI_CODING_AGENT_DIR")
+        .map(|dir| dir.trim())
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("pi-exit.json"))
+}
+
+fn read_agent_exit_report(env: &BTreeMap<String, String>) -> Option<AgentExitReport> {
+    let path = exit_report_path(env)?;
+    let text = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    Some(AgentExitReport {
+        status: value.get("status").and_then(Value::as_i64).map(|n| n as i32),
+        signal: value
+            .get("signal")
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+            .map(|n| n as i32),
+        oom_kill: value
+            .get("oom_kill")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        unexpected: value.get("unexpected").and_then(Value::as_bool),
+    })
+}
+
+fn signal_name(signal: i32) -> &'static str {
+    match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        _ => "signal",
+    }
+}
+
+fn describe_agent_exit(report: Option<&AgentExitReport>) -> (String, bool) {
+    let Some(report) = report else {
+        return ("agent process exited unexpectedly".into(), true);
+    };
+    if let Some(signal) = report.signal {
+        let name = signal_name(signal);
+        let reason = if report.oom_kill {
+            format!("killed by {name} (OOM kill)")
+        } else if name == "signal" {
+            format!("killed by signal {signal}")
+        } else {
+            format!("killed by {name} (signal {signal})")
+        };
+        return (reason, true);
+    }
+    if let Some(status) = report.status {
+        if status == 0 {
+            return ("exited with status 0".into(), false);
+        }
+        let reason = if report.oom_kill {
+            format!("killed by OOM (exit status {status})")
+        } else {
+            format!("exited with status {status}")
+        };
+        let unexpected = report.unexpected.unwrap_or(true);
+        return (reason, unexpected);
+    }
+    ("agent process exited unexpectedly".into(), true)
+}
+
+fn capture_exit_output(runtime: Option<&PaneRuntime>) -> Option<String> {
+    let runtime = runtime?;
+    let (text, _) = {
+        let terminal = runtime.terminal.lock().ok()?;
+        terminal.read("visible", Some(12), "text", true)
+    };
+    let keywords = [
+        "error",
+        "panic",
+        "killed",
+        "fatal",
+        "exception",
+        "traceback",
+        "out of memory",
+        "oom",
+        "segmentation",
+        "sigkill",
+        "sigsegv",
+        "sigterm",
+        "aborted",
+        "failed",
+        "denied",
+    ];
+    let useful: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            if line.is_empty() {
+                return false;
+            }
+            // Skip box-drawing separators and the pane shell prompt.
+            if line.chars().all(|ch| !ch.is_alphanumeric()) {
+                return false;
+            }
+            if line.starts_with("root@") && line.ends_with('#') {
+                return false;
+            }
+            let lower = line.to_ascii_lowercase();
+            keywords.iter().any(|keyword| lower.contains(keyword))
+        })
+        .collect();
+    if useful.is_empty() {
+        return None;
+    }
+    let joined = useful.join("\n");
+    let chars: Vec<char> = joined.chars().collect();
+    let start = chars.len().saturating_sub(2000);
+    Some(chars[start..].iter().collect())
+}
+
+fn mark_agent_process_exited(
+    agent: &mut AgentState,
+    runtime: Option<&PaneRuntime>,
+    env: &BTreeMap<String, String>,
+    now: u64,
+) -> bool {
     if agent.process_exited {
         return false;
     }
+    let report = read_agent_exit_report(env);
+    let (reason, unexpected) = describe_agent_exit(report.as_ref());
+    let output = capture_exit_output(runtime);
+    let previous_status = agent.status.clone();
+    let previous_message = agent.message.clone();
     agent.process_exited = true;
     agent.launch_pending = false;
     agent.interactive_ready = false;
-    if agent.status != "exited" {
-        agent.status = "exited".into();
-        agent.message = Some("agent process exited unexpectedly".into());
+    agent.exit_reason = Some(reason.clone());
+    agent.exit_output = output;
+    agent.exit_unexpected = unexpected;
+    if unexpected {
+        agent.recent_exits_ms.push(now);
+        agent
+            .recent_exits_ms
+            .retain(|ts| now.saturating_sub(*ts) <= RESTART_WINDOW_MS);
+        if agent.recent_exits_ms.len() >= MAX_RECENT_EXITS {
+            agent.auto_restart_blocked = true;
+        }
+    }
+    let message = if unexpected && agent.auto_restart_blocked {
+        format!(
+            "agent process stopped repeatedly ({}); {} unexpected exits within {} minutes — unable to continue automatically",
+            reason,
+            agent.recent_exits_ms.len(),
+            RESTART_WINDOW_MS / 60_000
+        )
+    } else if unexpected {
+        format!("agent process stopped unexpectedly: {reason}")
+    } else {
+        format!("agent process exited: {reason}")
+    };
+    agent.status = "exited".into();
+    agent.message = Some(message);
+    if previous_status != agent.status || previous_message != agent.message {
         agent.state_seq = agent.state_seq.saturating_add(1);
     }
     true
@@ -375,7 +554,12 @@ fn agent_process_alive(agent: &AgentState, runtime: Option<&PaneRuntime>) -> boo
     }
 }
 
-fn reconcile_agent_at(agent: &mut AgentState, runtime: Option<&PaneRuntime>, now: u64) -> bool {
+fn reconcile_agent_at(
+    agent: &mut AgentState,
+    runtime: Option<&PaneRuntime>,
+    env: &BTreeMap<String, String>,
+    now: u64,
+) -> bool {
     let mut changed = false;
     if agent.launch_pending && now >= agent.launch_started_ms.saturating_add(SETTLE_MS) {
         if agent.status == "blocked" {
@@ -403,7 +587,7 @@ fn reconcile_agent_at(agent: &mut AgentState, runtime: Option<&PaneRuntime>, now
             || agent.agent_pid.is_some()
             || !agent.launch_pending;
         if should_check && !agent_process_alive(agent, runtime) {
-            changed |= mark_agent_process_exited(agent);
+            changed |= mark_agent_process_exited(agent, runtime, env, now);
         }
     }
     changed
@@ -415,8 +599,9 @@ fn reconcile_all(data: &mut PersistedState, now: u64) -> bool {
         for tab in &mut ws.tabs {
             for pane in &mut tab.panes {
                 let runtime = pane.runtime.clone();
+                let env = pane.env.clone();
                 if let Some(agent) = pane.agent.as_mut() {
-                    changed |= reconcile_agent_at(agent, runtime.as_deref(), now);
+                    changed |= reconcile_agent_at(agent, runtime.as_deref(), &env, now);
                 }
             }
         }
@@ -618,6 +803,11 @@ fn agent_info_json(
         "process_started": agent.process_started,
         "process_exited": agent.process_exited,
         "agent_pid": agent.agent_pid,
+        "exit_reason": agent.exit_reason,
+        "exit_output": agent.exit_output,
+        "exit_unexpected": agent.exit_unexpected,
+        "restart_blocked": agent.auto_restart_blocked,
+        "recent_exit_count": agent.recent_exits_ms.len(),
         "revision": pane_revision(pane),
     })
 }
@@ -1709,6 +1899,7 @@ fn report_agent(
     {
         let pane = &mut state.data.workspaces[loc.0].tabs[loc.1].panes[loc.2];
         let runtime = pane.runtime.clone();
+        let pane_env = pane.env.clone();
         let agent = pane.agent.get_or_insert_with(|| AgentState {
             kind: agent_label.clone(),
             status: "unknown".into(),
@@ -1730,6 +1921,10 @@ fn report_agent(
         let was_exited = agent.process_exited;
         agent.process_started = true;
         agent.process_exited = false;
+        agent.exit_reason = None;
+        agent.exit_output = None;
+        agent.exit_unexpected = false;
+        agent.auto_restart_blocked = false;
         let has_state_update = state_update.is_some();
         if was_exited && !has_state_update && agent.status == "exited" {
             // A fresh process reported a session without a state yet; clear
@@ -1753,7 +1948,7 @@ fn report_agent(
                 agent.interactive_ready = true;
             }
         }
-        reconcile_agent_at(agent, runtime.as_deref(), now);
+        reconcile_agent_at(agent, runtime.as_deref(), &pane_env, now);
     }
     state.save();
     Ok(json!({}))
@@ -1912,6 +2107,11 @@ fn handle_agent_start(state: &mut State, params: &Value) -> Result<Value, RpcErr
         process_exited: false,
         agent_pid: None,
         agent_pid_start_time: None,
+        exit_reason: None,
+        exit_output: None,
+        exit_unexpected: false,
+        auto_restart_blocked: false,
+        recent_exits_ms: Vec::new(),
     });
     state.save();
     let agent = agent_info_at(&state.data, loc)
@@ -1977,6 +2177,88 @@ fn handle_agent_prompt(state: &mut State, params: &Value) -> Result<Value, RpcEr
     let agent = agent_info_at(&state.data, loc)
         .ok_or_else(|| RpcError::new("agent_not_found", format!("agent target {target} not found")))?;
     Ok(json!({ "agent": agent }))
+}
+
+fn handle_agent_restart(state: &mut State, params: &Value) -> Result<Value, RpcError> {
+    let target = require_str(params, "target")?;
+    let now = now_ms();
+    if reconcile_all(&mut state.data, now) {
+        state.save();
+    }
+    let loc = resolve_agent_target(&state.data, &target)?;
+    let (runtime, bytes, argv) = {
+        let pane = &state.data.workspaces[loc.0].tabs[loc.1].panes[loc.2];
+        let agent = pane.agent.as_ref().ok_or_else(|| {
+            RpcError::new("agent_not_found", format!("agent target {target} not found"))
+        })?;
+        if agent.launch_pending {
+            return Err(RpcError::new(
+                "agent_not_ready",
+                format!("agent {target} is still starting"),
+            ));
+        }
+        if !agent.process_exited && agent.status != "exited" {
+            let running = agent_process_alive(agent, pane.runtime.as_deref());
+            if running {
+                return Err(RpcError::new(
+                    "agent_already_running",
+                    format!("agent {target} is still running"),
+                ));
+            }
+        }
+        let argv = agent.resume_argv.clone().ok_or_else(|| {
+            RpcError::new(
+                "agent_not_resumable",
+                format!("agent {target} has no resume command"),
+            )
+        })?;
+        let runtime = pane.runtime.as_ref().ok_or_else(|| {
+            RpcError::new(
+                "agent_pane_unavailable",
+                format!("agent {target} has no live terminal pane"),
+            )
+        })?;
+        if !runtime.is_alive() {
+            return Err(RpcError::new(
+                "agent_pane_unavailable",
+                format!("agent {target} pane terminal is not alive"),
+            ));
+        }
+        let bracketed = runtime
+            .terminal
+            .lock()
+            .map(|terminal| terminal.bracketed_paste())
+            .unwrap_or(false);
+        let bytes = encode_submission(bracketed, &command_from_argv(&argv));
+        (Arc::clone(runtime), bytes, argv)
+    };
+    runtime
+        .write_bytes(&bytes)
+        .map_err(|err| RpcError::new("agent_restart_failed", err))?;
+    {
+        let pane = &mut state.data.workspaces[loc.0].tabs[loc.1].panes[loc.2];
+        let agent = pane.agent.as_mut().ok_or_else(|| {
+            RpcError::new("agent_not_found", format!("agent target {target} not found"))
+        })?;
+        agent.launch_pending = true;
+        agent.launch_started_ms = now;
+        agent.interactive_ready = false;
+        agent.reported_state = false;
+        agent.process_started = false;
+        agent.process_exited = false;
+        agent.agent_pid = None;
+        agent.agent_pid_start_time = None;
+        agent.status = "unknown".into();
+        agent.message = None;
+        agent.exit_reason = None;
+        agent.exit_output = None;
+        agent.exit_unexpected = false;
+        agent.state_seq = agent.state_seq.saturating_add(1);
+    }
+    state.save();
+    let agent = agent_info_at(&state.data, loc)
+        .ok_or_else(|| RpcError::new("agent_not_found", format!("agent target {target} not found")))?;
+    Ok(json!({ "agent": agent, "argv": argv }))
 }
 
 fn handle_agent_send_keys(state: &mut State, params: &Value) -> Result<Value, RpcError> {
@@ -2113,6 +2395,7 @@ fn handle_request_locked(
         "agent.get" => handle_agent_get(state, &params),
         "agent.start" => handle_agent_start(state, &params),
         "agent.prompt" => handle_agent_prompt(state, &params),
+        "agent.restart" => handle_agent_restart(state, &params),
         "agent.send_keys" => handle_agent_send_keys(state, &params),
         "agent.read" => handle_agent_read(state, &params),
         "agent.rename" => handle_agent_rename(state, &params),
@@ -2436,15 +2719,58 @@ mod tests {
         let mut agent = test_agent("working");
         agent.process_started = true;
         agent.agent_pid = Some(u32::MAX);
-        let changed = reconcile_agent_at(&mut agent, None, now_ms());
+        let changed = reconcile_agent_at(&mut agent, None, &BTreeMap::new(), now_ms());
         assert!(changed);
         assert_eq!(agent.status, "exited");
         assert!(agent.process_exited);
-        assert_eq!(agent.message.as_deref(), Some("agent process exited unexpectedly"));
+        assert_eq!(
+            agent.message.as_deref(),
+            Some("agent process stopped unexpectedly: agent process exited unexpectedly")
+        );
         // Latching is idempotent: no further state_seq churn.
         let seq = agent.state_seq;
-        assert!(!reconcile_agent_at(&mut agent, None, now_ms()));
+        assert!(!reconcile_agent_at(&mut agent, None, &BTreeMap::new(), now_ms()));
         assert_eq!(agent.state_seq, seq);
+    }
+
+    #[test]
+    fn exit_report_captures_oom_and_blocks_after_repeated_exits() {
+        let path = std::env::temp_dir().join(format!(
+            "roost-exit-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::write(
+            &path,
+            r#"{"status":137,"signal":9,"oom_kill":true,"unexpected":true}"#,
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "STORMO_AGENT_EXIT_FILE".into(),
+            path.to_string_lossy().to_string(),
+        );
+        let mut agent = test_agent("working");
+        agent.process_started = true;
+        agent.agent_pid = Some(u32::MAX);
+        assert!(reconcile_agent_at(&mut agent, None, &env, 1_000));
+        assert_eq!(agent.status, "exited");
+        assert_eq!(
+            agent.exit_reason.as_deref(),
+            Some("killed by SIGKILL (OOM kill)")
+        );
+        assert!(agent.exit_unexpected);
+        assert!(!agent.auto_restart_blocked);
+        for now in [2_000, 3_000] {
+            agent.process_exited = false;
+            agent.status = "working".into();
+            agent.agent_pid = Some(u32::MAX);
+            agent.agent_pid_start_time = None;
+            assert!(reconcile_agent_at(&mut agent, None, &env, now));
+        }
+        assert!(agent.auto_restart_blocked);
+        assert_eq!(agent.recent_exits_ms.len(), 3);
+        let _ = fs::remove_file(path);
     }
 
     #[test]
@@ -2454,7 +2780,7 @@ mod tests {
         agent.process_started = true;
         agent.agent_pid = Some(pid);
         agent.agent_pid_start_time = process_start_time(pid);
-        assert!(!reconcile_agent_at(&mut agent, None, now_ms()));
+        assert!(!reconcile_agent_at(&mut agent, None, &BTreeMap::new(), now_ms()));
         assert_eq!(agent.status, "working");
         assert!(!agent.process_exited);
     }
@@ -2467,7 +2793,7 @@ mod tests {
         agent.launch_started_ms = now.saturating_sub(SETTLE_MS + 10);
         agent.reported_state = true;
         agent.status = "idle".into();
-        assert!(reconcile_agent_at(&mut agent, None, now));
+        assert!(reconcile_agent_at(&mut agent, None, &BTreeMap::new(), now));
         assert!(!agent.launch_pending);
         assert!(agent.interactive_ready);
     }

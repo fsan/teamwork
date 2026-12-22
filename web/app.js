@@ -2066,7 +2066,12 @@
 
   function chatBadgeHtml(chat) {
     if (chat.status === 'blocked') return '<span class="badge blocked">!</span>';
-    if (chat.status === 'exited') return '<span class="badge exited" title="Agent process exited">✕</span>';
+    if (chat.status === 'exited') {
+      const title = chat.restart_blocked
+        ? `Unable to continue: ${chat.exit_reason || 'agent process stopped repeatedly'}`
+        : (chat.exit_reason ? `Agent process stopped: ${chat.exit_reason}` : 'Agent process exited');
+      return `<span class="badge exited" title="${escapeHtml(title)}">✕</span>`;
+    }
     if (chat.status === 'done') return '<span class="badge done">✓</span>';
     if (chat.status === 'working' || chat.status === 'starting') return '<span class="spinner small"></span>';
     if (chat.status === 'idle') return '<span class="badge">π</span>';
@@ -2086,7 +2091,7 @@
 
   function teamBadgeHtml(status, count) {
     if (status === 'blocked') return '<span class="badge blocked">!</span>';
-    if (status === 'exited') return '<span class="badge exited" title="One or more agent processes exited">✕</span>';
+    if (status === 'exited') return '<span class="badge exited" title="One or more agent processes stopped or exited">✕</span>';
     if (status === 'done') return '<span class="badge done">✓</span>';
     if (status === 'working' || status === 'starting') return '<span class="spinner small"></span>';
     return `<span class="badge" title="${count} agent${count === 1 ? '' : 's'} in this team">${count}</span>`;
@@ -2227,6 +2232,8 @@
         c.team_role,
         c.status,
         c.status_label,
+        c.exit_reason,
+        c.restart_blocked,
         c.created_at,
         searching ? c.preview : '',
         c.network,
@@ -2419,6 +2426,15 @@
       els.chatBanner.classList.add('limit');
       els.chatBanner.classList.remove('hidden');
       els.keyBar.classList.add('hidden');
+    } else if (chat.status === 'exited') {
+      const reason = chat.exit_reason || 'agent process exited';
+      els.chatBanner.textContent = chat.restart_blocked
+        ? `Unable to continue: the agent was stopped repeatedly (${reason}). Automatic restarts were stopped to avoid a loop. Send a message to restart it manually.`
+        : `Agent process stopped: ${reason}. Send a message to restart it.`;
+      els.chatBanner.title = chat.exit_output ? String(chat.exit_output) : reason;
+      els.chatBanner.classList.remove('limit');
+      els.chatBanner.classList.remove('hidden');
+      els.keyBar.classList.add('hidden');
     } else if (chat.status === 'blocked') {
       els.chatBanner.textContent = 'This agent is waiting for input. Use the quick keys below or open the terminal to see the prompt.';
       els.chatBanner.classList.remove('limit');
@@ -2443,14 +2459,20 @@
       ? 'Execution limit reached — this agent is stopped.'
       : chat.status === 'blocked'
         ? 'Type a reply or use the keys above…'
-        : isWorking
-          ? 'Queue guidance while the agent is working…'
-          : 'Write a message…';
+        : chat.status === 'exited'
+          ? 'Send a message to restart the stopped agent…'
+          : isWorking
+            ? 'Queue guidance while the agent is working…'
+            : 'Write a message…';
     els.composerHint.textContent = isLimited
       ? 'Limit reached · sending new messages is disabled'
-      : isWorking
-        ? 'Agent is working · messages are queued/steer · Enter to send · ↑/↓ history'
-        : 'Enter to send · Shift+Enter for a new line · ↑/↓ history';
+      : chat.status === 'exited'
+        ? (chat.restart_blocked
+            ? 'Automatic restart paused after repeated stops · sending will restart the agent manually'
+            : 'Agent stopped · sending a message restarts it and reports the error')
+        : isWorking
+          ? 'Agent is working · messages are queued/steer · Enter to send · ↑/↓ history'
+          : 'Enter to send · Shift+Enter for a new line · ↑/↓ history';
     els.sendBtn.disabled = !state.connected || isLimited;
     els.sendBtn.title = isWorking ? 'Queue / steer message (Enter)' : 'Send (Enter)';
   }
@@ -4444,10 +4466,6 @@
   function userAuthoredMessageText(msg) {
     if (!msg || msg.role !== 'user') return '';
     let text = typeof msg.text === 'string' ? msg.text : '';
-    // The attachment prompt appends local file instructions and an internal
-    // marker; only the message the user actually typed belongs in history.
-    const attachmentIdx = text.indexOf(ATTACHMENT_PROMPT_MARKER);
-    if (attachmentIdx !== -1) text = text.slice(0, attachmentIdx);
     text = text.replace(/<!--\s*(?:stormo|herdr-chat)-attachments:[^>]*-->/g, '');
     text = text.trim();
     if (!text) return '';
@@ -4455,7 +4473,18 @@
     // automatic/manual resume prompts. They were not written by the user.
     if (text.startsWith('[Team message from ')) return '';
     if (text === 'Continue') return '';
-    return text;
+    if (text.startsWith('[Stormo auto-resume]')) return '';
+    if (text.startsWith('[Stormo recovery]')) {
+      const marker = '\n\nUser message:\n';
+      const idx = text.indexOf(marker);
+      if (idx === -1) return '';
+      text = text.slice(idx + marker.length).trim();
+    }
+    // The attachment prompt appends local file instructions; only the message
+    // the user actually typed belongs in history.
+    const attachmentIdx = text.indexOf(ATTACHMENT_PROMPT_MARKER);
+    if (attachmentIdx !== -1) text = text.slice(0, attachmentIdx);
+    return text.trim();
   }
 
   function messageHistoryForChat(chat) {
@@ -4792,9 +4821,10 @@
     const canResume = chats.some((c) =>
       c.limit_hit == null &&
       c.restore_state !== 'canceled' &&
-      c.status !== 'exited' &&
       (c.restore_state === 'interrupted' ||
-        (c.has_session && c.status !== 'working' && c.status !== 'starting')));
+        ((c.has_session || c.status === 'exited') &&
+          c.status !== 'working' &&
+          c.status !== 'starting')));
     const newTeamItem = target.type === 'team'
       ? '<button type="button" class="context-menu-item" data-chat-action="new-team-from-config">👥 <span>New team from this configuration</span></button>'
       : '';

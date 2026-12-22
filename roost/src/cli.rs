@@ -255,6 +255,9 @@ pub enum AgentSub {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    Restart {
+        target: String,
+    },
     SendKeys {
         target: String,
         #[arg(required = true)]
@@ -747,6 +750,10 @@ pub fn run(cli: Cli) -> Result<Option<Value>, CliError> {
                 }
                 Ok(Some(client.request("agent.read", params)?))
             }
+            AgentSub::Restart { target } => Ok(Some(client.request(
+                "agent.restart",
+                json!({ "target": target }),
+            )?)),
             AgentSub::SendKeys { target, keys } => Ok(Some(client.request(
                 "agent.send_keys",
                 json!({ "target": target, "keys": keys }),

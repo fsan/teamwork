@@ -25,8 +25,8 @@ RUN cargo build --release --locked --manifest-path roost/Cargo.toml
 FROM node:24-bookworm-slim
 
 ARG PI_VERSION=1.10.0
-# Bump when docker/landlock-exec.c changes to make stale sandbox images easy to spot.
-ENV STORMO_SANDBOX_IMAGE_VERSION=11
+# Bump when the sandbox runtime (landlock-exec.c or pi-wrapper.sh) changes to make stale sandbox images easy to spot.
+ENV STORMO_SANDBOX_IMAGE_VERSION=12
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \

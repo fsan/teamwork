@@ -213,6 +213,10 @@ impl RoostClient {
         .await
     }
 
+    pub async fn restart_agent(&self, target: &str) -> Result<Value, RoostError> {
+        self.request("agent.restart", json!({ "target": target })).await
+    }
+
     pub async fn send_keys(&self, target: &str, keys: Vec<String>) -> Result<Value, RoostError> {
         self.request(
             "agent.send_keys",

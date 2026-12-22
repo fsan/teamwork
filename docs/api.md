@@ -35,6 +35,7 @@ Common Roost-derived error codes map to HTTP statuses: `agent_blocked`, `agent_n
       "agent_name":"build-helper","agent_kind":"pi",
       "status":"idle","status_label":"Ready",
       "interactive_ready":true,"launch_pending":false,
+      "exit_reason":null,"exit_output":null,"exit_unexpected":false,"restart_blocked":false,
       "cwd":"/workspace","focused":true,
       "session_path":"/data/pi-agent/sessions/...jsonl","session_id":"...",
       "model":"ollama/deepseek...",
@@ -496,7 +497,9 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   served by the attachment endpoint). User attachment markers embedded in the prompt are removed
   from `text` and replaced with attachment `images`.
 - `POST /api/chats/{id}/messages` body `{text, attachments?}` → calls Roost `agent.prompt`. May
-  return 409 `agent_blocked` if Pi is waiting for input. `text` may be empty when `attachments` is
+  return 409 `agent_blocked` if Pi is waiting for input. If the chat is `exited`, Stormo first
+  relaunches the agent in its pane and prefixes the prompt with the exit cause and guidance to
+  avoid repeating it, followed by the user's message. `text` may be empty when `attachments` is
   non-empty. Each attachment is `{filename, mime_type, data_base64}`; up to 8 images per message,
   max 10 MB decoded each, MIME restricted to PNG/JPEG/GIF/WebP/BMP/AVIF (sniffed and validated). Files
   are stored under `/workspace/.stormo-uploads/<chat>/` and the prompt includes their absolute
@@ -520,11 +523,13 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   workspace root for markdown image rendering. The path is canonicalized and must remain under the
   workspace (`400` otherwise); missing/non-image files return `404`/`400`; size cap 25 MB (`413`).
 - `POST /api/chats/{id}/pause` → `agent.send_keys ["esc"]`, marks the chat interrupted.
-- `POST /api/chats/{id}/resume` → `agent.prompt "Continue"`, marks the chat active again.
+- `POST /api/chats/{id}/resume` → sends `Continue` and marks the chat active again. For an
+  `exited` chat it first relaunches the agent and includes the crash cause in the prompt.
   Agents whose active run was interrupted by an external stop/restart are detected on
   startup, marked `restore_state: "interrupted"`, and automatically resumed via
-  `agent.prompt "Continue"` once Roost restores the pane; manual resume remains available
-  if the automatic attempt cannot complete.
+  `agent.prompt "Continue"` once Roost restores the pane; killed/exited agents are relaunched
+  and resumed automatically with their exit cause. Manual resume remains available if the
+  automatic attempt cannot complete or was paused after repeated crashes.
 - `GET /api/teams/{id}` → `{team:{id, name, workspace_id, provider, model, cwd, prompt, network,
   skills, skill_tools, allow_skill_tools, limits, max_spawned_agents, management:{enabled, skill,
   max_spawned_agents, spawned_count, remaining_spawns}, master_agent, agents:[{chat_id, pane_id,
@@ -541,8 +546,9 @@ These endpoints use the shared team token injected as `STORMO_TEAM_TOKEN`; clien
   skill; zero disables leader agent management.
 - `POST /api/teams/{id}/pause` → pauses every agent in the team (`Esc`).
 - `POST /api/teams/{id}/resume` → resumes the team's paused/stopped agents
-  (`restore_state: "interrupted"`, or idle agents with a session; `agent.prompt "Continue"`).
-  Active team agents interrupted by an external restart are also resumed automatically.
+  (`restore_state: "interrupted"`, idle agents with a session, or `exited` agents, which are
+  relaunched with their exit cause first). Active team agents interrupted by an external
+  restart are also resumed automatically.
 - `GET /api/chats/{id}/events` → per-chat SSE (`text/event-stream`) for real-time conversation
   monitoring. Events:
   - `snapshot` (initial): same JSON payload as `GET /api/chats/{id}/messages`; SSE `id:` is

@@ -61,6 +61,21 @@ pub struct AgentState {
     /// /proc start time for `agent_pid`, guarding against pid reuse.
     #[serde(default)]
     pub agent_pid_start_time: Option<u64>,
+    /// Human-readable cause reported by the Pi wrapper when the process exits.
+    #[serde(default)]
+    pub exit_reason: Option<String>,
+    /// Tail of the pane terminal captured at exit, useful as crash context.
+    #[serde(default)]
+    pub exit_output: Option<String>,
+    /// True when the process exited with a signal or non-zero status.
+    #[serde(default)]
+    pub exit_unexpected: bool,
+    /// True after repeated unexpected exits inside the restart window.
+    #[serde(default)]
+    pub auto_restart_blocked: bool,
+    /// Timestamps (unix ms) of recent unexpected exits, used for throttling.
+    #[serde(default)]
+    pub recent_exits_ms: Vec<u64>,
 }
 
 impl AgentState {

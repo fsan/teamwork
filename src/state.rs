@@ -433,6 +433,10 @@ pub struct ChatMeta {
     /// automatically send "Continue" once the restored agent is ready.
     #[serde(default, skip_serializing_if = "is_false")]
     pub resume_pending: bool,
+    /// Crash context captured when an exited agent is scheduled for automatic
+    /// restart, so the resumed agent can be told what killed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_reason: Option<String>,
     /// Optional execution budgets (all disabled by default).
     #[serde(default)]
     pub limits: ExecutionLimits,
@@ -572,6 +576,7 @@ impl Store {
             attachment_groups: Vec::new(),
             restore_state: None,
             resume_pending: false,
+            resume_reason: None,
             limits: ExecutionLimits::default(),
             execution_ms: 0,
             active_since: None,
@@ -612,6 +617,10 @@ pub struct ChatView {
     pub status: String,
     pub status_label: String,
     pub interactive_ready: bool,
+    pub exit_reason: Option<String>,
+    pub exit_output: Option<String>,
+    pub exit_unexpected: bool,
+    pub restart_blocked: bool,
     pub launch_pending: bool,
     pub cwd: Option<String>,
     pub focused: bool,
@@ -741,6 +750,11 @@ struct AgentRaw {
     foreground_cwd: Option<String>,
     agent_session: Option<AgentSessionRaw>,
     state_labels: HashMap<String, String>,
+    process_exited: bool,
+    exit_reason: Option<String>,
+    exit_output: Option<String>,
+    exit_unexpected: bool,
+    restart_blocked: bool,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -996,6 +1010,7 @@ pub fn build_view_observed(
                 attachment_groups: Vec::new(),
                 restore_state: None,
                 resume_pending: false,
+                resume_reason: None,
                 limits: ExecutionLimits::default(),
                 execution_ms: 0,
                 active_since: None,
@@ -1087,13 +1102,53 @@ pub fn build_view_observed(
             .unwrap_or_default();
 
         let status = normalize_status(&agent.agent_status, agent.launch_pending);
-        let status_label = status_label(&status, &agent.state_labels);
+        let mut status_label = status_label(&status, &agent.state_labels);
+        if status == "exited" && agent.restart_blocked {
+            status_label = "Unable to continue".into();
+        }
         let persisted_before = (
             meta.execution_ms,
             meta.active_since,
             meta.restore_state.clone(),
             meta.resume_pending,
+            meta.resume_reason.clone(),
         );
+        // A process that exited unexpectedly (SIGKILL/OOM/non-zero) is restarted
+        // automatically from its saved resume command, unless it is already in
+        // a crash-loop backoff set by Roost or was explicitly canceled/limited.
+        if status == "exited" && agent.exit_unexpected {
+            let canceled = meta.limit_hit.is_some()
+                || meta.restore_state.as_deref() == Some("canceled");
+            if !canceled {
+                let context = format_crash_context(
+                    agent.exit_reason.as_deref(),
+                    agent.exit_output.as_deref(),
+                );
+                if meta.restore_state.as_deref() != Some("interrupted")
+                    && !meta.resume_pending
+                {
+                    meta.restore_state = Some("interrupted".into());
+                    if agent.restart_blocked {
+                        meta.resume_pending = false;
+                        meta.resume_reason = None;
+                    } else {
+                        meta.resume_pending = true;
+                        meta.resume_reason = Some(context);
+                    }
+                    if let Some(name) = meta.agent_name.as_deref() {
+                        let _ = crate::skill_tools::set_restore_state(
+                            &cfg.agent_skills_dir,
+                            name,
+                            "interrupted",
+                        );
+                    }
+                } else if meta.resume_pending && !agent.restart_blocked {
+                    // Refresh the kill reason if a restart died again before
+                    // the poller could send its prompt.
+                    meta.resume_reason = Some(context);
+                }
+            }
+        }
         // A launch-pending pane is still being restored, so keep waiting until
         // it is ready before deciding whether its previous run was interrupted.
         let first_observation = if agent.launch_pending {
@@ -1149,14 +1204,20 @@ pub fn build_view_observed(
             }
         }
         track_execution_time(&mut meta, &status, now);
-        if (meta.execution_ms, meta.active_since, meta.restore_state.clone(), meta.resume_pending)
-            != persisted_before
+        if (
+            meta.execution_ms,
+            meta.active_since,
+            meta.restore_state.clone(),
+            meta.resume_pending,
+            meta.resume_reason.clone(),
+        ) != persisted_before
         {
             if let Some(stored) = store.chats.get_mut(&agent.pane_id) {
                 stored.execution_ms = meta.execution_ms;
                 stored.active_since = meta.active_since;
                 stored.restore_state = meta.restore_state.clone();
                 stored.resume_pending = meta.resume_pending;
+                stored.resume_reason = meta.resume_reason.clone();
             }
             store_changed = true;
         }
@@ -1194,6 +1255,10 @@ pub fn build_view_observed(
             status_label,
             interactive_ready: agent.interactive_ready,
             launch_pending: agent.launch_pending,
+            exit_reason: agent.exit_reason.clone(),
+            exit_output: agent.exit_output.clone(),
+            exit_unexpected: agent.exit_unexpected,
+            restart_blocked: agent.restart_blocked,
             cwd,
             focused: agent.focused,
             session_path: session_path_string.clone(),
@@ -1363,6 +1428,48 @@ fn choose_title(
         return display.to_string();
     }
     format!("{} agent", kind)
+}
+
+pub const AUTO_RESUME_PREFIX: &str = "[Stormo auto-resume]\n";
+pub const RECOVERY_PREFIX: &str = "[Stormo recovery]\n";
+
+/// Build the crash-context block injected into recovery prompts.
+pub fn format_crash_context(exit_reason: Option<&str>, exit_output: Option<&str>) -> String {
+    let reason = exit_reason
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("agent process stopped unexpectedly");
+    let mut context = reason.to_string();
+    if let Some(output) = exit_output.map(str::trim).filter(|value| !value.is_empty()) {
+        let chars: Vec<char> = output.chars().collect();
+        let start = chars.len().saturating_sub(2000);
+        let tail: String = chars[start..].iter().collect();
+        context.push_str("\n\nRecent terminal output (tail):\n");
+        context.push_str(&tail);
+    }
+    context
+}
+
+/// Prompt for automatic/manual resume of an interrupted or crashed agent.
+pub fn continue_prompt(crash_context: Option<&str>) -> String {
+    let Some(context) = crash_context.map(str::trim).filter(|value| !value.is_empty()) else {
+        return "Continue".to_string();
+    };
+    format!(
+        "{AUTO_RESUME_PREFIX}Your previous process stopped unexpectedly: {context}\n\nAvoid repeating the cause of the failure. Continue the task from where you left off."
+    )
+}
+
+/// Prompt when the user sends a message to a stopped agent: restart the agent,
+/// tell it why the previous process stopped, and include the user's guidance
+/// for it to read before continuing.
+pub fn user_recovery_prompt(crash_context: Option<&str>, user_prompt: &str) -> String {
+    let Some(context) = crash_context.map(str::trim).filter(|value| !value.is_empty()) else {
+        return user_prompt.to_string();
+    };
+    format!(
+        "{RECOVERY_PREFIX}Your previous process stopped unexpectedly: {context}\n\nAvoid repeating the cause of the failure.\n\nUser message:\n{user_prompt}"
+    )
 }
 
 fn normalize_status(status: &str, launch_pending: bool) -> String {

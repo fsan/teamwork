@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -32,9 +33,10 @@ use crate::skills::{scan_skills, search_skills, SkillInfo};
 use crate::providers;
 use crate::sandbox::{self, AgentSandbox};
 use crate::state::{
-    unix_ms, write_policy_file, AgentTemplate, AppView, AttachmentFile, AttachmentGroup,
-    ChatMeta, ChatView, ExecutionLimits, LimitHit, ModelOptions, NetworkPolicy, ProviderModel,
-    ProviderTemplate, Store, TeamMeta, WorkspaceView,
+    continue_prompt, format_crash_context, unix_ms, user_recovery_prompt, write_policy_file,
+    AgentTemplate, AppView, AttachmentFile, AttachmentGroup, ChatMeta, ChatView, ExecutionLimits,
+    LimitHit, ModelOptions, NetworkPolicy, ProviderModel, ProviderTemplate, Store, TeamMeta,
+    WorkspaceView,
 };
 use crate::usage::{iso8601_from_ms, parse_usage_events, UsageEvent};
 use crate::Shared;
@@ -1999,6 +2001,7 @@ fn set_chat_restore_state(shared: &Shared, chat_id: &str, state: &str) {
         if let Some(meta) = store.chats.get_mut(chat_id) {
             meta.restore_state = Some(state.to_string());
             meta.resume_pending = false;
+            meta.resume_reason = None;
             name = meta.agent_name.clone();
             store.save(&shared.cfg.data_dir.join("state.json"));
         }
@@ -2006,6 +2009,126 @@ fn set_chat_restore_state(shared: &Shared, chat_id: &str, state: &str) {
     };
     if let Some(name) = agent_name {
         let _ = set_restore_state(&shared.cfg.agent_skills_dir, &name, state);
+    }
+}
+
+fn chat_crash_context(chat: &ChatView) -> Option<String> {
+    if !chat.exit_unexpected {
+        return None;
+    }
+    Some(format_crash_context(
+        chat.exit_reason.as_deref(),
+        chat.exit_output.as_deref(),
+    ))
+}
+
+async fn roost_agent_crash_context(shared: &Arc<Shared>, pane_id: &str) -> Option<String> {
+    let value = shared.roost.get_agent(pane_id).await.ok()?;
+    let agent = value.get("agent")?;
+    let unexpected = agent
+        .get("exit_unexpected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !unexpected {
+        return None;
+    }
+    Some(format_crash_context(
+        agent.get("exit_reason").and_then(Value::as_str),
+        agent.get("exit_output").and_then(Value::as_str),
+    ))
+}
+
+async fn wait_agent_ready_after_restart(
+    shared: &Arc<Shared>,
+    pane_id: &str,
+) -> Result<(), ApiError> {
+    let started = tokio::time::Instant::now();
+    loop {
+        let value = shared.roost.get_agent(pane_id).await?;
+        let agent = value.get("agent").cloned().unwrap_or(Value::Null);
+        let status = agent
+            .get("agent_status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let launch_pending = agent
+            .get("launch_pending")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let interactive_ready = agent
+            .get("interactive_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exited = agent
+            .get("process_exited")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || status == "exited";
+        if exited {
+            let reason = agent
+                .get("exit_reason")
+                .and_then(Value::as_str)
+                .unwrap_or("agent process exited");
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "agent_restart_failed",
+                format!("agent process exited again while restarting: {reason}"),
+            ));
+        }
+        if interactive_ready
+            && !launch_pending
+            && !matches!(status.as_str(), "starting" | "unknown" | "")
+        {
+            return Ok(());
+        }
+        if started.elapsed() >= Duration::from_secs(20) {
+            return Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "agent_restart_timeout",
+                format!(
+                    "timed out waiting for restarted agent to become ready (status: {status})"
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+/// Relaunch a stopped agent in its existing pane and wait until the fresh Pi
+/// process is interactive. Marks the restore state active first so `resume.sh`
+/// cannot exit early and so the poller does not race an automatic resume.
+async fn ensure_agent_restarted(shared: &Arc<Shared>, chat: &ChatView) -> Result<(), ApiError> {
+    set_chat_restore_state(shared, &chat.id, "active");
+    shared.roost.restart_agent(&chat.pane_id).await?;
+    wait_agent_ready_after_restart(shared, &chat.pane_id).await
+}
+
+async fn resume_chat_impl(shared: &Arc<Shared>, chat: &ChatView) -> Result<Value, ApiError> {
+    ensure_chat_not_limited(shared, &chat.id)?;
+    if chat.status == "exited" {
+        let context = chat_crash_context(chat);
+        ensure_agent_restarted(shared, chat).await?;
+        let prompt = continue_prompt(context.as_deref());
+        let result = shared.roost.prompt_agent(&chat.pane_id, &prompt).await?;
+        set_chat_restore_state(shared, &chat.id, "active");
+        return Ok(result);
+    }
+    match shared.roost.prompt_agent(&chat.pane_id, "Continue").await {
+        Ok(result) => {
+            set_chat_restore_state(shared, &chat.id, "active");
+            Ok(result)
+        }
+        Err(err) if err.code == "agent_not_running" => {
+            // The cached view can briefly lag behind a fresh exit; recover the
+            // same way as if the chat had already been observed as exited.
+            let context = roost_agent_crash_context(shared, &chat.pane_id).await;
+            ensure_agent_restarted(shared, chat).await?;
+            let prompt = continue_prompt(context.as_deref());
+            let result = shared.roost.prompt_agent(&chat.pane_id, &prompt).await?;
+            set_chat_restore_state(shared, &chat.id, "active");
+            Ok(result)
+        }
+        Err(err) => Err(ApiError::from(err)),
     }
 }
 
@@ -2396,6 +2519,7 @@ async fn create_chat(
                 attachment_groups: Vec::new(),
                 restore_state: Some("active".into()),
                 resume_pending: false,
+                resume_reason: None,
                 limits: limits.clone(),
                 execution_ms: 0,
                 active_since: None,
@@ -3644,6 +3768,7 @@ async fn create_team(
                     attachment_groups: Vec::new(),
                     restore_state: Some("active".into()),
                     resume_pending: false,
+                    resume_reason: None,
                     limits: limits.clone(),
                     execution_ms: 0,
                     active_since: None,
@@ -4630,6 +4755,7 @@ async fn add_team_agent_internal(
                 attachment_groups: Vec::new(),
                 restore_state: Some("active".into()),
                 resume_pending: false,
+                resume_reason: None,
                 limits: team.limits.clone().normalized(),
                 execution_ms: 0,
                 active_since: None,
@@ -4944,12 +5070,12 @@ async fn team_agent_action(
             })))
         }
         "resume" | "start" => {
-            ensure_chat_not_limited(&shared, &pane_id)?;
-            let result = shared
-                .roost
-                .prompt_agent(&pane_id, "Continue")
-                .await?;
-            set_chat_restore_state(&shared, &pane_id, "active");
+            let chat = {
+                let view = shared.view.read().unwrap_or_else(|e| e.into_inner());
+                view.find_chat(&pane_id).cloned()
+            }
+            .ok_or_else(|| ApiError::not_found(format!("chat {pane_id} not found")))?;
+            let result = resume_chat_impl(&shared, &chat).await?;
             Ok(Json(json!({
                 "ok": true,
                 "action": "resume",
@@ -6188,13 +6314,43 @@ async fn send_message(
         prompt.push_str(&format!("<!-- stormo-attachments:{} -->", group_id));
     }
 
-    let result = match shared.roost.prompt_agent(&chat.pane_id, &prompt).await {
+    let exited = chat.status == "exited";
+    if exited {
+        let context = chat_crash_context(&chat);
+        prompt = user_recovery_prompt(context.as_deref(), &prompt);
+    }
+    let result = async {
+        if exited {
+            ensure_agent_restarted(&shared, &chat).await?;
+            return shared
+                .roost
+                .prompt_agent(&chat.pane_id, &prompt)
+                .await
+                .map_err(ApiError::from);
+        }
+        match shared.roost.prompt_agent(&chat.pane_id, &prompt).await {
+            Ok(value) => Ok(value),
+            Err(err) if err.code == "agent_not_running" => {
+                let context = roost_agent_crash_context(&shared, &chat.pane_id).await;
+                let resumed_prompt = user_recovery_prompt(context.as_deref(), &prompt);
+                ensure_agent_restarted(&shared, &chat).await?;
+                shared
+                    .roost
+                    .prompt_agent(&chat.pane_id, &resumed_prompt)
+                    .await
+                    .map_err(ApiError::from)
+            }
+            Err(err) => Err(ApiError::from(err)),
+        }
+    }
+    .await;
+    let result = match result {
         Ok(v) => v,
         Err(err) => {
             for path in written_paths {
                 let _ = std::fs::remove_file(path);
             }
-            return Err(ApiError::from(err));
+            return Err(err);
         }
     };
 
@@ -6830,12 +6986,7 @@ async fn resume_chat(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let chat = get_chat(&shared, &id)?;
-    ensure_chat_not_limited(&shared, &id)?;
-    let result = shared
-        .roost
-        .prompt_agent(&chat.pane_id, "Continue")
-        .await?;
-    set_chat_restore_state(&shared, &id, "active");
+    let result = resume_chat_impl(&shared, &chat).await?;
     Ok(Json(json!({"ok": true, "action": "resume", "result": result})))
 }
 
@@ -6933,8 +7084,8 @@ async fn resume_team(
             c.limit_hit.is_none()
                 && c.restore_state.as_deref() != Some("canceled")
                 && (c.restore_state.as_deref() == Some("interrupted")
-                    || (c.has_session
-                        && !matches!(c.status.as_str(), "working" | "starting" | "exited")))
+                    || ((c.has_session || c.status == "exited")
+                        && !matches!(c.status.as_str(), "working" | "starting")))
         })
         .cloned()
         .collect();
@@ -6946,21 +7097,21 @@ async fn resume_team(
         ));
     }
     let mut results = Vec::new();
-    let mut first_error: Option<RoostError> = None;
+    let mut first_error: Option<ApiError> = None;
     let mut failed = 0usize;
     for chat in &paused {
-        match shared
-            .roost
-            .prompt_agent(&chat.pane_id, "Continue")
-            .await
-        {
+        match resume_chat_impl(&shared, chat).await {
             Ok(result) => {
-                set_chat_restore_state(&shared, &chat.id, "active");
                 results.push(json!({"chat_id": chat.id, "ok": true, "result": result}));
             }
             Err(err) => {
                 failed += 1;
-                results.push(json!({"chat_id": chat.id, "ok": false, "error": err.to_string()}));
+                results.push(json!({
+                    "chat_id": chat.id,
+                    "ok": false,
+                    "code": err.code,
+                    "error": err.message,
+                }));
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
@@ -6969,7 +7120,7 @@ async fn resume_team(
     }
     if failed == paused.len() {
         if let Some(err) = first_error {
-            return Err(ApiError::from(err));
+            return Err(err);
         }
     }
     Ok(Json(json!({
@@ -7424,6 +7575,7 @@ mod tests {
             attachment_groups: Vec::new(),
             restore_state: None,
             resume_pending: false,
+            resume_reason: None,
             limits: ExecutionLimits::default(),
             execution_ms: 0,
             active_since: None,
@@ -7454,6 +7606,10 @@ mod tests {
             status_label: "Idle".into(),
             interactive_ready: true,
             launch_pending: false,
+            exit_reason: None,
+            exit_output: None,
+            exit_unexpected: false,
+            restart_blocked: false,
             cwd: None,
             focused: false,
             session_path: Some(session_path.to_string()),

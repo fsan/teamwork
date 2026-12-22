@@ -180,6 +180,10 @@ impl AgentSandbox {
     pub fn env_pairs(&self, agent_name: &str) -> Vec<(&'static str, String)> {
         vec![
             ("PI_CODING_AGENT_DIR", self.pi_dir.clone()),
+            (
+                "STORMO_AGENT_EXIT_FILE",
+                format!("{}/pi-exit.json", self.pi_dir.trim_end_matches('/')),
+            ),
             ("HOME", self.home_dir.clone()),
             ("TMPDIR", self.tmp_dir.clone()),
             ("STORMO_AGENT_NAME", agent_name.to_string()),

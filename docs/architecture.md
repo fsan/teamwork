@@ -26,7 +26,11 @@
    - The entrypoint writes Pi's `models.json`/`settings.json`, configures `XDG_*` directories under
      `/data/roost` for persistence, installs `roost-agent-state.ts` plus the team and skill-tool
      policy extensions, and starts the server. The server persists its session snapshot under
-     `/data/roost/state/session.json` and restores panes/resume commands on restart.
+     `/data/roost/state/session.json` and restores panes/resume commands on restart. The `pi`
+     wrapper runs Pi as a child, records exit status/signal/OOM activity to
+     `STORMO_AGENT_EXIT_FILE` (`pi-exit.json` in the agent's private state), and returns the exit
+     status; Roost reads it when latching `process_exited` and exposes `exit_reason`,
+     `exit_output`, `exit_unexpected`, and `restart_blocked`.
    - Each chat corresponds to one pane with a Pi process (`agent.start` kind `pi`).
    - Per-chat environment (including proxy credentials) is passed to `workspace.create` /
      `tab.create` so the shell and subsequent Pi process inherit it.
@@ -44,7 +48,10 @@
 ## Data flow: sending a message
 
 1. Browser `POST /api/chats/{pane_id}/messages {"text": "..."}`.
-2. `app` calls Roost `agent.prompt` with the pane target.
+2. `app` calls Roost `agent.prompt` with the pane target. If the agent's process had exited
+   (`status: "exited"`), `app` first calls Roost `agent.restart` to relaunch `resume.sh` in the
+   existing pane, waits for the fresh Pi process to become interactive, and prefixes the prompt
+   with the recorded exit cause and an instruction to avoid repeating it.
 3. Roost writes the prompt into the pane PTY and submits it.
 4. Pi runs, appends events to its JSONL session file, and its Roost integration reports status
    changes (`working` → `idle`/`done`/`blocked`), and reconciles the reported process
@@ -241,12 +248,22 @@ Pi's keybindings define `escape` as interrupt (`app.interrupt`) and `ctrl+c` as 
 (`app.clear`). The app maps:
 
 - **Pause**: `agent.send_keys [esc]` — stops the current model/tool run, keeping the session alive.
-- **Resume**: `agent.prompt "Continue"` — restarts a paused run from the same session.
+- **Resume**: `agent.prompt "Continue"` — restarts a paused run from the same session. For an
+  exited process, Stormo calls Roost `agent.restart` (re-running the saved `resume.sh` in the
+  existing pane) and includes the exit cause in the Continue prompt.
 - **Team pause / resume**: `POST /api/teams/{id}/pause` and `/resume` apply pause/resume to each
-  team agent (resume targets agents whose restore state is `interrupted` or stopped idle agents
-  with a session). Agents that were actively running when the stack was stopped externally are
-  detected on startup, marked `interrupted`, and automatically sent `Continue` once their
-  restored panes are ready.
+  team agent (resume targets agents whose restore state is `interrupted`, stopped idle agents
+  with a session, or `exited` agents). Agents that were actively running when the stack was
+  stopped externally are detected on startup, marked `interrupted`, and automatically sent
+  `Continue` once their restored panes are ready.
+- **Killed-process recovery**: the app poller detects `status: "exited"` with a recorded
+  unexpected exit and, unless the chat is canceled/limited, marks it `interrupted` and calls
+  Roost `agent.restart`, then sends a `[Stormo auto-resume]` prompt containing the kill reason
+  and recent terminal tail with instructions to continue and avoid the cause. Roost tracks
+  unexpected exits per agent in a 5-minute window; after 3 exits it sets `restart_blocked`,
+  Stormo stops automatic restarts, and the UI declares the agent cannot continue automatically.
+  A normal user message or manual resume still relaunches the agent, with the crash context
+  followed by the user's message (`[Stormo recovery]`).
 - **Cancel**: `agent.send_keys [esc]`, wait 250 ms, then `[ctrl+c]` — interrupt and clear the input
   queue.
 - **Raw keys**: arbitrary Roost key names (`enter`, `tab`, `up`, `down`, `left`, `right`, `esc`,
@@ -295,5 +312,11 @@ pane (hidden/disabled for the last member).
   and empty messages; the file is picked up as soon as Roost reports its path.
 - Agent blocked on input: `status: blocked` surfaces a banner, key bar and terminal; `agent.prompt`
   may return `agent_blocked` (HTTP 409), which the UI explains.
+- Agent process killed/exited: the Pi wrapper records exit status/signal and cgroup OOM activity;
+  Roost marks the agent `exited` with `exit_reason`/`exit_output` instead of leaving stale
+  `working`. Stormo automatically relaunches and resumes it with the crash context, retrying
+  until 3 unexpected exits occur within 5 minutes; then it stops automatic restarts and shows
+  `Unable to continue` (`restart_blocked: true`) while still allowing a manual message/resume to
+  restart the agent.
 - Invalid proxy token / denied host: proxy returns `407` or `403` and logs the decision; the chat
   network modal shows the allow/deny reason.

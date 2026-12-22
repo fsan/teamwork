@@ -25,8 +25,8 @@ use crate::roost::RoostClient;
 use crate::pi_session::SessionCache;
 use crate::skill_tools::set_restore_state;
 use crate::state::{
-    build_view_observed, unix_ms, write_policy_file, AppView, ChatView, ExecutionLimits, LimitHit,
-    Store,
+    build_view_observed, continue_prompt, format_crash_context, unix_ms, write_policy_file,
+    AppView, ChatView, ExecutionLimits, LimitHit, Store,
 };
 
 pub struct Shared {
@@ -297,13 +297,19 @@ async fn auto_resume_pending(
     if !view.connected {
         return;
     }
-    let pending: Vec<(String, String)> = {
+    let pending: Vec<(String, String, Option<String>)> = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         store
             .chats
             .iter()
             .filter(|(_, meta)| meta.resume_pending)
-            .map(|(id, meta)| (id.clone(), meta.agent_name.clone().unwrap_or_default()))
+            .map(|(id, meta)| {
+                (
+                    id.clone(),
+                    meta.agent_name.clone().unwrap_or_default(),
+                    meta.resume_reason.clone(),
+                )
+            })
             .collect()
     };
     if pending.is_empty() {
@@ -312,7 +318,7 @@ async fn auto_resume_pending(
     }
     let now = unix_ms();
     let store_path = shared.cfg.data_dir.join("state.json");
-    for (chat_id, agent_name) in pending {
+    for (chat_id, agent_name, stored_reason) in pending {
         let Some(chat) = view.find_chat(&chat_id) else {
             continue;
         };
@@ -320,15 +326,106 @@ async fn auto_resume_pending(
             let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(meta) = store.chats.get_mut(&chat_id) {
                 meta.resume_pending = false;
+                meta.resume_reason = None;
                 store.save(&store_path);
+            }
+            continue;
+        }
+        // An exited agent stays in a live pane shell; relaunch its resume
+        // command first, then wait for the fresh process to report ready.
+        if chat.status == "exited" {
+            if chat.restart_blocked {
+                warn!(
+                    chat_id = %chat_id,
+                    reason = ?chat.exit_reason,
+                    "agent kept exiting repeatedly; automatic restart stopped"
+                );
+                attempts.remove(&chat_id);
+                let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(meta) = store.chats.get_mut(&chat_id) {
+                    meta.resume_pending = false;
+                    meta.resume_reason = None;
+                    store.save(&store_path);
+                }
+                continue;
+            }
+            let live_context = if chat.exit_unexpected {
+                Some(format_crash_context(
+                    chat.exit_reason.as_deref(),
+                    chat.exit_output.as_deref(),
+                ))
+            } else {
+                None
+            };
+            if let Some(context) = live_context {
+                let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(meta) = store.chats.get_mut(&chat_id) {
+                    meta.resume_reason = Some(context);
+                    store.save(&store_path);
+                }
+            }
+            let attempt = attempts.entry(chat_id.clone()).or_insert((0, 0));
+            let delay = ((attempt.1 as u64 + 1) * 1000).min(5000);
+            if now.saturating_sub(attempt.0) < delay {
+                continue;
+            }
+            attempt.0 = now;
+            attempt.1 = attempt.1.saturating_add(1);
+            match shared.roost.restart_agent(&chat.pane_id).await {
+                Ok(_) => {
+                    info!(
+                        chat_id = %chat_id,
+                        reason = ?chat.exit_reason,
+                        "automatically restarting exited agent"
+                    );
+                    if !agent_name.is_empty() {
+                        let _ = set_restore_state(
+                            &shared.cfg.agent_skills_dir,
+                            &agent_name,
+                            "interrupted",
+                        );
+                    }
+                }
+                Err(err) if err.code == "agent_not_resumable" || err.code == "agent_not_found" => {
+                    warn!(
+                        chat_id = %chat_id,
+                        error = %err,
+                        "agent cannot be resumed automatically"
+                    );
+                    attempts.remove(&chat_id);
+                    let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(meta) = store.chats.get_mut(&chat_id) {
+                        meta.resume_pending = false;
+                        meta.resume_reason = None;
+                        store.save(&store_path);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        chat_id = %chat_id,
+                        error = %err,
+                        "automatic restart attempt failed; will retry"
+                    );
+                }
             }
             continue;
         }
         // Wait until Roost has restored and initialized the pane.
         if chat.launch_pending
             || !chat.interactive_ready
-            || matches!(chat.status.as_str(), "working" | "starting" | "exited")
+            || matches!(chat.status.as_str(), "working" | "starting")
         {
+            continue;
+        }
+        if chat.status == "blocked" {
+            warn!(chat_id = %chat_id, "agent is waiting for input; skipping automatic resume");
+            attempts.remove(&chat_id);
+            let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(meta) = store.chats.get_mut(&chat_id) {
+                meta.resume_pending = false;
+                meta.resume_reason = None;
+                store.save(&store_path);
+            }
             continue;
         }
         let attempt = attempts.entry(chat_id.clone()).or_insert((0, 0));
@@ -338,15 +435,27 @@ async fn auto_resume_pending(
         }
         attempt.0 = now;
         attempt.1 = attempt.1.saturating_add(1);
-        match shared.roost.prompt_agent(&chat.pane_id, "Continue").await {
+        let context = stored_reason.or_else(|| {
+            if chat.exit_unexpected {
+                Some(format_crash_context(
+                    chat.exit_reason.as_deref(),
+                    chat.exit_output.as_deref(),
+                ))
+            } else {
+                None
+            }
+        });
+        let prompt = continue_prompt(context.as_deref());
+        match shared.roost.prompt_agent(&chat.pane_id, &prompt).await {
             Ok(_) => {
-                info!(chat_id = %chat_id, "automatically resumed agent interrupted by restart");
+                info!(chat_id = %chat_id, "automatically resumed agent");
                 attempts.remove(&chat_id);
                 {
                     let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(meta) = store.chats.get_mut(&chat_id) {
                         meta.restore_state = Some("active".into());
                         meta.resume_pending = false;
+                        meta.resume_reason = None;
                         store.save(&store_path);
                     }
                 }

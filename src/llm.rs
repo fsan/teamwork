@@ -15,6 +15,9 @@ struct HttpUrl {
 
 fn parse_http_url(raw: &str) -> Result<HttpUrl, String> {
     let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("LLM_BASE_URL contains invalid whitespace/control characters".to_string());
+    }
     let rest = if let Some(rest) = trimmed.strip_prefix("http://") {
         rest
     } else if trimmed.starts_with("https://") {
@@ -118,6 +121,11 @@ fn value_to_text(v: &Value) -> Option<String> {
 /// Calls an OpenAI-compatible `/chat/completions` endpoint over plain HTTP.
 /// Agents and this server talk to the internal `model-relay`, which forwards
 /// to the actual upstream LLM (including TLS if needed).
+fn relay_endpoint(cfg: &Config, base_url: &str) -> bool {
+    let relay = cfg.model_relay_url.trim().trim_end_matches('/');
+    !relay.is_empty() && base_url.trim_start().starts_with(relay)
+}
+
 pub async fn chat_completion(
     cfg: &Config,
     base_url: &str,
@@ -165,7 +173,7 @@ pub async fn chat_completion(
     } else {
         format!("{}:{}", url.host, url.port)
     };
-    let api_key = api_key.trim();
+    let api_key = api_key.trim().replace(['\r', '\n'], "");
     let mut request = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         url.path,
@@ -174,6 +182,13 @@ pub async fn chat_completion(
     );
     if !api_key.is_empty() {
         request.push_str(&format!("Authorization: Bearer {api_key}\r\n"));
+    }
+    if relay_endpoint(cfg, base) {
+        let token = crate::providers::ensure_relay_token(cfg);
+        let token = token.replace(['\r', '\n'], "");
+        if !token.is_empty() {
+            request.push_str(&format!("X-Stormo-Relay-Token: {token}\r\n"));
+        }
     }
     request.push_str("\r\n");
 

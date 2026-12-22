@@ -1,6 +1,6 @@
-FROM rust:bookworm AS sandbox-builder
+FROM rust:bookworm@sha256:348bbd81d9ca743b08e1093f830fb4c0460cedbf34e99689bb8f68872a33efd8 AS sandbox-builder
 ARG STORMO_LANDLOCK_ENABLED=1
-ARG STORMO_LANDLOCK_AUTO_DISABLE=1
+ARG STORMO_LANDLOCK_AUTO_DISABLE=0
 WORKDIR /build
 COPY docker/landlock-exec.c ./landlock-exec.c
 RUN set -eux; \
@@ -17,12 +17,12 @@ RUN set -eux; \
       -DSTORMO_LANDLOCK_AUTO_DISABLE=${STORMO_LANDLOCK_AUTO_DISABLE} \
       -o stormo-sandbox landlock-exec.c
 
-FROM rust:bookworm AS roost-builder
+FROM rust:bookworm@sha256:348bbd81d9ca743b08e1093f830fb4c0460cedbf34e99689bb8f68872a33efd8 AS roost-builder
 WORKDIR /build
 COPY roost ./roost
 RUN cargo build --release --locked --manifest-path roost/Cargo.toml
 
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 
 ARG PI_VERSION=1.10.0
 # Bump when the sandbox runtime (landlock-exec.c or pi-wrapper.sh) changes to make stale sandbox images easy to spot.
@@ -34,13 +34,18 @@ RUN apt-get update \
   && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
   && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@${PI_VERSION}
+# Install Pi from a committed lockfile so transitive dependencies and their
+# integrity hashes are pinned (no floating global npm resolution).
+WORKDIR /opt/pi
+COPY docker/pi-package.json ./package.json
+COPY docker/pi-package-lock.json ./package-lock.json
+RUN npm ci --ignore-scripts --no-audit --no-fund
 
 COPY --from=roost-builder /build/roost/target/release/roost /usr/local/bin/roost
 COPY --from=sandbox-builder /build/stormo-sandbox /usr/local/bin/stormo-sandbox
 COPY docker/pi-wrapper.sh /usr/local/bin/pi-wrapper.sh
 RUN set -eux; \
-    mv /usr/local/bin/pi /usr/local/bin/pi-real; \
+    ln -sf /opt/pi/node_modules/.bin/pi /usr/local/bin/pi-real; \
     cp /usr/local/bin/pi-wrapper.sh /usr/local/bin/pi; \
     rm /usr/local/bin/pi-wrapper.sh; \
     chmod +x /usr/local/bin/pi /usr/local/bin/roost /usr/local/bin/stormo-sandbox

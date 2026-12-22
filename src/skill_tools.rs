@@ -44,6 +44,7 @@ impl PreparedAgentSkills {
         }
         fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create runtime skill dir '{}': {e}", dir.display()))?;
+        let _ = set_mode(&dir, 0o700);
         let allowed_tools: HashSet<&str> = skill_tools.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         let mut blocked_dirs = Vec::new();
@@ -211,7 +212,7 @@ pub fn write_agent_skill_policy(
         .map_err(|e| format!("cannot serialize skill policy: {e}"))?;
     fs::write(&path, bytes)
         .map_err(|e| format!("cannot write skill policy '{}': {e}", path.display()))?;
-    set_mode(&path, 0o644)
+    set_mode(&path, 0o600)
 }
 
 fn shell_quote(value: &str) -> String {
@@ -271,12 +272,12 @@ pub fn write_resume_script(
     let path = dir.join("resume.sh");
     fs::write(&path, script)
         .map_err(|e| format!("cannot write resume script '{}': {e}", path.display()))?;
-    set_mode(&path, 0o644)?;
+    set_mode(&path, 0o600)?;
     let state_path = dir.join(".stormo-restore");
     if !state_path.exists() {
         fs::write(&state_path, "active")
             .map_err(|e| format!("cannot write restore state '{}': {e}", state_path.display()))?;
-        set_mode(&state_path, 0o644)?;
+        set_mode(&state_path, 0o600)?;
     }
     Ok(path)
 }
@@ -321,6 +322,7 @@ pub fn patch_resume_script_env(
     if updated != text {
         fs::write(&path, updated)
             .map_err(|e| format!("cannot write resume script '{}': {e}", path.display()))?;
+        set_mode(&path, 0o600)?;
     }
     Ok(())
 }
@@ -369,7 +371,7 @@ pub fn patch_resume_script_cwd(
     if updated != text {
         fs::write(&path, updated)
             .map_err(|e| format!("cannot write resume script '{}': {e}", path.display()))?;
-        set_mode(&path, 0o644)?;
+        set_mode(&path, 0o600)?;
     }
     Ok(())
 }
@@ -387,7 +389,7 @@ pub fn set_restore_state(
     let path = dir.join(".stormo-restore");
     fs::write(&path, state.trim())
         .map_err(|e| format!("cannot write restore state '{}': {e}", path.display()))?;
-    set_mode(&path, 0o644)
+    set_mode(&path, 0o600)
 }
 
 pub fn remove_agent_skills(agent_skills_dir: &Path, agent_name: &str) {
@@ -413,7 +415,7 @@ pub fn remove_agent_skills(agent_skills_dir: &Path, agent_name: &str) {
 fn copy_skill_tree(src: &Path, dst: &Path, allow_tools: bool) -> Result<(), String> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("cannot create runtime dir '{}': {e}", dst.display()))?;
-    set_mode(dst, 0o755)?;
+    set_mode(dst, 0o700)?;
     let mut entries: Vec<_> = fs::read_dir(src)
         .map_err(|e| format!("cannot read skill dir '{}': {e}", src.display()))?
         .flatten()
@@ -431,13 +433,6 @@ fn copy_skill_tree(src: &Path, dst: &Path, allow_tools: bool) -> Result<(), Stri
             copy_skill_tree(&entry.path(), &target, allow_tools)?;
         } else if file_type.is_file() {
             let source = entry.path();
-            fs::copy(&source, &target).map_err(|e| {
-                format!(
-                    "cannot copy skill file '{}' to '{}': {e}",
-                    source.display(),
-                    target.display()
-                )
-            })?;
             let source_mode = fs::metadata(&source)
                 .map(|m| {
                     #[cfg(unix)]
@@ -453,8 +448,22 @@ fn copy_skill_tree(src: &Path, dst: &Path, allow_tools: bool) -> Result<(), Stri
                 })
                 .unwrap_or(0o644);
             let source_exec = (source_mode & 0o111) != 0;
-            let executable = allow_tools && (source_exec || looks_executable(&source));
-            set_mode(&target, if executable { 0o755 } else { 0o644 })?;
+            let executable = source_exec || looks_executable(&source);
+            // Blocked skills do not carry executables at all. This enforces the
+            // policy even when a tool-call guard can be bypassed by an unusual
+            // shell invocation or script interpreter.
+            if !allow_tools && executable {
+                continue;
+            }
+            fs::copy(&source, &target).map_err(|e| {
+                format!(
+                    "cannot copy skill file '{}' to '{}': {e}",
+                    source.display(),
+                    target.display()
+                )
+            })?;
+            let mode = if allow_tools && executable { 0o700 } else { 0o600 };
+            set_mode(&target, mode)?;
         }
     }
     Ok(())
@@ -473,12 +482,6 @@ fn set_mode(_path: &Path, _mode: u32) -> Result<(), String> {
 }
 
 fn copy_support_file(src: &Path, dst: &Path, allow_tools: bool) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;
-    }
-    fs::copy(src, dst)
-        .map_err(|e| format!("cannot copy '{}' to '{}': {e}", src.display(), dst.display()))?;
     let source_mode = fs::metadata(src)
         .map(|m| {
             #[cfg(unix)]
@@ -494,8 +497,17 @@ fn copy_support_file(src: &Path, dst: &Path, allow_tools: bool) -> Result<(), St
         })
         .unwrap_or(0o644);
     let source_exec = (source_mode & 0o111) != 0;
-    let executable = allow_tools && (source_exec || looks_executable(src));
-    set_mode(dst, if executable { 0o755 } else { 0o644 })
+    let executable = source_exec || looks_executable(src);
+    if !allow_tools && executable {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;
+    }
+    fs::copy(src, dst)
+        .map_err(|e| format!("cannot copy '{}' to '{}': {e}", src.display(), dst.display()))?;
+    set_mode(dst, if allow_tools && executable { 0o700 } else { 0o600 })
 }
 
 fn looks_executable(path: &Path) -> bool {
@@ -646,11 +658,11 @@ mod tests {
         let prepared = PreparedAgentSkills::prepare(&runtime_base, "agent-one", &[skill.clone()], &[]).unwrap();
         let out = prepared.skills()[0].path.clone();
         let out = Path::new(&out);
-        assert_eq!(fs::metadata(out.join("SKILL.md")).unwrap().permissions().mode() & 0o777, 0o644);
-        assert_eq!(fs::metadata(out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o644);
-        assert_eq!(fs::metadata(out.join("bin/tool")).unwrap().permissions().mode() & 0o777, 0o644);
-        assert_eq!(fs::metadata(out.join("data.txt")).unwrap().permissions().mode() & 0o777, 0o644);
-        assert_eq!(fs::metadata(out.join("scripts")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(out.join("SKILL.md")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!out.join("scripts/run.sh").exists());
+        assert!(!out.join("bin/tool").exists());
+        assert_eq!(fs::metadata(out.join("data.txt")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(out.join("scripts")).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(prepared.blocked_dirs(), vec![out.to_string_lossy().to_string()]);
         drop(prepared);
         assert!(!runtime_base.join("agent-one").exists());
@@ -684,9 +696,9 @@ mod tests {
         .unwrap();
         let out = prepared.skills()[0].path.clone();
         let out = Path::new(&out);
-        assert_eq!(fs::metadata(out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(fs::metadata(out.join("bin/tool")).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(fs::metadata(out.join("data.txt")).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::metadata(out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(out.join("bin/tool")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(out.join("data.txt")).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(prepared.blocked_dirs().is_empty());
         // Keep runtime dir when creation succeeds.
         let runtime_dir = runtime_base.join("agent-two");
@@ -735,8 +747,8 @@ mod tests {
         .unwrap();
         let allowed_out = Path::new(&prepared.skills()[0].path);
         let blocked_out = Path::new(&prepared.skills()[1].path);
-        assert_eq!(fs::metadata(allowed_out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o755);
-        assert_eq!(fs::metadata(blocked_out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::metadata(allowed_out.join("scripts/run.sh")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(!blocked_out.join("scripts/run.sh").exists());
         assert_eq!(prepared.blocked_dirs(), vec![blocked_out.to_string_lossy().to_string()]);
         let _ = fs::remove_dir_all(&root);
     }

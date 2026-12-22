@@ -12,6 +12,7 @@ const ROOST_ENV = process.env.ROOST_ENV;
 const socketPath = process.env.ROOST_SOCKET_PATH;
 const paneId = process.env.ROOST_PANE_ID;
 const resumeScript = process.env.STORMO_RESUME_SCRIPT;
+const roostAgentToken = process.env.STORMO_ROOST_AGENT_TOKEN || "";
 const source = "roost:pi";
 
 function enabled() {
@@ -37,8 +38,12 @@ function sendRequestAttempt(request: unknown, timeoutMs: number): Promise<boolea
     };
 
     const socket = net.createConnection(socketPath!);
+    const payload =
+      request && typeof request === "object"
+        ? { ...(request as Record<string, unknown>), auth: roostAgentToken }
+        : request;
     socket.on("error", () => finish(false));
-    socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.on("connect", () => socket.write(`${JSON.stringify(payload)}\n`));
     socket.on("data", () => finish(true));
     socket.on("end", () => finish(false));
     timeout = setTimeout(() => finish(false), timeoutMs);

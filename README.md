@@ -564,6 +564,12 @@ Key `app` environment variables (defaults in parentheses):
 - `DEFAULT_NETWORK_POLICY` (`allowlist`; `none` / `allowlist` / `unrestricted`)
 - `NETWORK_DEFAULT_ALLOW` (comma-separated default allowlist for new chats)
 - `MAX_TERMINAL_LINES` (`240`)
+- `MAX_CHATS` (`32`), `MAX_TEAMS` (`16`), `MAX_CONCURRENT_REQUESTS` (`16`),
+  `MAX_SSE_CONNECTIONS` (`64`) — resource caps against accidental or abusive growth
+- `STORMO_ALLOWED_HOSTS` (`localhost,127.0.0.1,::1,app`) — extra Host header names
+  allowed in addition to IP literals (set this if you use a custom domain; cross-origin
+  browser requests and DNS-rebinding Hosts are rejected by default)
+- `RELAY_TOKEN_FILE` (`/data/relay/relay.token`) — shared internal model-relay token
 
 See `.env.example` for Compose-level settings (port, LLM provider/model/upstream, versions).
 
@@ -608,11 +614,12 @@ relay containers are tiny Python scripts in `docker/`.
     unavailable, the launcher logs `workspace_isolation=mountns_unavailable:...` and falls back to
     Landlock alone.
   - **Landlock allow-list + seccomp:** inside the namespace an agent can read/write/execute its
-    workspace root, read/write/execute `/tmp` (many CLI tools hard-code it instead of honoring
-    `TMPDIR`), read/write its own private Pi state under `/data/agent-state/<agent>` (sessions,
-    `HOME`, `TMPDIR`, `models.json`, settings, extensions), read its own runtime skill copy under
-    `/data/agent-skills/<agent>` (execute only when that skill's tools are enabled), read the shared
-    `/data/agent-skills` tree read-only, and read/list the `/workspace` parent but not write it.
+    workspace root, read/write/execute its own private `/tmp` tmpfs (mount-namespace isolated),
+    read/write its own private Pi state under `/data/agent-state/<agent>` (sessions, `HOME`,
+    `TMPDIR`, `models.json`, settings, extensions), and read/execute its own runtime skill copy
+    under `/data/agent-skills/<agent>` (execute only when that skill's tools are enabled). It can
+    read its own `/proc/<pid>` entry and a small set of harmless `/proc` files, but not other
+    agents' `/proc` entries, the shared `/data/agent-skills` tree, or `/workspace` siblings.
     Other agents' private state, sessions, and workspace folders remain denied (`EACCES`) or hidden.
   A team shares its workspace folder, so teammates can collaborate on the same files, while a
   different workspace/team with a distinct folder such as `/workspace/project-b` cannot see or modify
@@ -620,23 +627,22 @@ relay containers are tiny Python scripts in `docker/`.
   share that subtree; set a distinct folder such as `/workspace/<workspace-name>` to isolate one.
   The app container and the UI/API file browser are not sandboxed, so users can still view, upload,
   download, and manage all files under `./workspace` as before. Set `AGENT_SANDBOX=0` to disable.
-  **Landlock defaults:** enabled on Linux/native filesystems, and **disabled by default on macOS
-  Docker Desktop** host bind mounts (FUSE/virtiofs/9p) where Landlock rules can stop matching after
-  FUSE inode revalidation; the seccomp filter and mount-namespace workspace isolation always remain
-  active. Build with `LANDLOCK_ENABLED=0` to disable Landlock everywhere by default, or
-  `LANDLOCK_AUTO_DISABLE=0` to strictly enforce Landlock even on macOS/shared mounts (failed
-  workspace preflight becomes a hard error). Runtime `STORMO_SANDBOX_LANDLOCK=1` / `=0` forces it
-  on/off per launch. Each launch's `stormo-sandbox.log` records `version`, `root`,
-  `boundary_root`, `workspace_fs`, `workspace_isolation=mountns|mountns_unavailable:...`,
-  `landlock_enabled_default=0|1`, `landlock_auto_disable=0|1`, `landlock=applied` /
-  `disabled_by_default` / `disabled_shared_workspace_fs` / `disabled_preflight_failed` /
-  `strict_preflight_failed`, and `selftest workspace_read/write=ok|error:...` lines.
-  Remaining caveats: agents can still reach the Roost control socket and read `/proc` process
-  metadata, and same-uid agents should still be treated as trusted against kernel-level escapes.
-  Existing chats created before the upgrade keep their old env until recreated/restarted (legacy
-  scripts fall back to sandboxing their current cwd).
+  **Landlock defaults:** enabled by default and **fail-closed**: if workspace preflight fails the
+  agent refuses to start (exit 126) rather than running unsandboxed. Build with
+  `LANDLOCK_ENABLED=0` to disable Landlock everywhere (not recommended); runtime
+  `STORMO_SANDBOX_LANDLOCK=1` / `=0` forces it on/off per launch. Each launch's
+  `stormo-sandbox.log` records `version`, `root`, `boundary_root`, `workspace_fs`,
+  `workspace_isolation=mountns|mountns_unavailable:...`, `landlock_enabled_default=0|1`,
+  `landlock=applied` / `disabled_by_default` / `disabled_by_env`, and
+  `selftest workspace_read/write=ok|error:...` lines.
+  Remaining caveats: same-uid agents should still be treated as trusted against kernel-level
+  escapes. The Roost control socket requires an admin token (the app/CLI) or a per-pane agent
+  token limited to reporting that pane; existing team chats from older versions receive new
+  per-member tokens on startup and should be restarted once to pick them up.
 - Internet policy is enforced at the network-proxy layer (`agentnet` is internal). Agents can still
   reach the model relay and other services on `agentnet` (`model-relay`, `egress-proxy`).
 - The egress proxy accepts only chat tokens present in `policies.json`; tokens are random 128-bit
-  UUIDs and are injected per pane. Deleting a chat removes its token. The access log records tokens,
-  agent names and chat IDs — keep `policy-data` private.
+  UUIDs and are injected per pane. Deleting a chat removes its token. Access logs record a
+  truncated SHA-256 token id (not the raw token), agent names and chat IDs. Private/reserved IP
+  targets and internal hostnames are blocked by DNS resolution checks; model hosts are matched as
+  exact `host:port` pairs and still obey the agent's `none` policy.

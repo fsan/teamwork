@@ -399,6 +399,14 @@ pub struct ChatMeta {
     #[serde(default)]
     pub created_at: u64,
     pub token: String,
+    /// Per-agent capability token used to authenticate the Pi extension's
+    /// narrow Roost status-reporting RPCs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roost_agent_token: Option<String>,
+    /// Per-member team authorization token. Each team member gets a distinct
+    /// token so the server can derive caller identity without trusting `from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_member_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -527,6 +535,12 @@ impl Store {
             }
             meta.skill_tools
                 .retain(|id| meta.skills.iter().any(|skill| skill == id));
+            if meta.roost_agent_token.is_none() {
+                meta.roost_agent_token = Some(uuid::Uuid::new_v4().simple().to_string());
+            }
+            if meta.team_id.is_some() && meta.team_member_token.is_none() {
+                meta.team_member_token = Some(uuid::Uuid::new_v4().simple().to_string());
+            }
         }
         for team in store.teams.values_mut() {
             if team.allow_skill_tools && team.skill_tools.is_empty() {
@@ -545,6 +559,14 @@ impl Store {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, json).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &tmp,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
                 let _ = std::fs::rename(&tmp, path);
             }
         }
@@ -563,6 +585,8 @@ impl Store {
             },
             created_at: unix_ms(),
             token: uuid::Uuid::new_v4().simple().to_string(),
+            roost_agent_token: Some(uuid::Uuid::new_v4().simple().to_string()),
+            team_member_token: None,
             team_id: None,
             team_role: None,
             skills: Vec::new(),
@@ -997,6 +1021,8 @@ pub fn build_view_observed(
                 },
                 created_at: now,
                 token: uuid::Uuid::new_v4().simple().to_string(),
+                roost_agent_token: Some(uuid::Uuid::new_v4().simple().to_string()),
+                team_member_token: None,
                 team_id: None,
                 team_role: None,
                 skills: Vec::new(),
@@ -1548,6 +1574,11 @@ pub fn write_policy_file(cfg: &Config, store: &Store) {
     if let Ok(json) = serde_json::to_string_pretty(&file) {
         let tmp = cfg.policy_file.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
             let _ = std::fs::rename(&tmp, &cfg.policy_file);
         }
     }

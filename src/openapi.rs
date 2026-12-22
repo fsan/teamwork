@@ -1047,7 +1047,7 @@ pub fn spec() -> Value {
                 "get": {
                     "tags": ["Teams"],
                     "summary": "Team roster (agent-authenticated)",
-                    "description": "Called by agents with the shared team token injected as STORMO_TEAM_TOKEN.",
+                    "description": "Called by agents with their per-member STORMO_TEAM_TOKEN; the caller identity is derived from the token and `from` is optional and verified.",
                     "parameters": [
                         { "name": "X-Team-Token", "in": "header", "required": true, "schema": { "type": "string" } }
                     ],

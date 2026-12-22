@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -108,7 +109,166 @@ pub fn router(shared: std::sync::Arc<Shared>) -> Router {
         .route("/api/chats/{id}/network", put(update_network))
         .route("/api/network/log", get(network_log))
         .layer(DefaultBodyLimit::max(25 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            shared.clone(),
+            security_guard,
+        ))
         .with_state(shared)
+}
+
+fn request_host_only(raw: &str) -> String {
+    let value = raw.trim();
+    let host_part = if let Some(rest) = value.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        if !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
+            host
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+    host_part
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn host_is_allowed(raw_host: &str, cfg: &Config) -> bool {
+    let host = request_host_only(raw_host);
+    if host.is_empty() {
+        return false;
+    }
+    if cfg.allowed_hosts.iter().any(|allowed| allowed == &host) {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_unspecified(),
+        Err(_) => false,
+    }
+}
+
+fn origin_matches_host(origin: &str, host_header: &str) -> bool {
+    let origin = origin.trim();
+    if origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .or_else(|| origin.strip_prefix("HTTP://"))
+        .or_else(|| origin.strip_prefix("HTTPS://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    if rest.contains('@') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    !authority.is_empty()
+        && authority.eq_ignore_ascii_case(host_header.trim().trim_end_matches('/'))
+}
+
+async fn security_guard(
+    State(shared): State<std::sync::Arc<Shared>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let cfg = &shared.cfg;
+    let headers = req.headers();
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(host_header) = host_header else {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_host",
+            "Host header is required",
+        )
+        .into_response();
+    };
+    if !host_is_allowed(host_header, cfg) {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "host_not_allowed",
+            "Host header is not allowed (set STORMO_ALLOWED_HOSTS for custom hostnames)",
+        )
+        .into_response();
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !origin_matches_host(origin, host_header) {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "cross_origin_rejected",
+                "cross-origin requests are not allowed",
+            )
+            .into_response();
+        }
+    }
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+    {
+        let site = site.trim().to_ascii_lowercase();
+        if site != "same-origin" && site != "none" {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "cross_site_rejected",
+                "cross-site requests are not allowed",
+            )
+            .into_response();
+        }
+    }
+    let is_api = req.uri().path().starts_with("/api/");
+    let method = req.method().clone();
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        "permissions-policy",
+        header::HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    if is_api || method != Method::GET {
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
+}
+
+fn try_admit(shared: &Shared) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    shared.admission.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "server_busy",
+            "too many concurrent operations; retry shortly",
+        )
+    })
 }
 
 struct ApiError {
@@ -237,7 +397,15 @@ async fn get_state(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> 
     Json(json!(view))
 }
 
-async fn events(State(shared): State<std::sync::Arc<Shared>>) -> impl IntoResponse {
+async fn events(State(shared): State<std::sync::Arc<Shared>>) -> Response {
+    let Ok(sse_permit) = shared.sse_slots.clone().try_acquire_owned() else {
+        return ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_sse_connections",
+            "too many event streams are already open",
+        )
+        .into_response();
+    };
     let initial = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut rx = shared.tx.subscribe();
     let (tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
@@ -247,6 +415,7 @@ async fn events(State(shared): State<std::sync::Arc<Shared>>) -> impl IntoRespon
     }
 
     tokio::spawn(async move {
+        let _sse_permit = sse_permit;
         loop {
             match rx.recv().await {
                 Ok(view) => {
@@ -266,7 +435,9 @@ async fn events(State(shared): State<std::sync::Arc<Shared>>) -> impl IntoRespon
         }
     });
 
-    Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    Sse::new(ReceiverStream::new(sse_rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }
 
 #[derive(Debug, Clone)]
@@ -344,7 +515,7 @@ async fn get_models(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value>
     let templates: Vec<Value> = store
         .providers
         .iter()
-        .map(|p| serde_json::to_value(p).unwrap_or(Value::Null))
+        .map(providers::redacted_template)
         .collect();
     Json(json!({
         "default_provider": d.provider,
@@ -398,16 +569,54 @@ fn normalize_provider_input(
         Some(list) => list,
         None => base.models.clone(),
     };
+    // API responses redact secrets. An empty api_key or an empty env value on
+    // update means "keep the existing secret" rather than wiping it.
+    let api_key = match input.api_key {
+        Some(value) if !value.trim().is_empty() => Some(value),
+        _ => base.api_key.clone(),
+    };
+    let env = match input.env {
+        Some(map) => {
+            let mut merged = BTreeMap::new();
+            for (key, value) in map {
+                if value.trim().is_empty() {
+                    if let Some(existing) = base.env.get(&key) {
+                        merged.insert(key, existing.clone());
+                    }
+                } else {
+                    merged.insert(key, value);
+                }
+            }
+            merged
+        }
+        None => base.env.clone(),
+    };
+    let headers = match input.headers {
+        Some(map) => {
+            let mut merged = BTreeMap::new();
+            for (key, value) in map {
+                if value.trim().is_empty() {
+                    if let Some(existing) = base.headers.get(&key) {
+                        merged.insert(key, existing.clone());
+                    }
+                } else {
+                    merged.insert(key, value);
+                }
+            }
+            merged
+        }
+        None => base.headers.clone(),
+    };
     let template = ProviderTemplate {
         id,
         name: input.name.unwrap_or(base.name),
         provider: input.provider.unwrap_or(base.provider),
         api: input.api.or(base.api),
         base_url: input.base_url.or(base.base_url),
-        api_key: input.api_key.or(base.api_key),
+        api_key,
         auth_header: input.auth_header.or(base.auth_header),
-        headers: input.headers.unwrap_or(base.headers),
-        env: input.env.unwrap_or(base.env),
+        headers,
+        env,
         compat: input.compat.or(base.compat),
         via_relay: input.via_relay.or(base.via_relay),
         models,
@@ -460,7 +669,11 @@ async fn create_provider(
     check_provider_unique(&store, &template)?;
     store.providers.push(template.clone());
     persist_store(&shared, &store);
-    Ok(Json(json!({"ok": true, "provider": template, "providers": store.providers})))
+    Ok(Json(json!({
+        "ok": true,
+        "provider": providers::redacted_template(&template),
+        "providers": providers::providers_payload(&store)["providers"].clone(),
+    })))
 }
 
 async fn update_provider(
@@ -481,7 +694,11 @@ async fn update_provider(
         *slot = template.clone();
     }
     persist_store(&shared, &store);
-    Ok(Json(json!({"ok": true, "provider": template, "providers": store.providers})))
+    Ok(Json(json!({
+        "ok": true,
+        "provider": providers::redacted_template(&template),
+        "providers": providers::providers_payload(&store)["providers"].clone(),
+    })))
 }
 
 async fn delete_provider(
@@ -506,7 +723,11 @@ async fn delete_provider(
         store.settings.default_provider = None;
     }
     persist_store(&shared, &store);
-    Ok(Json(json!({"ok": true, "id": id, "providers": store.providers})))
+    Ok(Json(json!({
+        "ok": true,
+        "id": id,
+        "providers": providers::providers_payload(&store)["providers"].clone(),
+    })))
 }
 
 async fn get_workspaces(State(shared): State<std::sync::Arc<Shared>>) -> Json<Value> {
@@ -1811,6 +2032,7 @@ async fn upload_skill(
     Query(q): Query<UploadSkillQuery>,
     mut multipart: Multipart,
 ) -> Result<Json<Value>, ApiError> {
+    let _permit = try_admit(&shared)?;
     let mut filename: Option<String> = None;
     let mut data: Option<Vec<u8>> = None;
     while let Some(field) = multipart
@@ -1948,6 +2170,11 @@ fn write_agent_system_prompt(
         .map_err(|e| format!("cannot create agent runtime dir '{}': {e}", dir.display()))?;
     std::fs::write(&path, system_prompt)
         .map_err(|e| format!("cannot write agent system prompt '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(Some(cli_safe_arg(&path.to_string_lossy())))
 }
 
@@ -2218,6 +2445,23 @@ async fn create_chat(
     State(shared): State<std::sync::Arc<Shared>>,
     Json(req): Json<CreateChatRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let _permit = try_admit(&shared)?;
+    let current_chats = shared
+        .view
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .chats
+        .len();
+    if current_chats >= shared.cfg.max_chats {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "chat_limit_reached",
+            format!(
+                "maximum number of chats ({}) reached; delete a chat before creating another",
+                shared.cfg.max_chats
+            ),
+        ));
+    }
     let cfg = shared.cfg.clone();
     let defaults = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -2294,6 +2538,7 @@ async fn create_chat(
     )
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "skill_runtime_error", e))?;
     let token = uuid::Uuid::new_v4().simple().to_string();
+    let roost_agent_token = uuid::Uuid::new_v4().simple().to_string();
     let proxy_url = cfg.proxy_url_for_token(&token);
 
     let provider_raw = req
@@ -2389,6 +2634,7 @@ async fn create_chat(
         set_env(key, no_proxy);
     }
     set_env("STORMO_SKILL_TOOLS_ALLOWED", if allow_skill_tools { "1" } else { "0" });
+    set_env("STORMO_ROOST_AGENT_TOKEN", &roost_agent_token);
     let blocked_skill_dirs = prepared_skills.blocked_dirs();
     set_env("STORMO_BLOCKED_SKILL_DIRS", &blocked_skill_dirs.join(":"));
     write_agent_skill_policy(
@@ -2454,7 +2700,7 @@ async fn create_chat(
     let (pane_id, workspace_id, tab_id, created_new_workspace) = if let Some(ws) = existing_ws {
         let result = shared
             .roost
-            .create_tab(&ws.id, &chat_cwd, &tab_label, env_json)
+            .create_tab(&ws.id, &chat_cwd, &tab_label, env_json, &roost_agent_token)
             .await?;
         let pane_id = extract_string(&result, &["root_pane", "pane_id"])
             .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", "tab.create returned no pane id"))?;
@@ -2477,7 +2723,7 @@ async fn create_chat(
             });
         let result = shared
             .roost
-            .create_workspace(&chat_cwd, &workspace_label, env_json)
+            .create_workspace(&chat_cwd, &workspace_label, env_json, &roost_agent_token)
             .await?;
         let pane_id = extract_string(&result, &["root_pane", "pane_id"])
             .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "roost_bad_response", "workspace.create returned no pane id"))?;
@@ -2506,6 +2752,8 @@ async fn create_chat(
                 network: network.clone(),
                 created_at: unix_ms(),
                 token,
+                roost_agent_token: Some(roost_agent_token.clone()),
+                team_member_token: None,
                 team_id: None,
                 team_role: None,
                 skills: skill_ids.clone(),
@@ -2740,6 +2988,7 @@ async fn plan_team(
     State(shared): State<std::sync::Arc<Shared>>,
     Json(req): Json<PlanTeamRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let _permit = try_admit(&shared)?;
     let task = sanitize_team_text(req.task.as_deref().unwrap_or(""), 4000, true);
     if task.trim().is_empty() {
         return Err(ApiError::bad_request("describe the task to plan a team"));
@@ -3113,6 +3362,8 @@ struct PlannedTeamAgent {
     skill_tools: Vec<String>,
     allow_skill_tools: bool,
     token: String,
+    team_member_token: String,
+    roost_agent_token: String,
     network: NetworkPolicy,
     session_id: String,
 }
@@ -3155,7 +3406,6 @@ fn build_team_agent_env(
     agent: &PlannedTeamAgent,
     agent_sandbox: &AgentSandbox,
     team_id: &str,
-    team_token: &str,
     master_name: &str,
     context: &str,
     blocked_skill_dirs: &[String],
@@ -3189,7 +3439,8 @@ fn build_team_agent_env(
     }
     set_env("STORMO_APP_URL", "http://app:3000");
     set_env("STORMO_TEAM_ID", team_id);
-    set_env("STORMO_TEAM_TOKEN", team_token);
+    set_env("STORMO_TEAM_TOKEN", &agent.team_member_token);
+    set_env("STORMO_ROOST_AGENT_TOKEN", &agent.roost_agent_token);
     set_env("STORMO_AGENT_NAME", &agent.agent_name);
     set_env("STORMO_MASTER_AGENT", master_name);
     set_env("STORMO_TEAM_CONTEXT", context);
@@ -3315,6 +3566,21 @@ async fn create_team(
     State(shared): State<std::sync::Arc<Shared>>,
     Json(req): Json<CreateTeamRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let _permit = try_admit(&shared)?;
+    let current_teams = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.teams.len()
+    };
+    if current_teams >= shared.cfg.max_teams {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "team_limit_reached",
+            format!(
+                "maximum number of teams ({}) reached; delete a team before creating another",
+                shared.cfg.max_teams
+            ),
+        ));
+    }
     let cfg = shared.cfg.clone();
     let defaults = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -3509,6 +3775,8 @@ async fn create_team(
             skill_tools,
             allow_skill_tools,
             token: uuid::Uuid::new_v4().simple().to_string(),
+            team_member_token: uuid::Uuid::new_v4().simple().to_string(),
+            roost_agent_token: uuid::Uuid::new_v4().simple().to_string(),
             network: network.clone(),
             session_id: uuid::Uuid::new_v4().to_string(),
         });
@@ -3614,7 +3882,6 @@ async fn create_team(
                 agent,
                 &sandboxes[idx],
                 &team_id,
-                &team_token,
                 &master_name,
                 &ctx,
                 &blocked,
@@ -3675,7 +3942,13 @@ async fn create_team(
                 let env = agent_envs[idx].clone();
                 let result = shared
                     .roost
-                    .create_tab(&workspace_id, &cwd, &planned[idx].title, env)
+                    .create_tab(
+                        &workspace_id,
+                        &cwd,
+                        &planned[idx].title,
+                        env,
+                        &planned[idx].roost_agent_token,
+                    )
                     .await?;
                 let (pane_id, tab_id) = collect_team_tabs(&result, "tab.create")?;
                 created_tabs.push((pane_id, tab_id));
@@ -3685,7 +3958,12 @@ async fn create_team(
             let env0 = agent_envs[0].clone();
             let result = shared
                 .roost
-                .create_workspace(&cwd, &workspace_label, env0)
+                .create_workspace(
+                    &cwd,
+                    &workspace_label,
+                    env0,
+                    &planned[0].roost_agent_token,
+                )
                 .await?;
             let (pane_id, tab_id) = collect_team_tabs(&result, "workspace.create")?;
             workspace_id = extract_string(&result, &["workspace", "workspace_id"])
@@ -3696,7 +3974,13 @@ async fn create_team(
                 let env = agent_envs[idx].clone();
                 let result = shared
                     .roost
-                    .create_tab(&workspace_id, &cwd, &planned[idx].title, env)
+                    .create_tab(
+                        &workspace_id,
+                        &cwd,
+                        &planned[idx].title,
+                        env,
+                        &planned[idx].roost_agent_token,
+                    )
                     .await?;
                 let (pane_id, tab_id) = collect_team_tabs(&result, "tab.create")?;
                 created_tabs.push((pane_id, tab_id));
@@ -3755,6 +4039,8 @@ async fn create_team(
                     network: agent.network.clone(),
                     created_at: unix_ms(),
                     token: agent.token.clone(),
+                    roost_agent_token: Some(agent.roost_agent_token.clone()),
+                    team_member_token: Some(agent.team_member_token.clone()),
                     team_id: Some(team_id.clone()),
                     team_role: Some(agent.role.clone()),
                     skills: agent.skills.iter().map(|s| s.id.clone()).collect(),
@@ -4458,6 +4744,22 @@ async fn add_team_agent_internal(
     req: TeamAgentRequest,
     opts: TeamAgentCreateOptions,
 ) -> Result<Value, ApiError> {
+    let _permit = try_admit(shared)?;
+    let team_member_count = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .chats
+            .values()
+            .filter(|m| m.team_id.as_deref() == Some(team.id.as_str()))
+            .count()
+    };
+    if team_member_count >= MAX_TEAM_MEMBERS {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "team_member_limit_reached",
+            format!("a team can have at most {MAX_TEAM_MEMBERS} members"),
+        ));
+    }
     let cfg = shared.cfg.clone();
     let defaults = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4620,6 +4922,8 @@ async fn add_team_agent_internal(
         skill_tools,
         allow_skill_tools,
         token: uuid::Uuid::new_v4().simple().to_string(),
+        team_member_token: uuid::Uuid::new_v4().simple().to_string(),
+        roost_agent_token: uuid::Uuid::new_v4().simple().to_string(),
         network,
         session_id: uuid::Uuid::new_v4().to_string(),
     };
@@ -4694,7 +4998,6 @@ async fn add_team_agent_internal(
         &planned,
         &agent_sandbox,
         &team_id,
-        &team.token,
         &master_name,
         &ctx,
         &blocked,
@@ -4725,7 +5028,13 @@ async fn add_team_agent_internal(
 
     let result = shared
         .roost
-        .create_tab(&team.workspace_id, &cwd, &planned.title, env)
+        .create_tab(
+            &team.workspace_id,
+            &cwd,
+            &planned.title,
+            env,
+            &planned.roost_agent_token,
+        )
         .await?;
     let (pane_id, tab_id) = collect_team_tabs(&result, "tab.create")?;
 
@@ -4742,6 +5051,8 @@ async fn add_team_agent_internal(
                 network: planned.network.clone(),
                 created_at: unix_ms(),
                 token: planned.token.clone(),
+                roost_agent_token: Some(planned.roost_agent_token.clone()),
+                team_member_token: Some(planned.team_member_token.clone()),
                 team_id: Some(team_id.clone()),
                 team_role: Some(planned.role.clone()),
                 skills: planned.skills.iter().map(|s| s.id.clone()).collect(),
@@ -4847,26 +5158,41 @@ async fn add_team_agent(
 }
 
 /// Verify the caller is the current team master and that the team-management
-/// skill + spawn limit are enabled. Returns the sender and current spawned count.
+/// skill + spawn limit are enabled. Identity comes from the caller's per-member
+/// token (derived server-side), never from the client-supplied `from` field.
 fn authenticate_team_manager(
     shared: &Shared,
     team: &TeamMeta,
+    caller_pane_id: &str,
+    caller: &ChatMeta,
     from: Option<&str>,
 ) -> Result<(TeamMemberInfo, usize), ApiError> {
-    let members = team_members(shared, &team.id);
-    let from_raw = from.unwrap_or("").trim();
-    if from_raw.is_empty() {
-        return Err(ApiError::bad_request("from is required"));
+    if let Some(from_raw) = from.map(str::trim).filter(|v| !v.is_empty()) {
+        let caller_name = caller.agent_name.as_deref().unwrap_or("");
+        if !from_raw.eq_ignore_ascii_case(caller_name) && from_raw != caller_pane_id {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "team_identity_mismatch",
+                "from does not match the authenticated team member",
+            ));
+        }
     }
+    let members = team_members(shared, &team.id);
     let sender = members
         .iter()
-        .find(|m| m.agent_name.eq_ignore_ascii_case(from_raw) || m.pane_id == from_raw)
+        .find(|m| {
+            m.pane_id == caller_pane_id
+                || caller
+                    .agent_name
+                    .as_deref()
+                    .is_some_and(|name| m.agent_name.eq_ignore_ascii_case(name))
+        })
         .cloned()
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::FORBIDDEN,
                 "team_sender_unknown",
-                format!("{from_raw} is not a member of this team"),
+                "authenticated member is not part of this team",
             )
         })?;
     if sender.role != "master" {
@@ -4907,14 +5233,19 @@ async fn team_spawn_agent(
     headers: HeaderMap,
     Json(req): Json<TeamSpawnRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let team = authenticate_team(&shared, &headers)?;
+    let (team, caller_pane_id, caller) = authenticate_team(&shared, &headers)?;
     if req.agent.is_master.unwrap_or(false) || req.agent.master.unwrap_or(false) {
         return Err(ApiError::bad_request(
             "spawned agents join as team members; a team can only have one master",
         ));
     }
-    let (sender, spawned_before) =
-        authenticate_team_manager(&shared, &team, req.from.as_deref())?;
+    let (sender, spawned_before) = authenticate_team_manager(
+        &shared,
+        &team,
+        &caller_pane_id,
+        &caller,
+        req.from.as_deref(),
+    )?;
     if spawned_before >= team.max_spawned_agents as usize {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -4969,8 +5300,14 @@ async fn team_agent_action(
     Path(target): Path<String>,
     Json(req): Json<TeamAgentActionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let team = authenticate_team(&shared, &headers)?;
-    let (sender, _) = authenticate_team_manager(&shared, &team, req.from.as_deref())?;
+    let (team, caller_pane_id, caller) = authenticate_team(&shared, &headers)?;
+    let (sender, _) = authenticate_team_manager(
+        &shared,
+        &team,
+        &caller_pane_id,
+        &caller,
+        req.from.as_deref(),
+    )?;
     let members = team_members(&shared, &team.id);
     let target_member = members
         .iter()
@@ -5230,20 +5567,67 @@ async fn remove_team_agent_impl(
     }))
 }
 
-fn authenticate_team(shared: &Shared, headers: &HeaderMap) -> Result<TeamMeta, ApiError> {
+fn constant_time_token_eq(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        diff |= (av ^ bv) as usize;
+    }
+    diff == 0
+}
+
+fn authenticate_team(
+    shared: &Shared,
+    headers: &HeaderMap,
+) -> Result<(TeamMeta, String, ChatMeta), ApiError> {
     let token = headers
         .get("x-team-token")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "team_auth_required", "missing X-Team-Token header"))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "team_auth_required",
+                "missing X-Team-Token header",
+            )
+        })?;
     let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-    store
-        .teams
-        .values()
-        .find(|t| t.token == token)
-        .cloned()
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "team_auth_invalid", "unknown team token"))
+    let (caller_pane_id, caller) = store
+        .chats
+        .iter()
+        .find(|(_, meta)| {
+            meta.team_member_token
+                .as_deref()
+                .map(|expected| constant_time_token_eq(expected, token))
+                .unwrap_or(false)
+        })
+        .map(|(id, meta)| (id.clone(), meta.clone()))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "team_auth_invalid",
+                "unknown team token",
+            )
+        })?;
+    let team_id = caller.team_id.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "team_auth_invalid",
+            "token is not associated with a team",
+        )
+    })?;
+    let team = store.teams.get(&team_id).cloned().ok_or_else(|| {
+        ApiError::new(StatusCode::UNAUTHORIZED, "team_auth_invalid", "team not found")
+    })?;
+    Ok((team, caller_pane_id, caller))
 }
 
 #[derive(Debug, Clone)]
@@ -5390,7 +5774,7 @@ async fn team_roster(
     State(shared): State<std::sync::Arc<Shared>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let team = authenticate_team(&shared, &headers)?;
+    let (team, _caller_pane_id, _caller) = authenticate_team(&shared, &headers)?;
     let members = team_members(&shared, &team.id);
     let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     let (spawned_metas, master_skills, spawned_count) = {
@@ -5462,22 +5846,33 @@ async fn team_message(
     headers: HeaderMap,
     Json(req): Json<TeamMessageRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let team = authenticate_team(&shared, &headers)?;
+    let (team, caller_pane_id, caller) = authenticate_team(&shared, &headers)?;
     let view = shared.view.read().unwrap_or_else(|e| e.into_inner()).clone();
     let members = team_members(&shared, &team.id);
-    let from_raw = req.from.as_deref().unwrap_or("").trim();
-    if from_raw.is_empty() {
-        return Err(ApiError::bad_request("from is required"));
+    let caller_name = caller.agent_name.as_deref().unwrap_or("");
+    if let Some(from_raw) = req.from.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if !from_raw.eq_ignore_ascii_case(caller_name) && from_raw != caller_pane_id {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "team_identity_mismatch",
+                "from does not match the authenticated team member",
+            ));
+        }
     }
     let sender = members
         .iter()
         .find(|m| {
-            m.agent_name.eq_ignore_ascii_case(from_raw)
-                || m.pane_id == from_raw
-                || m.live_pane_id.as_deref() == Some(from_raw)
+            m.pane_id == caller_pane_id
+                || (!caller_name.is_empty() && m.agent_name.eq_ignore_ascii_case(caller_name))
         })
         .cloned()
-        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "team_sender_unknown", format!("{from_raw} is not a member of this team")))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "team_sender_unknown",
+                "authenticated member is not part of this team",
+            )
+        })?;
     let text = req.text.trim();
     if text.is_empty() {
         return Err(ApiError::bad_request("message text cannot be empty"));
@@ -5958,6 +6353,13 @@ async fn chat_events(
     State(shared): State<std::sync::Arc<Shared>>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let Ok(sse_permit) = shared.sse_slots.clone().try_acquire_owned() else {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_sse_connections",
+            "too many event streams are already open",
+        ));
+    };
     let initial_chat = get_chat(&shared, &id)?;
     let initial_payload = messages_payload(&shared, &initial_chat, &id, 0);
     let mut rx = shared.tx.subscribe();
@@ -5972,6 +6374,7 @@ async fn chat_events(
     }
 
     tokio::spawn(async move {
+        let _sse_permit = sse_permit;
         let mut last_chat = initial_chat;
         loop {
             let view = match rx.recv().await {
@@ -7221,14 +7624,14 @@ async fn get_network(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let chat = get_chat(&shared, &id)?;
-    let (network, token) = {
+    let network = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
         match store.chats.get(&id) {
-            Some(meta) => (meta.network.clone().normalized(), meta.token.clone()),
-            None => (chat.network.clone(), String::new()),
+            Some(meta) => meta.network.clone().normalized(),
+            None => chat.network.clone(),
         }
     };
-    let log = read_access_log(&shared.cfg, Some(&token), 80);
+    let log = read_access_log(&shared.cfg, Some(&id), 80);
     Ok(Json(json!({
         "chat_id": id,
         "network": network,
@@ -7275,11 +7678,8 @@ async fn network_log(
     Query(query): Query<LogQuery>,
 ) -> Json<Value> {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let token = query.chat_id.as_deref().and_then(|id| {
-        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.chats.get(id).map(|m| m.token.clone())
-    });
-    let log = read_access_log(&shared.cfg, token.as_deref(), limit);
+    let chat_id = query.chat_id.as_deref();
+    let log = read_access_log(&shared.cfg, chat_id, limit);
     Json(json!({
         "backend": shared.cfg.network_backend,
         "access_log": log,
@@ -7517,7 +7917,7 @@ fn make_unique_agent_name(raw: &str, used: &HashSet<String>) -> String {
     candidate
 }
 
-fn read_access_log(cfg: &Config, token: Option<&str>, limit: usize) -> Vec<Value> {
+fn read_access_log(cfg: &Config, chat_id: Option<&str>, limit: usize) -> Vec<Value> {
     use std::io::{Read, Seek, SeekFrom};
     let path = cfg.access_log_path();
     let Ok(mut file) = std::fs::File::open(&path) else {
@@ -7535,12 +7935,17 @@ fn read_access_log(cfg: &Config, token: Option<&str>, limit: usize) -> Vec<Value
     }
     let mut entries: Vec<Value> = Vec::new();
     for line in text.lines().rev() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
+        let Ok(mut value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if let Some(token) = token {
-            if value.get("token").and_then(Value::as_str) != Some(token) {
+        if let Some(chat_id) = chat_id {
+            if value.get("chat_id").and_then(Value::as_str) != Some(chat_id) {
                 continue;
+            }
+        }
+        if let Some(obj) = value.as_object_mut() {
+            if obj.contains_key("token") {
+                obj.insert("token".into(), Value::String("***".into()));
             }
         }
         entries.push(value);
@@ -7562,6 +7967,8 @@ mod tests {
             network: NetworkPolicy::default(),
             created_at,
             token: format!("tok-{agent}"),
+            roost_agent_token: None,
+            team_member_token: None,
             team_id: Some(team.to_string()),
             team_role: Some(role.to_string()),
             skills: Vec::new(),

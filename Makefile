@@ -9,14 +9,12 @@ SHELL := /bin/bash
 #   make RECREATE=1 serve           # build, then force-recreate containers on start
 CACHE ?= 1
 RECREATE ?= 0
-# Landlock is enabled on normal filesystems and automatically disabled on
-# macOS Docker Desktop FUSE/virtiofs bind mounts (seccomp still runs).
+# Landlock is enabled by default and fails closed: if workspace preflight
+# fails, agents refuse to start rather than running unsandboxed.
 # 0 = disable Landlock everywhere by default; 1 = enabled by default
 LANDLOCK_ENABLED ?= 1
-# Only used when Landlock is enabled:
-# 0 = strictly enforce Landlock (hard error if workspace preflight fails)
-# 1 = auto-disable Landlock on macOS FUSE bind mounts / failed preflight
-LANDLOCK_AUTO_DISABLE ?= 1
+# Kept for build compatibility; auto-disable is removed. Must be 0.
+LANDLOCK_AUTO_DISABLE ?= 0
 BUILD_FLAGS := $(if $(filter 0,$(CACHE)),--no-cache,)
 RECREATE_FLAGS := $(if $(filter 1,$(RECREATE)),--force-recreate,)
 STORMO_LANDLOCK_ENABLED := $(LANDLOCK_ENABLED)
@@ -46,8 +44,7 @@ help:
 	@echo "  make CACHE=0 build      Rebuild images without Docker build cache"
 	@echo "  make RECREATE=1 build   Rebuild and force-recreate running containers"
 	@echo "  make RECREATE=1 serve   Force-recreate containers when starting"
-	@echo "  make LANDLOCK_ENABLED=0 build  Disable Landlock everywhere by default"
-	@echo "  make LANDLOCK_AUTO_DISABLE=0 build  Enforce Landlock strictly (even on macOS FUSE mounts)"
+	@echo "  make LANDLOCK_ENABLED=0 build  Disable Landlock everywhere (not recommended)"
 	@echo ""
 	@echo "Open http://localhost:$${PORT:-3000} after make serve."
 

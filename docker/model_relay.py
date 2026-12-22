@@ -11,6 +11,8 @@ failure), the relay falls back to alternate host gateways such as the
 works both with Docker Desktop and on plain Linux Docker where
 `host.docker.internal` may not be defined.
 """
+import hmac
+import ipaddress
 import json
 import os
 import socket
@@ -23,21 +25,79 @@ PORT = int(os.environ.get("PORT", "18999"))
 PRIMARY_URL = os.environ.get("UPSTREAM_URL", "http://host.docker.internal:11434").strip()
 FALLBACK_URLS_ENV = os.environ.get("UPSTREAM_FALLBACKS", "")
 ROUTES_FILE = os.environ.get("ROUTES_FILE", "/data/relay/routes.json").strip()
+TOKEN_FILE = os.environ.get("RELAY_TOKEN_FILE", "/data/relay/relay.token").strip()
+MAX_HEADER_BYTES = 64 * 1024
+MAX_BODY_BYTES = 32 * 1024 * 1024
 
 _routes_lock = threading.Lock()
 _routes_cache = {"mtime": None, "data": {}}
 
 
-def parse_upstream(raw):
+def load_relay_token():
+    token = os.environ.get("RELAY_AUTH_TOKEN", "").strip()
+    if token:
+        return token
+    if not TOKEN_FILE:
+        return ""
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def safe_upstream_url(raw):
+    value = str(raw or "").strip()
+    if not value or len(value) > 2048:
+        return False
+    if any(ord(ch) < 32 or ch.isspace() for ch in value):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return False
+    return True
+
+
+def is_local_llm_gateway(host, port):
+    return host in ("host.docker.internal", "docker-host", "172.17.0.1") and port == 11434
+
+
+def is_public_ip(raw_ip):
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+    )
+
+
+def parse_upstream(raw, allow_private=False):
     parsed = urllib.parse.urlsplit(raw)
     scheme = (parsed.scheme or "http").lower()
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if scheme == "https" else 80)
-    return {"url": raw, "scheme": scheme, "host": host, "port": port}
+    return {
+        "url": raw,
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "allow_private": allow_private or is_local_llm_gateway(host, port),
+    }
 
 
-def candidates_for_url(raw_url, include_env_fallbacks=False):
-    primary = parse_upstream(raw_url)
+def candidates_for_url(raw_url, include_env_fallbacks=False, allow_private=False):
+    primary = parse_upstream(raw_url, allow_private=allow_private)
     raws = [raw_url]
     if include_env_fallbacks:
         for raw in FALLBACK_URLS_ENV.split(","):
@@ -57,11 +117,23 @@ def candidates_for_url(raw_url, include_env_fallbacks=False):
         if raw in seen:
             continue
         seen.add(raw)
-        candidates.append(parse_upstream(raw))
+        candidates.append(parse_upstream(raw, allow_private=allow_private))
     return candidates
 
 
-CANDIDATES = candidates_for_url(PRIMARY_URL, include_env_fallbacks=True)
+CANDIDATES = candidates_for_url(PRIMARY_URL, include_env_fallbacks=True, allow_private=True)
+
+
+def resolve_target(cand):
+    try:
+        infos = socket.getaddrinfo(cand["host"], cand["port"], type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise RuntimeError(f"DNS resolution failed for {cand['host']}: {exc}")
+    for family, socktype, proto, _canon, sockaddr in infos:
+        ip = sockaddr[0]
+        if cand.get("allow_private") or is_public_ip(ip):
+            return family, socktype, proto, sockaddr
+    raise RuntimeError(f"upstream {cand['host']} resolves only to private/reserved addresses")
 
 
 def load_routes():
@@ -89,19 +161,28 @@ def load_routes():
 def connect_upstream(candidates):
     errors = []
     for cand in candidates:
+        sock = None
         try:
-            raw = socket.create_connection((cand["host"], cand["port"]), timeout=10)
+            family, socktype, proto, sockaddr = resolve_target(cand)
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(10)
+            sock.connect(sockaddr)
             if cand["scheme"] == "https":
                 ctx = ssl.create_default_context()
-                raw = ctx.wrap_socket(raw, server_hostname=cand["host"])
-            raw.settimeout(None)
-            return raw, cand
+                sock = ctx.wrap_socket(sock, server_hostname=cand["host"])
+            sock.settimeout(None)
+            return sock, cand
         except Exception as exc:
-            errors.append(f"{cand['url']}: {exc}")
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            errors.append(f"route upstream failed: {exc}")
     raise RuntimeError("; ".join(errors))
 
 
-def read_headers(conn, limit=1024 * 1024):
+def read_headers(conn, limit=MAX_HEADER_BYTES):
     data = b""
     while b"\r\n\r\n" not in data:
         chunk = conn.recv(4096)
@@ -117,6 +198,8 @@ def read_headers(conn, limit=1024 * 1024):
 
 
 def read_exact(conn, count):
+    if count < 0 or count > MAX_BODY_BYTES:
+        raise ValueError("request body too large")
     data = b""
     while len(data) < count:
         chunk = conn.recv(min(65536, count - len(data)))
@@ -129,6 +212,8 @@ def read_exact(conn, count):
 def read_chunked(conn):
     # Minimal chunked request reader (rare for LLM API calls but harmless).
     data = b""
+    total = 0
+    meta_bytes = 0
     while True:
         line = b""
         while not line.endswith(b"\r\n"):
@@ -136,6 +221,11 @@ def read_chunked(conn):
             if not c:
                 return data
             line += c
+            if len(line) > 4096:
+                raise ValueError("chunk header too large")
+        meta_bytes += len(line)
+        if meta_bytes > MAX_HEADER_BYTES:
+            raise ValueError("chunk metadata too large")
         data += line
         size_s = line.strip().split(b";", 1)[0]
         try:
@@ -150,10 +240,18 @@ def read_chunked(conn):
                     if not c:
                         return data
                     tline += c
+                    if len(tline) > 4096:
+                        raise ValueError("chunk trailer too large")
+                meta_bytes += len(tline)
+                if meta_bytes > MAX_HEADER_BYTES:
+                    raise ValueError("chunk metadata too large")
                 data += tline
                 if tline == b"\r\n":
                     break
             return data
+        total += size
+        if total > MAX_BODY_BYTES:
+            raise ValueError("request body too large")
         chunk = read_exact(conn, size + 2)
         data += chunk
         if len(chunk) < size + 2:
@@ -188,6 +286,12 @@ class RelayHandler(socketserver.BaseRequestHandler):
             if len(parts) < 3:
                 return
             method, path, version = parts[0], parts[1], parts[2]
+            if not path.startswith("/"):
+                send_simple_error(client, "400 Bad Request", "invalid request target")
+                return
+            if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"):
+                send_simple_error(client, "405 Method Not Allowed", "method not allowed")
+                return
             headers = []
             for line in lines[1:]:
                 if ":" in line:
@@ -195,6 +299,16 @@ class RelayHandler(socketserver.BaseRequestHandler):
                     headers.append((k.strip(), v.strip()))
             if path == "/healthz":
                 send_simple_error(client, "200 OK", "ok")
+                return
+            supplied_token = ""
+            for k, v in headers:
+                lk = k.lower()
+                if lk == "x-stormo-relay-token":
+                    supplied_token = v.strip()
+                    break
+            expected_token = load_relay_token()
+            if not expected_token or not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
+                send_simple_error(client, "401 Unauthorized", "relay authentication required")
                 return
             body = rest
             content_length = 0
@@ -205,9 +319,15 @@ class RelayHandler(socketserver.BaseRequestHandler):
                     try:
                         content_length = int(v)
                     except ValueError:
-                        content_length = 0
+                        content_length = -1
                 elif lk == "transfer-encoding" and "chunked" in v.lower():
                     chunked = True
+            if content_length < 0:
+                send_simple_error(client, "400 Bad Request", "invalid content-length")
+                return
+            if content_length > MAX_BODY_BYTES or len(rest) > MAX_BODY_BYTES:
+                send_simple_error(client, "413 Payload Too Large", "request body too large")
+                return
             if chunked:
                 if not rest:
                     body = read_chunked(client)
@@ -226,7 +346,7 @@ class RelayHandler(socketserver.BaseRequestHandler):
                 route_key, sep, remainder = segment.partition("/")
                 route_key = urllib.parse.unquote(route_key)
                 base_url = load_routes().get(route_key)
-                if not isinstance(base_url, str) or not base_url.strip():
+                if not isinstance(base_url, str) or not safe_upstream_url(base_url):
                     send_simple_error(
                         client,
                         "502 Bad Gateway",
@@ -241,26 +361,41 @@ class RelayHandler(socketserver.BaseRequestHandler):
                 forward_path = target_parts.path or "/"
                 if target_parts.query:
                     forward_path += "?" + target_parts.query
-                candidates = candidates_for_url(target)
+                candidates = candidates_for_url(target, allow_private=False)
             else:
+                if not safe_upstream_url(PRIMARY_URL):
+                    send_simple_error(client, "502 Bad Gateway", "invalid upstream configuration")
+                    return
                 target = PRIMARY_URL.rstrip("/") + path
                 candidates = CANDIDATES
 
             try:
                 raw, cand = connect_upstream(candidates)
-            except Exception as exc:
-                send_simple_error(client, "502 Bad Gateway", f"model upstream unavailable for {target}: {exc}")
+            except Exception:
+                send_simple_error(client, "502 Bad Gateway", "model upstream unavailable")
                 return
 
             try:
-                host_header = cand["host"]
+                host_display = f"[{cand['host']}]" if ":" in cand["host"] else cand["host"]
+                host_header = host_display
                 default_port = 443 if cand["scheme"] == "https" else 80
                 if cand["port"] != default_port:
-                    host_header = f"{cand['host']}:{cand['port']}"
+                    host_header = f"{host_display}:{cand['port']}"
                 out_headers = []
                 for k, v in headers:
                     lk = k.lower()
-                    if lk in ("host", "connection", "proxy-connection", "content-length", "transfer-encoding"):
+                    if lk in (
+                        "host",
+                        "connection",
+                        "proxy-connection",
+                        "content-length",
+                        "transfer-encoding",
+                        "x-stormo-relay-token",
+                        "keep-alive",
+                        "te",
+                        "trailer",
+                        "upgrade",
+                    ):
                         continue
                     out_headers.append((k, v))
                 out_headers.append(("Host", host_header))

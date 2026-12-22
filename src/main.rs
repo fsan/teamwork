@@ -17,13 +17,13 @@ mod usage;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::roost::RoostClient;
 use crate::pi_session::SessionCache;
-use crate::skill_tools::set_restore_state;
+use crate::skill_tools::{agent_resume_script_path, patch_resume_script_env, set_restore_state};
 use crate::state::{
     build_view_observed, continue_prompt, format_crash_context, unix_ms, write_policy_file,
     AppView, ChatView, ExecutionLimits, LimitHit, Store,
@@ -36,6 +36,8 @@ pub struct Shared {
     pub cache: SessionCache,
     pub view: RwLock<AppView>,
     pub tx: broadcast::Sender<AppView>,
+    pub admission: Arc<Semaphore>,
+    pub sse_slots: Arc<Semaphore>,
 }
 
 #[tokio::main]
@@ -55,6 +57,38 @@ async fn main() -> anyhow::Result<()> {
 
     let store_path = cfg.data_dir.join("state.json");
     let mut store = Store::load(&store_path);
+    providers::sanitize_store_providers(&mut store);
+    // Migrate existing resume scripts to per-agent Roost/team tokens so
+    // restored agents keep working after the token split.
+    for meta in store.chats.values() {
+        let Some(name) = meta
+            .agent_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        else {
+            continue;
+        };
+        let script = agent_resume_script_path(&cfg.agent_skills_dir, name);
+        if !script.exists() {
+            continue;
+        }
+        if let Some(token) = meta.roost_agent_token.as_deref() {
+            let _ = patch_resume_script_env(
+                &cfg.agent_skills_dir,
+                name,
+                "STORMO_ROOST_AGENT_TOKEN",
+                token,
+            );
+        }
+        if let Some(token) = meta.team_member_token.as_deref() {
+            let _ = patch_resume_script_env(
+                &cfg.agent_skills_dir,
+                name,
+                "STORMO_TEAM_TOKEN",
+                token,
+            );
+        }
+    }
     let catalog_loaded = providers::apply_provider_catalog(&mut cfg, &mut store);
     if !catalog_loaded {
         providers::seed_default_providers(&mut store, &cfg);
@@ -65,6 +99,8 @@ async fn main() -> anyhow::Result<()> {
 
     let roost = RoostClient::new(cfg.roost_socket.clone());
     let (tx, _rx) = broadcast::channel::<AppView>(64);
+    let admission = Arc::new(Semaphore::new(cfg.max_concurrent_requests.max(1)));
+    let sse_slots = Arc::new(Semaphore::new(cfg.max_sse_connections.max(1)));
     let shared = Arc::new(Shared {
         cfg: cfg.clone(),
         roost,
@@ -75,6 +111,8 @@ async fn main() -> anyhow::Result<()> {
             "Connecting to Roost...".to_string(),
         )),
         tx,
+        admission,
+        sse_slots,
     });
 
     // Poll Roost and Pi session files, pushing state changes to SSE clients.

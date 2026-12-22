@@ -43,6 +43,18 @@ pub struct Config {
     pub model_relay_url: String,
     pub relay_routes_file: PathBuf,
     pub llm_plan_timeout_secs: u64,
+    /// Maximum number of chats/agents allowed to exist at once.
+    pub max_chats: usize,
+    /// Maximum number of teams allowed to exist at once.
+    pub max_teams: usize,
+    /// Maximum concurrent expensive API operations (chat/team/skill creation).
+    pub max_concurrent_requests: usize,
+    /// Maximum concurrent SSE state streams.
+    pub max_sse_connections: usize,
+    /// Hostnames allowed in Host/Origin headers (IP literals are also allowed).
+    pub allowed_hosts: Vec<String>,
+    /// Shared secret used to authenticate the internal model relay.
+    pub relay_token_file: PathBuf,
 }
 
 impl Config {
@@ -62,6 +74,24 @@ impl Config {
         let llm_plan_timeout_secs = env_or("LLM_PLAN_TIMEOUT_SECS", "90")
             .parse()
             .unwrap_or(90);
+        let max_chats = env_or("MAX_CHATS", "32").parse().unwrap_or(32).clamp(1, 256);
+        let max_teams = env_or("MAX_TEAMS", "16").parse().unwrap_or(16).clamp(1, 128);
+        let max_concurrent_requests = env_or("MAX_CONCURRENT_REQUESTS", "16")
+            .parse()
+            .unwrap_or(16)
+            .clamp(1, 128);
+        let max_sse_connections = env_or("MAX_SSE_CONNECTIONS", "64")
+            .parse()
+            .unwrap_or(64)
+            .clamp(1, 512);
+        let allowed_hosts = parse_host_list(&env_or(
+            "STORMO_ALLOWED_HOSTS",
+            "localhost,127.0.0.1,::1,app",
+        ));
+        let relay_token_file = PathBuf::from(env_or(
+            "RELAY_TOKEN_FILE",
+            "/data/relay/relay.token",
+        ));
 
         Self {
             bind_addr: env_or("BIND_ADDR", "0.0.0.0:3000"),
@@ -107,6 +137,12 @@ impl Config {
                 "/data/relay/routes.json",
             )),
             llm_plan_timeout_secs,
+            max_chats,
+            max_teams,
+            max_concurrent_requests,
+            max_sse_connections,
+            allowed_hosts,
+            relay_token_file,
         }
     }
 
@@ -138,6 +174,17 @@ pub fn normalize_policy_mode(value: &str) -> String {
         "unrestricted" | "full" | "allow" | "open" => "unrestricted".to_string(),
         _ => "allowlist".to_string(),
     }
+}
+
+pub fn parse_host_list(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in input.split(|c| c == ',' || c == '\n' || c == ';' || c == ' ') {
+        let host = raw.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+        if !host.is_empty() && !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    out
 }
 
 pub fn parse_allow_list(input: &str) -> Vec<String> {

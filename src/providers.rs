@@ -1,17 +1,260 @@
 use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::config::Config;
 use crate::state::{unix_ms, ModelOptions, ProviderModel, ProviderTemplate, Store};
 
+fn is_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Provider `env` maps are copied into the agent environment, so only allow
+/// credential/configuration style variables and block execution-injection
+/// variables such as PATH, LD_PRELOAD, NODE_OPTIONS, PYTHONPATH, proxies, etc.
+pub fn provider_env_allowed(key: &str) -> bool {
+    let raw = key.trim();
+    if raw.is_empty() || !is_env_key(raw) {
+        return false;
+    }
+    let upper = raw.to_ascii_uppercase();
+    const BLOCKED_EXACT: &[&str] = &[
+        "PATH", "HOME", "SHELL", "ENV", "IFS", "PS4", "TMP", "TEMP", "TMPDIR",
+        "USER", "LOGNAME", "PWD", "OLDPWD", "CDPATH", "GLOBIGNORE", "SHELLOPTS",
+        "BASHOPTS", "PROMPT_COMMAND", "BASH_ENV", "PERL5OPT", "PERL5LIB",
+        "RUBYOPT", "RUBYLIB", "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+        "NPM_CONFIG_PREFIX", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "SSH_ASKPASS",
+        "SSH_AUTH_SOCK", "EDITOR", "VISUAL", "PAGER", "LESSOPEN", "LESSCLOSE",
+        "LOCPATH", "NLSPATH", "HOSTALIASES", "RESOLV_CONF", "GLIBC_TUNABLES",
+        "OPENSSL_CONF", "OPENSSL_ENGINES", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS", "CLASSPATH", "CC", "CXX", "CFLAGS", "LDFLAGS",
+        "MAKEFLAGS", "PKG_CONFIG_PATH", "RUSTFLAGS", "GOPATH", "GOENV",
+        "GOMODCACHE", "GOROOT", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_CA_BUNDLE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+    ];
+    if BLOCKED_EXACT.contains(&raw) || BLOCKED_EXACT.contains(&upper.as_str()) {
+        return false;
+    }
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "NODE_", "NPM_", "YARN_",
+        "BUN_", "DENO_", "BASH_", "XDG_", "PI_", "STORMO_", "ROOST_", "SSL_",
+        "GIT_", "SSH_", "OPENSSL_", "MALLOC_", "GCONV_", "TERM", "PROMPT_",
+        "LESS", "JAVA_", "JDK_", "GO", "RUST", "CARGO_", "ELECTRON_", "CHROME_",
+        "TZ", "HIST", "BROWSER",
+    ];
+    if BLOCKED_PREFIXES.iter().any(|p| upper.starts_with(p)) {
+        return false;
+    }
+    if upper.starts_with("AWS_") {
+        return matches!(
+            upper.as_str(),
+            "AWS_REGION"
+                | "AWS_DEFAULT_REGION"
+                | "AWS_ACCESS_KEY_ID"
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "AWS_BEARER_TOKEN_BEDROCK"
+                | "AWS_PROFILE"
+                | "AWS_ROLE_ARN"
+                | "AWS_ROLE_SESSION_NAME"
+        );
+    }
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        "_API_KEY", "_KEY", "_TOKEN", "_SECRET", "_REGION", "_ENDPOINT",
+        "_BASE_URL", "_ORG", "_ORGANIZATION", "_PROJECT", "_DEPLOYMENT",
+        "_API_VERSION", "_VERSION", "_MODEL", "_PROFILE", "_ACCOUNT",
+        "_TENANT", "_TENANT_ID", "_CLIENT_ID", "_CLIENT_SECRET", "_LOCATION",
+        "_RESOURCE", "_HOST", "_PORT", "_URL", "_ID",
+    ];
+    ALLOWED_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
+}
+
+fn sanitize_provider_env(input: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    input
+        .iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim();
+            let val = v.trim();
+            if provider_env_allowed(key)
+                && val.len() <= 8192
+                && !val.chars().any(|c| c.is_control())
+            {
+                Some((key.to_string(), val.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn ip_is_private_or_reserved(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 224
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().map(|v4| ip_is_private_or_reserved(IpAddr::V4(v4))).unwrap_or(false)
+        }
+    }
+}
+
+fn parse_http_authority(raw: &str) -> Option<(String, u16, String)> {
+    let value = raw.trim();
+    let (scheme, rest) = value.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host_raw, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        let host = &stripped[..end];
+        let tail = &stripped[end + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else {
+            return None;
+        };
+        (host.to_string(), port)
+    } else if let Some((host, p)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            (authority.to_string(), default_port)
+        } else {
+            (host.to_string(), p.parse::<u16>().ok()?)
+        }
+    } else {
+        (authority.to_string(), default_port)
+    };
+    let host = host_raw.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let path = rest[authority.len()..].to_string();
+    Some((host, port, path))
+}
+
+/// Validate a provider base URL both syntactically and against internal / SSRF
+/// targets. This is used when templates are edited, and again before routes or
+/// model endpoints are written for runtime use.
+pub fn validate_provider_base_url(raw: &str) -> Result<(), String> {
+    let value = raw.trim();
+    if value.len() > 2048 {
+        return Err("provider base URL is too long".into());
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("provider base URL contains invalid whitespace/control characters".into());
+    }
+    let (host, port, _) = parse_http_authority(value)
+        .ok_or_else(|| "provider base URL must be a valid http:// or https:// URL without credentials".to_string())?;
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "metadata.google.internal"
+        || host == "instance-data"
+        || host == "app"
+        || host == "roost"
+        || host == "model-relay"
+        || host == "egress-proxy"
+        || host == "docker-host"
+        || host == "host.docker.internal"
+    {
+        if matches!(host.as_str(), "host.docker.internal" | "docker-host") && port == 11434 {
+            return Ok(());
+        }
+        if host == "172.17.0.1" && port == 11434 {
+            return Ok(());
+        }
+        return Err("provider base URL points to a local or internal host".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if host == "172.17.0.1" && port == 11434 {
+            return Ok(());
+        }
+        if ip_is_private_or_reserved(ip) {
+            return Err("provider base URL points to a private, loopback, or reserved address".into());
+        }
+    }
+    Ok(())
+}
+
 fn normalized_base_url(raw: &str) -> Option<String> {
     let value = raw.trim().trim_end_matches('/');
-    if value.is_empty() {
+    if value.is_empty() || validate_provider_base_url(value).is_err() {
         None
     } else {
         Some(value.to_string())
     }
+}
+
+fn extract_host_port(raw_url: &str) -> Option<String> {
+    let (host, port, _) = parse_http_authority(raw_url)?;
+    if host.contains(':') {
+        Some(format!("[{host}]:{port}"))
+    } else {
+        Some(format!("{host}:{port}"))
+    }
+}
+
+/// Generate (or read) the shared token used between the app, model relay, and
+/// Pi's relay provider headers.
+pub fn ensure_relay_token(cfg: &Config) -> String {
+    if let Ok(token) = std::env::var("RELAY_AUTH_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            return token.to_string();
+        }
+    }
+    if let Ok(token) = std::fs::read_to_string(&cfg.relay_token_file) {
+        let token = token.trim();
+        if !token.is_empty() {
+            return token.to_string();
+        }
+    }
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    if let Some(parent) = cfg.relay_token_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = cfg.relay_token_file.with_extension("token.tmp");
+    if std::fs::write(&tmp, &token).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, &cfg.relay_token_file);
+    }
+    token
 }
 
 fn ollama_upstream_base(cfg: &Config) -> String {
@@ -342,6 +585,31 @@ fn apply_ollama_env_defaults(cfg: &Config, template: &ProviderTemplate) -> Provi
         model.options = model.options.clone().normalized().merge_over(&env_defaults);
     }
     out
+}
+
+
+/// Re-validate provider templates loaded from persisted state (which may
+/// predate stricter validation or have been edited externally).
+pub fn sanitize_store_providers(store: &mut Store) {
+    for template in &mut store.providers {
+        template.env.retain(|key, value| {
+            provider_env_allowed(key)
+                && value.len() <= 8192
+                && !value.chars().any(|c| c.is_control())
+        });
+        template.headers.retain(|key, value| {
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !value.chars().any(|c| c.is_control())
+        });
+        if let Some(url) = template.base_url.as_deref() {
+            if validate_provider_base_url(url).is_err() {
+                template.base_url = None;
+            }
+        }
+    }
 }
 
 /// Merge the optional declarative provider/model catalogue file that ships
@@ -725,12 +993,50 @@ pub fn resolve_provider(
     } else {
         provider_id.clone()
     };
+    let mut env = sanitize_provider_env(&template.env);
+    // Provide cloud credentials to the agents that actually need them, rather
+    // than exposing every app secret to every agent via the Roost environment.
+    if is_bedrock_template(template) {
+        for key in [
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_PROFILE",
+            "AWS_ROLE_ARN",
+            "AWS_ROLE_SESSION_NAME",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                let val = val.trim();
+                if !val.is_empty() && !env.contains_key(key) {
+                    env.insert(key.to_string(), val.to_string());
+                }
+            }
+        }
+    }
+    if provider_id == "openai"
+        && template
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        if let Ok(val) = std::env::var("OPENAI_API_KEY") {
+            let val = val.trim();
+            if !val.is_empty() {
+                env.entry("OPENAI_API_KEY".to_string()).or_insert_with(|| val.to_string());
+            }
+        }
+    }
     ResolvedProvider {
         template_id: template.id.clone(),
         provider_key,
         model,
         options: effective,
-        env: template.env.clone(),
+        env,
     }
 }
 
@@ -748,7 +1054,12 @@ fn bedrock_base_url_for(template: &ProviderTemplate) -> String {
         .get("AWS_REGION")
         .or_else(|| template.env.get("AWS_DEFAULT_REGION"))
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
         .unwrap_or("us-east-1");
     format!("https://bedrock-runtime.{region}.amazonaws.com")
 }
@@ -766,11 +1077,16 @@ fn build_provider_config(
         .base_url
         .as_deref()
         .and_then(normalized_base_url);
+    let mut relay_headers: Map<String, Value> = Map::new();
     if template_uses_relay(template) {
         let relay = cfg.model_relay_url.trim().trim_end_matches('/');
         config.insert(
             "baseUrl".into(),
             Value::String(format!("{relay}/r/{}", template.id)),
+        );
+        relay_headers.insert(
+            "X-Stormo-Relay-Token".into(),
+            Value::String(ensure_relay_token(cfg)),
         );
     } else if bedrock {
         if base_url.is_some() {
@@ -801,12 +1117,20 @@ fn build_provider_config(
     if template.auth_header == Some(true) {
         config.insert("authHeader".into(), Value::Bool(true));
     }
-    if !template.headers.is_empty() {
-        let headers: Map<String, Value> = template
+    if !template.headers.is_empty() || !relay_headers.is_empty() {
+        let mut headers: Map<String, Value> = template
             .headers
             .iter()
+            .filter(|(k, v)| {
+                !k.is_empty()
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && !v.chars().any(|c| c.is_control())
+            })
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
+        for (k, v) in relay_headers {
+            headers.insert(k, v);
+        }
         config.insert("headers".into(), Value::Object(headers));
     }
     if let Some(compat) = template.compat.as_ref().filter(|v| v.is_object()) {
@@ -862,7 +1186,7 @@ pub fn sync_pi_models(cfg: &Config, store: &Store) {
         if provider_id.is_empty() {
             continue;
         }
-        if template_uses_relay(template) {
+        if !is_bedrock_template(template) {
             if let Some(base) = template.base_url.as_deref().and_then(normalized_base_url) {
                 routes.insert(template.id.clone(), Value::String(base));
             }
@@ -976,6 +1300,11 @@ pub fn sync_pi_models(cfg: &Config, store: &Store) {
     if let Ok(text) = serde_json::to_string_pretty(&models_json) {
         let tmp = models_path.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
             let _ = std::fs::rename(&tmp, &models_path);
         }
     }
@@ -989,32 +1318,23 @@ pub fn sync_pi_models(cfg: &Config, store: &Store) {
     if let Ok(text) = serde_json::to_string_pretty(&routes_json) {
         let tmp = cfg.relay_routes_file.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
             let _ = std::fs::rename(&tmp, &cfg.relay_routes_file);
         }
     }
 }
 
-fn extract_host(raw_url: &str) -> Option<String> {
-    let trimmed = raw_url.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if authority.starts_with('[') {
-        let end = authority.find(']')?;
-        return Some(authority[..=end].to_ascii_lowercase());
-    }
-    let host = authority.split(':').next().unwrap_or(authority);
-    let host = host.trim().to_ascii_lowercase();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
+fn template_is_bedrock(template: &ProviderTemplate) -> bool {
+    is_bedrock_template(template)
 }
 
-/// Hostnames model traffic needs; the egress proxy always permits these.
+/// Host:port endpoints model traffic needs; the egress proxy always permits
+/// these exact host/port pairs (never arbitrary ports on the same host). For
+/// Bedrock, `*` is allowed only in the left-most hostname label with `:443`.
 pub fn model_hosts(store: &Store) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1024,33 +1344,63 @@ pub fn model_hosts(store: &Store) -> Vec<String> {
         }
     };
     for template in &store.providers {
-        if let Some(host) = template
+        if template_is_bedrock(template) {
+            push("bedrock-runtime.*.amazonaws.com:443".into());
+            push("bedrock.*.amazonaws.com:443".into());
+            push("sts.*.amazonaws.com:443".into());
+            push("sts.amazonaws.com:443".into());
+            continue;
+        }
+        if let Some(endpoint) = template
             .base_url
             .as_deref()
-            .and_then(extract_host)
+            .and_then(normalized_base_url)
+            .and_then(|base| extract_host_port(&base))
         {
-            push(host);
-        }
-        if is_bedrock_template(template) {
-            push("bedrock-runtime.*.amazonaws.com".into());
-            push("bedrock.*.amazonaws.com".into());
+            push(endpoint);
         }
     }
     hosts
+}
+
+pub fn redacted_template(template: &ProviderTemplate) -> Value {
+    let mut value = serde_json::to_value(template).unwrap_or(Value::Null);
+    if let Some(obj) = value.as_object_mut() {
+        let api_key_set = template
+            .api_key
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        obj.insert("api_key".into(), Value::String(String::new()));
+        obj.insert("api_key_set".into(), Value::Bool(api_key_set));
+        if let Some(env) = obj.get_mut("env").and_then(Value::as_object_mut) {
+            let keys: Vec<String> = env.keys().cloned().collect();
+            for key in keys {
+                env.insert(key, Value::String(String::new()));
+            }
+        }
+        if let Some(headers) = obj.get_mut("headers").and_then(Value::as_object_mut) {
+            let keys: Vec<String> = headers.keys().cloned().collect();
+            for key in keys {
+                headers.insert(key, Value::String(String::new()));
+            }
+        }
+    }
+    value
 }
 
 pub fn providers_payload(store: &Store) -> Value {
     let templates: Vec<Value> = store
         .providers
         .iter()
-        .map(|p| serde_json::to_value(p).unwrap_or(Value::Null))
+        .map(redacted_template)
         .collect();
     json!({ "providers": templates })
 }
 
 /// Resolve an OpenAI-compatible planner endpoint. The app container can reach
-/// the model-relay over the internal network, so relay-routed templates are
-/// called through `http://model-relay:.../r/<template-id>`.
+/// the model-relay over the internal network, so all planner traffic uses
+/// relay routes rather than letting the app open arbitrary direct URLs.
 pub fn planner_endpoint(
     cfg: &Config,
     store: &Store,
@@ -1084,23 +1434,15 @@ pub fn planner_endpoint(
     } else {
         api_key
     };
-    if template_uses_relay(template) {
-        let relay = cfg.model_relay_url.trim().trim_end_matches('/');
-        return Ok((format!("{relay}/r/{}", template.id), api_key));
-    }
     let base = template
         .base_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "provider template has no base URL".to_string())?;
-    if !base.starts_with("http://") {
-        return Err(
-            "the team planner needs a relay-routed template or a plain http:// base URL"
-                .to_string(),
-        );
-    }
-    Ok((base.trim_end_matches('/').to_string(), api_key))
+    validate_provider_base_url(base).map_err(|e| format!("planner provider base URL rejected: {e}"))?;
+    let relay = cfg.model_relay_url.trim().trim_end_matches('/');
+    Ok((format!("{relay}/r/{}", template.id), api_key))
 }
 
 fn resolve_secret(value: &str) -> String {
@@ -1155,37 +1497,50 @@ pub fn normalize_provider_template(mut template: ProviderTemplate) -> Result<Pro
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_end_matches('/').to_string());
+    if let Some(url) = template.base_url.as_deref() {
+        validate_provider_base_url(url)?;
+    }
     template.api_key = template
         .api_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(500).collect());
-    template.headers = template
-        .headers
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.is_empty() {
-                None
-            } else {
-                Some((key, val))
-            }
-        })
-        .collect();
-    template.env = template
-        .env
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let key = k.trim().to_string();
-            if key.is_empty() {
-                None
-            } else {
-                Some((key, v.trim().to_string()))
-            }
-        })
-        .collect();
+    let mut headers = BTreeMap::new();
+    for (k, v) in template.headers {
+        let key = k.trim().to_string();
+        let val = v.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        if !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || val.chars().any(|c| c.is_control())
+        {
+            return Err("provider headers contain an invalid name or value".into());
+        }
+        headers.insert(key, val);
+    }
+    template.headers = headers;
+    let mut env = BTreeMap::new();
+    for (k, v) in template.env {
+        let key = k.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        if !provider_env_allowed(&key) {
+            return Err(format!(
+                "provider environment variable '{key}' is not allowed (blocked to prevent host code execution)"
+            ));
+        }
+        let val = v.trim().to_string();
+        if val.len() > 8192 || val.chars().any(|c| c.is_control()) {
+            return Err(format!("provider environment variable '{key}' has an invalid value"));
+        }
+        env.insert(key, val);
+    }
+    template.env = env;
     template.compat = template.compat.filter(|v| {
         v.is_object()
             && !v
@@ -1310,9 +1665,9 @@ mod tests {
         let mut store = Store::default();
         seed_default_providers(&mut store, &cfg);
         let hosts = model_hosts(&store);
-        assert!(hosts.contains(&"api.openai.com".to_string()));
-        assert!(hosts.contains(&"bedrock-runtime.*.amazonaws.com".to_string()));
-        assert!(hosts.contains(&"host.docker.internal".to_string()));
+        assert!(hosts.contains(&"api.openai.com:443".to_string()));
+        assert!(hosts.contains(&"bedrock-runtime.*.amazonaws.com:443".to_string()));
+        assert!(hosts.contains(&"host.docker.internal:11434".to_string()));
     }
 
     #[test]
@@ -1409,5 +1764,39 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn provider_env_blocks_code_execution_variables_and_redacts_secrets() {
+        let mut template = ProviderTemplate {
+            id: "custom".into(),
+            name: "Custom".into(),
+            provider: "custom".into(),
+            base_url: Some("https://example.test/v1".into()),
+            api_key: Some("sk-secret".into()),
+            ..Default::default()
+        };
+        template.env.insert("PATH".into(), "/tmp/evil".into());
+        assert!(normalize_provider_template(template.clone()).is_err());
+
+        let mut ok = template.clone();
+        ok.env.clear();
+        ok.env.insert("OPENAI_API_KEY".into(), "sk-env-secret".into());
+        let normalized = normalize_provider_template(ok).unwrap();
+        let redacted = redacted_template(&normalized);
+        assert_eq!(redacted["api_key"], "");
+        assert_eq!(redacted["env"]["OPENAI_API_KEY"], "");
+        assert_eq!(redacted["api_key_set"], true);
+    }
+
+    #[test]
+    fn provider_base_url_rejects_internal_and_ssrf_targets() {
+        assert!(validate_provider_base_url("https://api.openai.com/v1").is_ok());
+        assert!(validate_provider_base_url("http://127.0.0.1:11434/v1").is_err());
+        assert!(validate_provider_base_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_provider_base_url("http://model-relay:18999/v1").is_err());
+        assert!(validate_provider_base_url("http://10.0.0.5/v1").is_err());
+        assert!(validate_provider_base_url("http://user:pass@example.test/v1").is_err());
+        assert!(validate_provider_base_url("http://host.docker.internal:11434/v1").is_ok());
     }
 }
